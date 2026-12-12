@@ -19,14 +19,34 @@ export const CREATOR_VS_NODE_INDEX = {
   license: CREATOR_VS_NODES_SNAPSHOT.license,
 };
 
-export const CREATOR_VS_NODES = CREATOR_VS_NODES_SNAPSHOT.nodes;
+// SDK 4.0.45 Docs/visual-scripting/overview.md, "Nodes That Do Nothing".
+// Keep these searchable so an existing graph can be diagnosed, not rewritten.
+const INACTIVE_NODES = new Map([
+  ['OnReceiveMenuBrowserMessage', 'The menu browser event never fires. Check the supported page messaging workflow.'],
+  ['GetMenuBrowserUrl', 'The menu URL is always empty. Check the page you control instead.'],
+  ['OnUIKeyboardEvent', 'The graph receives no key events. Handle input in the page.'],
+  ['OnCameraSnap', 'The event never fires. Check the photo API and its player-click requirement.'],
+  ['SelectFile', 'No file picker opens. Use a supported asset already in the project.'],
+  ['OnSelectFile', 'The file selection event never fires. Use a supported asset already in the project.'],
+  ['Base64ToCDN', 'Nothing is uploaded. Use an existing supported asset.'],
+  ['OnBase64CDNLink', 'The upload event never fires. Use an existing supported asset.'],
+  ['SetAvatar', 'The player ignores this request. Leave avatar selection to the player.'],
+]);
+
+export const CREATOR_VS_NODES = CREATOR_VS_NODES_SNAPSHOT.nodes.map(node => {
+  const reason = INACTIVE_NODES.get(node.name);
+  const limitation = reason && node.fullType === `BS.VisualScripting.${node.name}`
+    ? `Creator SDK 4.0.45 documents this node as inactive in the app and Play Mode. ${reason} Verify other versions separately.`
+    : undefined;
+  return { ...node, limitation };
+});
 
 // Reviewed complete Definition bodies; a changed source hash falls back to warnings.
 // This qualifies declared ports only, never installed/hosted runtime compatibility.
 const COMPLETE_PORT_CONTRACTS: Record<string, string> = {
   'BS.VisualScripting.PersistFileSet': '976e128f6cf8ce65ae3df97c3c99289556de24e7e720153274e163367444249e',
   'BS.VisualScripting.PersistFileGet': '2f4e021dc2e17bcec28e5607e699e188e0f93521b18dc2ea15a694f157c545aa',
-  'BS.VisualScripting.SetSpaceStateValue': '3af2b5a035ea87b7f52f77ca6dc99edd7e8d0d246667697fd24ae9dbb19c0236',
+  'BS.VisualScripting.SetSpaceStateValue': '62c47cad61858f61c8257f42b9bffaf283190a9b2a3ed671d0d52fbf527bf6c2',
 };
 
 export function hasVerifiedCompletePortContract(node: { fullType: string; source: { sha256: string } }): boolean {
@@ -48,6 +68,6 @@ export function inspectCreatorCatalogPort(args: Record<string, unknown>): Record
   const ports = node.ports.filter(port => port.kind === args.kind && port.key === args.key);
   if (ports.length !== 1) return { success: false, error: 'No unambiguous declared port match. It may be inherited, dynamic or absent; inspect the actual Unity graph.',
     fullType: node.fullType, unresolvedPorts: node.unresolvedPorts, runtimeVerified: false };
-  return { success: true, source: 'creator', revision: CREATOR_VS_NODE_INDEX.revision, fullType: node.fullType,
+  return { success: true, source: 'creator', revision: CREATOR_VS_NODE_INDEX.revision, fullType: node.fullType, limitation: node.limitation,
     port: ports[0], evidence: node.source, runtimeVerified: false, guidance: CREATOR_VS_NODE_GUIDANCE };
 }

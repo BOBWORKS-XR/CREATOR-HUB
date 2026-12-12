@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 const { baselines, selectBaseline, assertPreviousStable } = require('./self-update-baselines.cjs');
 
-test('registry retains exact public 0.1.11 through 0.1.21 artifact pins', () => {
+test('registry retains exact public artifact pins through 0.1.28', () => {
   assert.deepEqual(baselines, [
     {
       version: '0.1.11', asset: 'Creator.Hub_0.1.11_x64-setup.exe',
@@ -40,13 +40,18 @@ test('registry retains exact public 0.1.11 through 0.1.21 artifact pins', () => 
       installer: '09dd6563e5e93a533f7ddedc600c785f56d123f55d1e29a8eada6ab3941cf2b3',
       exe: 'b29fe05699196383bbd376f23af934fe9f603761c3de285f16e6c4a3095222f5',
     },
+    {
+      version: '0.1.28', asset: 'Creator.Hub_0.1.28_x64-setup.exe',
+      installer: '1cb612c8cff49950004d0c429cf4b4ddb9adf2e2821ab72e31e8351490cad1b1',
+      exe: '0d0dac1967c65c1f0ba1373949122596825751e87a9a2c27030794d89a6856f8',
+    },
   ]);
   assert.ok(Object.isFrozen(baselines));
   assert.ok(baselines.every(Object.isFrozen));
 });
 
 test('stable targets select the highest pinned version strictly below the target', () => {
-  for (const [target, expected] of [['0.1.12', '0.1.11'], ['0.1.13', '0.1.12'], ['0.1.14', '0.1.12'], ['0.1.15', '0.1.14'], ['0.1.16', '0.1.14'], ['0.1.18', '0.1.14'], ['0.1.19', '0.1.18'], ['0.1.20', '0.1.19'], ['0.1.21', '0.1.20'], ['0.1.22', '0.1.21'], ['1.0.0', '0.1.21']]) {
+  for (const [target, expected] of [['0.1.12', '0.1.11'], ['0.1.13', '0.1.12'], ['0.1.14', '0.1.12'], ['0.1.15', '0.1.14'], ['0.1.16', '0.1.14'], ['0.1.18', '0.1.14'], ['0.1.19', '0.1.18'], ['0.1.20', '0.1.19'], ['0.1.21', '0.1.20'], ['0.1.22', '0.1.21'], ['0.2.0', '0.1.28'], ['1.0.0', '0.1.28']]) {
     assert.equal(selectBaseline(target).version, expected, target);
   }
 });
@@ -86,6 +91,9 @@ test('actual public previous stable must exactly match the selected pins', () =>
   assertPreviousStable('0.1.19', selectBaseline('0.1.20'));
   assertPreviousStable('0.1.20', selectBaseline('0.1.21'));
   assertPreviousStable('0.1.21', selectBaseline('0.1.22'));
+  assertPreviousStable('0.1.28', selectBaseline('0.2.0-rc.1'));
+  assertPreviousStable('0.1.28', selectBaseline('0.2.0'));
+  assert.throws(() => assertPreviousStable('0.1.21', selectBaseline('0.2.0')), /previous public stable Hub/);
   assert.throws(() => assertPreviousStable('0.1.20', selectBaseline('0.1.22')), /previous public stable Hub/);
   assert.throws(() => assertPreviousStable('0.1.14', selectBaseline('0.1.19')), /previous public stable Hub/);
   assert.throws(() => assertPreviousStable('0.1.12', selectBaseline('0.1.16')), /previous public stable Hub/);

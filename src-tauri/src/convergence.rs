@@ -21,12 +21,25 @@ struct LegacyApp {
     path: PathBuf,
 }
 
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct KeptProjects {
+    new_count: usize,
+    review_connections: bool,
+    #[serde(skip)]
+    excluded: std::collections::HashSet<String>,
+    #[serde(skip)]
+    decision: String,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {
     streamlined: bool,
     move_available: bool,
     settings_import_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kept_projects: Option<KeptProjects>,
     enabled: bool,
     required: bool,
     stage: &'static str,
@@ -86,6 +99,7 @@ fn mark_settings_import_recovery(plan: &mut Plan, evidence: SettingsImportRecove
     plan.report.required = true;
     plan.report.move_available = false;
     plan.report.settings_import_available = false;
+    plan.report.kept_projects = None;
     plan.report.retirement_available = false;
     plan.report.keep_current_available = false;
     // A reminder for the pre-import snapshot is not a recovery decision.
@@ -108,6 +122,14 @@ fn preserve_settings_import_recovery(fresh: &mut Plan, prior: Option<&Plan>) -> 
     fresh.settings_import_recovery.is_some()
 }
 
+// The older hosted launcher can only inspect 32 records. The integrated
+// launcher shares its history bound with the Hub migration reader and writer.
+const SETTINGS_HISTORY_LIMIT: usize = if cfg!(feature = "integrated-features") {
+    crate::convergence_recovery::MAX_PRODUCT_HISTORY
+} else {
+    32
+};
+
 fn restore_settings_import_recovery(plan: &mut Plan, base: &stores::Roots) -> Result<(), String> {
     let current = stores::Store::McpCurrent.path(base)?;
     let legacy = stores::Store::McpLegacy.path(base)?;
@@ -127,7 +149,7 @@ fn restore_settings_import_recovery(plan: &mut Plan, base: &stores::Roots) -> Re
                 continue;
             }
             count += 1;
-            if count > 32 {
+            if count > SETTINGS_HISTORY_LIMIT {
                 return Err("Settings recovery history exceeds its review bound.".into());
             }
             let report = crate::convergence_recovery::Transaction::inspect_retained_allowlisted(&path, &allowed)?;
@@ -479,8 +501,6 @@ fn inspect() -> Result<Plan, String> {
         already_reviewed || already_using_hub,
         pending_retirement,
     ));
-    let settings_import_available =
-        !kept_setup && settings_import_available(&snapshots, "review", !uncertain_batch);
     let mut plan = Plan {
         stores: snapshots,
         retained_images: Vec::new(),
@@ -493,7 +513,8 @@ fn inspect() -> Result<Plan, String> {
         report: Report {
             streamlined: cfg!(feature = "integrated-features"),
             move_available: !uncertain_batch,
-            settings_import_available,
+            settings_import_available: false,
+            kept_projects: None,
             enabled: true,
             required,
             stage: "review",
@@ -526,6 +547,10 @@ fn inspect() -> Result<Plan, String> {
             }.into(),
         },
     };
+    plan.report.settings_import_available = !kept_setup && settings_import_available(&plan);
+    if kept_setup && settings_conflict(&plan) {
+        review_kept_projects(&mut plan, &base, &kept_setup_path()?, connection_update)?;
+    }
     restore_settings_import_recovery(&mut plan, &base)?;
     if plan.settings_import_recovery.is_some()
         || plan.stores.iter().any(stores::Snapshot::needs_outcome_review) {
@@ -600,16 +625,69 @@ fn settings_need_review(snapshots: &[stores::Snapshot]) -> bool {
             })
 }
 
-fn settings_import_available(
-    snapshots: &[stores::Snapshot],
-    stage: &str,
-    retry_allowed: bool,
-) -> bool {
-    // Settings-only review does not grant route migration or app retirement.
-    stage == "review"
-        && retry_allowed
-        && !snapshots.iter().any(stores::Snapshot::needs_outcome_review)
-        && settings_need_review(snapshots)
+fn settings_import_available(plan: &Plan) -> bool {
+    if plan.report.stage != "review"
+        || !plan.retry_allowed
+        || plan.stores.iter().any(stores::Snapshot::needs_outcome_review)
+        || !settings_conflict(plan)
+    {
+        return false;
+    }
+    // Only suppress a settings-only offer when the actual import proves there
+    // are no missing folders. Ambiguous inputs and full moves still need review.
+    plan.report.required
+        || !merge_project_settings(
+            plan.stores[0].bytes().unwrap(),
+            plan.stores[1].bytes().unwrap(),
+        )
+        .is_ok_and(|import| import.added == 0)
+}
+
+// Keep is not permission to replay the old batch. A connection update can be
+// reviewed independently in MCP without reconciling the two project lists.
+fn review_kept_projects(
+    plan: &mut Plan,
+    base: &stores::Roots,
+    receipt: &std::path::Path,
+    review_connections: bool,
+) -> Result<(), String> {
+    let saved = read_kept_setup(receipt)?.filter(|s| s.active)
+        .ok_or("Your saved setup choice changed. Check again before importing.")?;
+    let mut excluded = std::collections::HashSet::new();
+    // Neither skipped projects nor subsequently removed current projects are new.
+    for (snapshot, hash) in plan.stores[..2].iter().zip(&saved.store_sha256) {
+        let Some(hash) = hash else { continue };
+        let path = retained_path(&snapshot.store().path(base)?, hash)?;
+        let bytes = stores::storage::read_bytes(&path)?
+            .filter(|b| image_hash(b) == *hash)
+            .ok_or("A saved project list backup changed. No settings were replaced.")?;
+        stores::validate(snapshot.store(), &bytes)?;
+        let config = settings_json::parse_unambiguous(
+            std::str::from_utf8(&bytes).map_err(|_| "Cannot read the backed-up settings.")?,
+        )?;
+        for channel in config["channels"].as_array().ok_or("Cannot read the backed-up project list.")? {
+            excluded.insert(project_key(channel)?);
+        }
+    }
+    let new_count = match merge_excluding(
+        plan.stores[0].bytes().ok_or("Current MCP settings are missing.")?,
+        plan.stores[1].bytes().ok_or("Earlier MCP settings are missing.")?,
+        Some(&excluded),
+    ) {
+        Ok(proposal) => proposal.added,
+        // A full or ambiguous list must never enable import, but need not
+        // prevent the user opening MCP to review their AI clients separately.
+        Err(_) if review_connections => 0,
+        Err(reason) => return Err(reason),
+    };
+    plan.report.required = false;
+    plan.report.move_available = false;
+    plan.report.settings_import_available = new_count > 0;
+    plan.report.kept_projects = (new_count > 0 || review_connections).then_some(KeptProjects {
+        new_count, review_connections, excluded,
+        decision: image_hash(&serde_json::to_vec(&saved).map_err(|_| "Cannot verify the saved setup choice.")?),
+    });
+    Ok(())
 }
 
 fn settings_use_verified_runtime(
@@ -701,6 +779,9 @@ fn close_reviewed_guis(plan: &Plan) -> Result<(), String> {
             }
             if state.gui.is_empty() {
                 continue;
+            }
+            if plan.report.kept_projects.is_some() {
+                return Err("Close the old standalone tool, then check again to add projects. No app was closed.".into());
             }
             platform::window_action(&state.gui, &exe, true)?;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -819,6 +900,7 @@ fn can_retain(plan: &Plan) -> Result<(), String> {
 #[derive(Debug)]
 struct ProjectImport {
     bytes: Vec<u8>,
+    current_only: bool,
     added: usize,
     already_present: usize,
     current_sha256: String,
@@ -844,6 +926,26 @@ fn project_key(channel: &Value) -> Result<String, String> {
 }
 
 fn merge_project_settings(current: &[u8], legacy: &[u8]) -> Result<ProjectImport, String> {
+    merge_excluding(current, legacy, None)
+}
+
+fn reviewed_import(plan: &Plan) -> Result<ProjectImport, String> {
+    let current = plan.stores[0].bytes().ok_or("Current MCP settings are missing.")?;
+    let legacy = plan.stores[1].bytes().ok_or("Earlier MCP settings are missing.")?;
+    if let Some(kept) = &plan.report.kept_projects {
+        let proposal = merge_excluding(current, legacy, Some(&kept.excluded))?;
+        if plan.report.required || !plan.report.settings_import_available
+            || kept.new_count == 0 || kept.new_count != proposal.added {
+            return Err("The new project list changed. Check again before importing.".into());
+        }
+        return Ok(proposal);
+    }
+    merge_project_settings(current, legacy)
+}
+
+fn merge_excluding(
+    current: &[u8], legacy: &[u8], excluded: Option<&std::collections::HashSet<String>>,
+) -> Result<ProjectImport, String> {
     use std::collections::HashSet;
     stores::validate(stores::Store::McpCurrent, current)?;
     stores::validate(stores::Store::McpLegacy, legacy)?;
@@ -878,7 +980,8 @@ fn merge_project_settings(current: &[u8], legacy: &[u8]) -> Result<ProjectImport
         .as_array()
         .ok_or("Cannot read earlier MCP projects.")?
     {
-        if !paths.insert(project_key(channel)?) {
+        let key = project_key(channel)?;
+        if excluded.is_some_and(|kept| kept.contains(&key)) || !paths.insert(key) {
             already_present += 1;
             continue;
         }
@@ -911,6 +1014,7 @@ fn merge_project_settings(current: &[u8], legacy: &[u8]) -> Result<ProjectImport
     stores::validate(stores::Store::McpCurrent, &bytes)?;
     Ok(ProjectImport {
         bytes,
+        current_only: excluded.is_some(),
         added,
         already_present,
         current_sha256: format!("{:x}", Sha256::digest(current)),
@@ -918,7 +1022,7 @@ fn merge_project_settings(current: &[u8], legacy: &[u8]) -> Result<ProjectImport
     })
 }
 
-fn check_settings_recovery(base: &stores::Roots) -> Result<PathBuf, String> {
+fn check_settings_recovery(base: &stores::Roots, plan: &Plan) -> Result<PathBuf, String> {
     let current = stores::Store::McpCurrent.path(base)?;
     let legacy = stores::Store::McpLegacy.path(base)?;
     let journal = current
@@ -936,6 +1040,8 @@ fn check_settings_recovery(base: &stores::Roots) -> Result<PathBuf, String> {
         }
     };
     let allowed = [current, legacy];
+    // A retry after import needs room for the server change, not a second import.
+    let required = 1 + usize::from(settings_conflict(plan));
     let mut count = 0;
     for entry in entries {
         let path = entry
@@ -945,9 +1051,7 @@ fn check_settings_recovery(base: &stores::Roots) -> Result<PathBuf, String> {
             continue;
         }
         count += 1;
-        // The frozen MCP backend accepts 32 records. Reserve one record for
-        // this import and one for the subsequent reviewed server transition.
-        if count >= 31 {
+        if count > SETTINGS_HISTORY_LIMIT - required {
             return Err(
                 "MCP settings recovery history is full for this migration. Existing settings were not replaced; retain and review the completed history before continuing."
                     .into(),
@@ -961,6 +1065,7 @@ fn check_settings_recovery(base: &stores::Roots) -> Result<PathBuf, String> {
     Ok(journal)
 }
 
+#[cfg(test)]
 fn import_missing_projects(plan: &mut Plan, base: &stores::Roots) -> Result<usize, String> {
     can_prepare(plan)?;
     if !settings_conflict(plan) {
@@ -980,6 +1085,9 @@ fn import_reviewed_projects(
 ) -> Result<usize, String> {
     use crate::convergence_recovery::{ReviewedWrite, Transaction};
     can_prepare(plan)?;
+    if import.current_only != plan.report.kept_projects.is_some() {
+        return Err("The import no longer matches your setup choice. Check again.".into());
+    }
     if !settings_conflict(plan) {
         return Err("The settings changed. Check again before importing projects.".into());
     }
@@ -1003,10 +1111,10 @@ fn import_reviewed_projects(
     stores::validate(stores::Store::McpCurrent, &import.bytes)?;
     let mut writes = Vec::new();
     let mut reservations = Vec::new();
-    for saved in &plan.stores[..2] {
+    for (index, saved) in plan.stores[..2].iter().enumerate() {
         let path = saved.store().path(base)?;
         let before = saved.bytes().unwrap();
-        if before != import.bytes {
+        if before != import.bytes && !(import.current_only && index == 1) {
             writes.push(ReviewedWrite::new(
                 "MCP missing-project import",
                 &path,
@@ -1014,8 +1122,7 @@ fn import_reviewed_projects(
                 &import.bytes,
             ));
         } else {
-            // A byte-identical current store is not rewritten. Reserve it while
-            // the other member is published; changed members use transaction guards.
+            // Hold unchanged stores (including a kept legacy list) throughout publication.
             let mut file = stores::storage::protected_options()
                 .open(&path)
                 .map_err(|_| "Current MCP settings are busy. Nothing was imported.")?;
@@ -1027,15 +1134,17 @@ fn import_reviewed_projects(
             reservations.push(file);
         }
     }
-    let journal = check_settings_recovery(base)?;
+    let journal = check_settings_recovery(base, plan)?;
     let original_report = plan.report.clone();
     mark_settings_import_recovery(plan, SettingsImportRecovery::Unconfirmed(journal.clone()));
-    let transaction = Transaction::prepare(&journal, writes)?;
+    let transaction = Transaction::prepare_with_history_limit(
+        &journal, writes, Some(SETTINGS_HISTORY_LIMIT - 1),
+    )?;
     resume_project_import(plan, &transaction)?;
     let mut renewed = Vec::new();
     for (index, previous) in plan.stores.iter().enumerate() {
         let fresh = stores::Snapshot::inspect(previous.store(), base)?;
-        if index <= 1 {
+        if index == 0 || (index == 1 && !import.current_only) {
             if fresh.bytes() != Some(import.bytes.as_slice()) {
                 return Err("Settings changed during import. Keep the backups and review recovery before continuing.".into());
             }
@@ -1336,10 +1445,26 @@ pub async fn keep_current_convergence(handle: tauri::AppHandle) -> Result<Report
     }).await.map_err(|_| "Setup review stopped. Your settings and old records were kept.")?
 }
 
+fn recheck_import_decision(plan: &Plan, fresh: &Plan) -> Result<(), String> {
+    if fresh.report.required != plan.report.required || !fresh.report.settings_import_available
+        || fresh.report.kept_projects != plan.report.kept_projects
+        || fresh.report.review_key != plan.report.review_key
+    {
+        return Err("Your setup changed during review. Check again before adding projects.".into());
+    }
+    can_prepare(fresh)
+}
+
 fn prepare_confirmation(
     settings_only: bool,
     import: Option<&ProjectImport>,
 ) -> (&'static str, &'static str, String) {
+    if let Some(proposal) = import.filter(|p| p.current_only) {
+        return ("Add new MCP projects", "Back up and add", format!(
+            "Add {} new project(s) to Hub?\n\nBoth lists are backed up. The older list stays unchanged. Skipped projects, current preferences and your selection stay as they are.\n\nNo apps will close. AI connections and Unity files stay unchanged.",
+            proposal.added
+        ));
+    }
     let import_message = import.map(|proposal| format!(
         "\n\nMissing projects to import: {}. Earlier entries already listed: {}. Projects are matched by folder and will not be duplicated. Current preferences, selected project and existing project entries are kept. Both original configurations are backed up first, then both active settings files receive the combined project list with current preferences. Older preferences remain in their backup.",
         proposal.added, proposal.already_present
@@ -1375,9 +1500,12 @@ pub async fn prepare_convergence(handle: tauri::AppHandle) -> Result<Report, Str
             recheck(plan)?;
             return Ok(plan.report.clone());
         }
+        if !plan.report.required && !plan.report.settings_import_available {
+            return Err("No saved project import is available. Check settings again.".into());
+        }
         can_prepare(plan)?;
         let import = if settings_conflict(plan) {
-            Some(merge_project_settings(plan.stores[0].bytes().unwrap(), plan.stores[1].bytes().unwrap())?)
+            Some(reviewed_import(plan)?)
         } else { None };
         let settings_only = !plan.report.required && import.is_some();
         let (title, action, message) = prepare_confirmation(settings_only, import.as_ref());
@@ -1387,7 +1515,11 @@ pub async fn prepare_convergence(handle: tauri::AppHandle) -> Result<Report, Str
             return Err("Migration was cancelled. Existing apps and settings were kept.".into());
         }
         can_prepare(plan)?;
-        invalidate_kept_setup(&kept_setup_path()?)?;
+        if import.is_some() {
+            recheck_import_decision(plan, &inspect()?)?;
+        } else if plan.report.required {
+            invalidate_kept_setup(&kept_setup_path()?)?;
+        }
         close_reviewed_guis(plan)?;
         can_prepare(plan)?;
         let mut backups = Vec::new();
@@ -1407,11 +1539,19 @@ pub async fn prepare_convergence(handle: tauri::AppHandle) -> Result<Report, Str
         recheck(plan)?;
         plan.report.backups = backups;
         plan.retained_images = retained_images;
-        let imported = if import.is_some() { Some(import_missing_projects(plan, &roots()?)?) } else { None };
-        can_retain(plan)?;
+        let imported = if let Some(proposal) = &import {
+            recheck_import_decision(plan, &inspect()?)?;
+            Some(import_reviewed_projects(plan, &roots()?, proposal)?)
+        } else { None };
+        if plan.report.kept_projects.is_some() {
+            can_prepare(plan)?;
+        } else {
+            can_retain(plan)?;
+        }
         plan.report.stage = "backed-up";
         plan.report.settings_import_available = false;
         plan.report.message = match imported {
+            Some(count) if plan.report.kept_projects.is_some() => format!("Added {count} new project(s) to Hub. Your older list, preferences, selection and connections were kept."),
             Some(count) if settings_only => format!("Exact backups of both configurations are verified. Imported {count} missing project(s) without duplicates; current preferences, selected project and existing project entries were kept. AI-client settings, Project Setup settings and installed apps were not changed."),
             Some(count) => format!("Exact backups of both configurations are verified. Imported {count} missing project(s) without duplicates; current preferences and existing project entries were kept. Next, review existing AI connections. Old apps have not been removed."),
             None => "Exact settings backups are verified. Next, review existing AI connections. Old apps have not been removed.".into(),
@@ -1603,7 +1743,7 @@ pub async fn migrate_convergence_connections(handle: tauri::AppHandle) -> Result
         let plan = saved
             .as_mut()
             .ok_or("Check existing apps before migration.")?;
-        if plan.report.stage != "backed-up" {
+        if !plan.report.required || plan.report.stage != "backed-up" {
             return Err("Retain verified settings backups before moving connections.".into());
         }
         can_retain(plan)?;
@@ -2104,10 +2244,10 @@ pub async fn move_to_hub(handle: tauri::AppHandle) -> Result<MoveOutcome, String
             can_prepare(plan)?;
             let base = roots()?;
             if read_batch_at(&batch_path()?)?.as_ref().is_some_and(batch_needs_review)
-                && !kept_setup_at(&kept_setup_path()?, &batch_path()?, &base)? {
+                && (settings_conflict(plan) || !kept_setup_at(&kept_setup_path()?, &batch_path()?, &base)?) {
                 return Err("The previous native migration outcome needs review. No write was repeated.".into());
             }
-            check_settings_recovery(&base)?;
+            check_settings_recovery(&base, plan)?;
             let import = if settings_conflict(plan) {
                 Some(merge_project_settings(plan.stores[0].bytes().unwrap(), plan.stores[1].bytes().unwrap())?)
             } else { None };
@@ -2275,9 +2415,7 @@ pub async fn move_to_hub(handle: tauri::AppHandle) -> Result<MoveOutcome, String
             plan.report.recovery_help = Some(recovery_help(Some(phase), &journal.path));
         }
         plan.report.move_available = plan.retry_allowed && plan.report.stage == "review";
-        plan.report.settings_import_available = settings_import_available(
-            &plan.stores, plan.report.stage, plan.retry_allowed,
-        );
+        plan.report.settings_import_available = settings_import_available(plan);
         Ok(MoveOutcome { outcome, phase, report: plan.report.clone(), message })
     }).await.map_err(|_| "Migration outcome is unknown. Keep retained files and review recovery; do not repeat the move.")?
 }
@@ -3578,6 +3716,7 @@ mod tests {
                 streamlined: cfg!(feature = "integrated-features"),
                 move_available: true,
                 settings_import_available: false,
+                kept_projects: None,
                 enabled: true,
                 required: true,
                 stage: "backed-up",
@@ -4084,30 +4223,37 @@ mod tests {
         let journal = base
             .config
             .join("creator-works-mcp/.creator-hub-product-settings");
-        for index in 0..31 {
+        let capacity = if cfg!(feature = "integrated-features") { 128 } else { 32 };
+        let staging = base.config.join("staging");
+        fs::create_dir_all(&journal).unwrap();
+        for index in 0..capacity - 2 {
             let before = fs::read(&path).unwrap();
             let after = serde_json::to_vec(&json!({"channels":[],"auto_start":false,"save":index}))
                 .unwrap();
-            assert!(
-                Transaction::prepare(
-                    &journal,
-                    vec![ReviewedWrite::new(
-                        "Completed fixture save",
-                        &path,
-                        &before,
-                        &after
-                    )]
-                )
-                .unwrap()
-                .resume(|_| true)
-                .unwrap()
-                .completed
-            );
-            if index == 29 {
-                assert!(check_settings_recovery(&base).is_ok());
+            // Populate completed history without rescanning all previous fixtures at each step.
+            let completed = Transaction::prepare(
+                &staging, vec![ReviewedWrite::new("Completed fixture save", &path, &before, &after)],
+            ).unwrap().resume(|_| true).unwrap();
+            assert!(completed.completed);
+            fs::rename(&completed.journal, journal.join(completed.journal.file_name().unwrap())).unwrap();
+            if index == 32 {
+                restore_settings_import_recovery(&mut plan, &base).unwrap();
+                assert!(plan.settings_import_recovery.is_none(), "Completed saves blocked startup");
             }
         }
+        let legacy = stores::Store::McpLegacy.path(&base).unwrap();
+        let first = project("first", &base.local_data.join("First"));
+        let second = project("second", &base.local_data.join("Second"));
+        fs::write(&legacy, serde_json::to_vec(&config_with(vec![first.clone()])).unwrap()).unwrap();
         plan.stores[0] = stores::Snapshot::inspect(stores::Store::McpCurrent, &base).unwrap();
+        plan.stores[1] = stores::Snapshot::inspect(stores::Store::McpLegacy, &base).unwrap();
+        retain_fixture(&mut plan);
+        assert_eq!(import_missing_projects(&mut plan, &base).unwrap(), 1);
+        assert!(!settings_conflict(&plan));
+        assert!(check_settings_recovery(&base, &plan).is_ok(), "The server retry needs only one slot");
+
+        fs::write(&legacy, serde_json::to_vec(&config_with(vec![first, second])).unwrap()).unwrap();
+        plan.stores[1] = stores::Snapshot::inspect(stores::Store::McpLegacy, &base).unwrap();
         retain_fixture(&mut plan);
         assert!(import_missing_projects(&mut plan, &base)
             .unwrap_err()
@@ -4116,12 +4262,22 @@ mod tests {
             snapshot.recheck().unwrap();
         }
         assert_eq!(
-            fs::read_dir(journal)
+            fs::read_dir(&journal)
                 .unwrap()
                 .filter(|entry| entry.as_ref().unwrap().path().is_dir())
                 .count(),
-            31
+            capacity - 1
         );
+        restore_settings_import_recovery(&mut plan, &base).unwrap();
+        assert!(plan.settings_import_recovery.is_none());
+        let before = fs::read(&path).unwrap();
+        let pending = Transaction::prepare(&journal, vec![ReviewedWrite::new(
+            "Pending preference", &path, &before, br#"{"channels":[],"auto_start":true}"#,
+        )]).unwrap();
+        restore_settings_import_recovery(&mut plan, &base).unwrap();
+        assert!(matches!(plan.settings_import_recovery, Some(SettingsImportRecovery::Transaction(_))));
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert!(!pending.inspect().unwrap().completed);
     }
 
     #[test]

@@ -1,13 +1,13 @@
 //! Read-only SDK requirements. Absence is not evidence of incompatibility.
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::Read;
 use std::marker::PhantomData;
 use std::path::{Component, Path};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const PACKAGE_NAME: &str = "com.sidequest.creator-sdk";
 pub const MAX_METADATA_BYTES: usize = 64 * 1024;
@@ -15,6 +15,14 @@ pub const MAX_PROJECT_JSON_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DEPENDENCIES: usize = 128;
 const MAX_CACHE_ENTRIES: usize = 512;
 const REGISTRY: &str = "https://greenfield-registry.sdq.st/com.sidequest.creator-sdk/";
+pub(crate) const REGISTRY_SCOPES: &[&str] = &[
+    PACKAGE_NAME,
+    "com.basis.bundlemanagement",
+    "com.basis.common",
+    "com.basis.sdk",
+    "com.sidequest.ora",
+    "com.sidequest.thirdparty.bouncycastle",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -220,27 +228,42 @@ struct Selection<T> {
 #[derive(Deserialize)]
 struct LockedVersion {
     version: String,
+    source: Option<String>,
 }
 
-/// Non-exact registry ranges, git/file references and absent entries are unknown.
-pub fn manifest_version(bytes: &[u8]) -> Result<Option<String>, String> {
+struct SdkReference {
+    version: Option<String>,
+    allow_cache: bool,
+}
+
+impl SdkReference {
+    fn new(reference: &str, source: Option<&str>) -> Self {
+        let version = exact_version(reference).ok();
+        Self {
+            allow_cache: version.is_some() && matches!(source, None | Some("registry")),
+            version,
+        }
+    }
+}
+
+fn manifest_reference(bytes: &[u8]) -> Result<Option<SdkReference>, String> {
     project_json_bounded(bytes)?;
     let doc: Selection<String> =
         serde_json::from_slice(bytes).map_err(|_| "Invalid project manifest metadata.")?;
     Ok(doc
         .dependencies
         .get(PACKAGE_NAME)
-        .and_then(|v| exact_version(v).ok()))
+        .map(|v| SdkReference::new(v, None)))
 }
 
-pub fn lock_version(bytes: &[u8]) -> Result<Option<String>, String> {
+fn lock_reference(bytes: &[u8]) -> Result<Option<SdkReference>, String> {
     project_json_bounded(bytes)?;
     let doc: Selection<LockedVersion> =
         serde_json::from_slice(bytes).map_err(|_| "Invalid package-lock metadata.")?;
     Ok(doc
         .dependencies
         .get(PACKAGE_NAME)
-        .and_then(|v| exact_version(&v.version).ok()))
+        .map(|v| SdkReference::new(&v.version, v.source.as_deref())))
 }
 
 fn plain(metadata: &Metadata) -> bool {
@@ -535,16 +558,14 @@ fn installed_inner(
         &root.join("Packages/packages-lock.json"),
         MAX_PROJECT_JSON_BYTES,
     )?;
-    let manifest_selection = manifest.map(manifest_version).transpose();
-    let lock_selection = lock.as_deref().map(lock_version).transpose();
+    let manifest_selection = manifest.map(manifest_reference).transpose();
+    let lock_selection = lock.as_deref().map(lock_reference).transpose();
     let (Ok(manifest_selection), Ok(lock_selection)) = (manifest_selection, lock_selection) else {
         return Ok(None);
     };
-    let selected = [manifest_selection.flatten(), lock_selection.flatten()];
-    if selected.iter().flatten().any(|v| v != &expected) {
-        return Ok(None);
-    }
-    if selected.iter().all(Option::is_none) {
+    let references = [manifest_selection.flatten(), lock_selection.flatten()];
+    let mut versions = references.iter().flatten().filter_map(|r| r.version.as_ref());
+    if versions.next() != Some(&expected) || versions.any(|v| v != &expected) {
         return Ok(None);
     }
     let embedded = root.join("Packages").join(PACKAGE_NAME);
@@ -555,6 +576,11 @@ fn installed_inner(
             ));
         }
         return local_document(&embedded.join("package.json"), &expected);
+    }
+    // A renamed embedded package or other custom source can share a registry
+    // version. Never substitute cached registry metadata for that local copy.
+    if references.iter().flatten().any(|r| !r.allow_cache) {
+        return Ok(None);
     }
     let cache = root.join("Library/PackageCache");
     if !check_path(&cache)? {
@@ -652,19 +678,29 @@ fn endpoint(version: Option<&str>) -> Result<reqwest::Url, String> {
     Ok(url)
 }
 
-fn fetch(version: Option<&str>) -> Result<Requirements, String> {
-    let url = endpoint(version)?;
-    let client = reqwest::blocking::Client::builder()
+fn registry_client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
         .build()
-        .map_err(|_| "SDK registry client is unavailable.")?;
+        .map_err(|_| "SDK registry client is unavailable.".to_string())
+}
+
+fn registry_document(
+    client: &reqwest::blocking::Client,
+    url: reqwest::Url,
+    timeout: Duration,
+) -> Result<Option<Vec<u8>>, String> {
     let response = client
         .get(url.clone())
+        .timeout(timeout)
         .send()
         .map_err(|_| "SDK requirements are unknown: official registry request failed.")?;
+    if response.url() == &url && response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     if response.url() != &url || response.status() != reqwest::StatusCode::OK {
         return Err(format!(
             "SDK requirements are unknown: official registry returned {} (redirects are refused).",
@@ -682,10 +718,77 @@ fn fetch(version: Option<&str>) -> Result<Requirements, String> {
         .take(MAX_METADATA_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "SDK requirements are unknown: official response could not be read.")?;
+    bounded(&bytes)?;
+    Ok(Some(bytes))
+}
+
+fn fetch(version: Option<&str>) -> Result<Requirements, String> {
+    let url = endpoint(version)?;
+    let bytes = registry_document(&registry_client()?, url, Duration::from_secs(15))?
+        .ok_or("The selected SDK was not found in the official registry.")?;
     match version {
         Some(version) => parse_exact(&bytes, version),
         None => parse(&bytes),
     }
+}
+
+// Unity's automatic SDK scope repair does not run during batch creation. Follow
+// only exact dependencies hosted by the SDK registry; never redirect Unity packages.
+fn discover_scopes(
+    sdk: &Requirements,
+    mut lookup: impl FnMut(&str, &str) -> Result<Option<Vec<u8>>, String>,
+) -> Result<Vec<String>, String> {
+    let mut scopes: Vec<_> = REGISTRY_SCOPES.iter().map(|s| s.to_string()).collect();
+    let mut queue: VecDeque<_> = sdk.dependencies.clone().into_iter().collect();
+    let mut seen = BTreeSet::new();
+    while let Some((name, version)) = queue.pop_front() {
+        if name == "com.unity" || name.starts_with("com.unity.") || name == PACKAGE_NAME {
+            continue;
+        }
+        if !safe_name(&name) || name.split('.').count() < 3 || exact_version(&version).is_err() {
+            return Err("The SDK has a package reference that Hub cannot verify.".into());
+        }
+        if !seen.insert((name.clone(), version.clone())) {
+            continue;
+        }
+        if seen.len() > 32 {
+            return Err("The SDK needs more registry checks than Hub supports.".into());
+        }
+        let Some(bytes) = lookup(&name, &version)? else {
+            continue; // Another registry may own this package.
+        };
+        bounded(&bytes)?;
+        let package: Document = serde_json::from_slice(&bytes)
+            .map_err(|_| format!("Could not verify the package information for {name}."))?;
+        if package.name != name
+            || package.version != version
+            || package.dependencies.len() > MAX_DEPENDENCIES
+        {
+            return Err(format!("The registry did not confirm {name} {version}."));
+        }
+        if !scopes
+            .iter()
+            .any(|scope| name == *scope || name.starts_with(&format!("{scope}.")))
+        {
+            scopes.push(name);
+        }
+        queue.extend(package.dependencies);
+    }
+    Ok(scopes)
+}
+
+pub(crate) fn creation_scopes(sdk: &Requirements) -> Result<Vec<String>, String> {
+    let client = registry_client()?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    discover_scopes(sdk, |name, version| {
+        let timeout = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|value| !value.is_zero())
+            .ok_or("Dependency checks timed out. Check your connection and try again.")?;
+        let url = reqwest::Url::parse(&format!("{}/{name}/{version}", crate::logic::REGISTRY_URL))
+            .map_err(|_| "Invalid SDK dependency endpoint.")?;
+        registry_document(&client, url, timeout)
+    })
 }
 
 pub fn latest() -> Result<Requirements, String> {
@@ -699,6 +802,64 @@ pub(crate) fn exact(version: &str) -> Result<Requirements, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn new_project_follows_hosted_sdk_packages_without_widening_registry_ownership() {
+        let sdk = parse(&serde_json::to_vec(&json!({
+            "name": PACKAGE_NAME, "version": "4.0.45",
+            "dependencies": {
+                "com.sidequest.flexabody": "0.0.36",
+                "com.gator-dragon-games.jigglephysics": "16.0.4",
+                "com.sidequest.creator-sdk.ui-kit": "0.1.16",
+                "com.unity.inputsystem": "1.4.4",
+                "com.other.unhosted": "1.0.0"
+            }
+        })).unwrap()).unwrap();
+        let mut calls = Vec::new();
+        let scopes = discover_scopes(&sdk, |name, version| {
+            assert!(!name.starts_with("com.unity."));
+            calls.push(name.to_string());
+            if name == "com.other.unhosted" {
+                return Ok(None);
+            }
+            Ok(Some(serde_json::to_vec(&json!({
+                "name": name, "version": version,
+                "dependencies": {"org.future.package": "1.0.0", "com.unity.core": "3.0.0"}
+            })).unwrap()))
+        }).unwrap();
+        assert_eq!(calls.len(), 5);
+        assert_eq!(&scopes[REGISTRY_SCOPES.len()..], [
+            "com.gator-dragon-games.jigglephysics", "com.sidequest.flexabody", "org.future.package"
+        ]);
+    }
+
+    #[test]
+    fn creation_rejects_bad_registry_metadata_before_writing() {
+        let mut sdk = parse(&metadata("4.0.45")).unwrap();
+        sdk.dependencies.insert("com.example.one".into(), "1.0.0".into());
+        for doc in [
+            json!({"name":"com.example.other","version":"1.0.0"}),
+            json!({"name":"com.example.one","version":"2.0.0"}),
+            json!({"name":"com.example.one","version":"1.0.0","dependencies":{"com.bad/../pkg":"1.0.0"}}),
+            json!({"name":"com.example.one","version":"1.0.0","dependencies":{"com.bad.pkg":"file:../folder"}})
+        ] {
+            assert!(discover_scopes(&sdk, |name, _| {
+                assert_eq!(name, "com.example.one");
+                Ok(Some(serde_json::to_vec(&doc).unwrap()))
+            }).is_err());
+        }
+        assert!(discover_scopes(&sdk, |_, _| Err("offline".into())).is_err());
+        assert!(discover_scopes(&sdk, |_, _| Ok(Some(vec![0; MAX_METADATA_BYTES + 1]))).is_err());
+        let mut calls = 0;
+        assert!(discover_scopes(&sdk, |name, version| {
+            calls += 1;
+            Ok(Some(serde_json::to_vec(&json!({
+                "name": name, "version": version,
+                "dependencies": {(format!("org.future.package{calls}")): "1.0.0"}
+            })).unwrap()))
+        }).is_err());
+        assert_eq!(calls, 32);
+    }
 
     fn metadata(version: &str) -> Vec<u8> {
         serde_json::to_vec(&json!({"name":PACKAGE_NAME,"version":version,"unity":"6000.3","unityRelease":"21f1",
@@ -743,10 +904,10 @@ mod tests {
         let manifest = selection_fixture(false, 70 * 1024);
         let lock = selection_fixture(true, 70 * 1024);
         assert_eq!(
-            manifest_version(&manifest).unwrap().as_deref(),
+            manifest_reference(&manifest).unwrap().unwrap().version.as_deref(),
             Some("4.0.25")
         );
-        assert_eq!(lock_version(&lock).unwrap().as_deref(), Some("4.0.25"));
+        assert_eq!(lock_reference(&lock).unwrap().unwrap().version.as_deref(), Some("4.0.25"));
         write(root.path(), "Packages/manifest.json", &manifest);
         write(root.path(), "Packages/packages-lock.json", &lock);
         write(
@@ -781,12 +942,8 @@ mod tests {
         ] {
             let allowed = selection_fixture(locked, MAX_PROJECT_JSON_BYTES);
             let refused = selection_fixture(locked, MAX_PROJECT_JSON_BYTES + 1);
-            let parser = if locked {
-                lock_version
-            } else {
-                manifest_version
-            };
-            assert_eq!(parser(&allowed).unwrap().as_deref(), Some("4.0.25"));
+            let parser = if locked { lock_reference } else { manifest_reference };
+            assert_eq!(parser(&allowed).unwrap().unwrap().version.as_deref(), Some("4.0.25"));
             assert!(parser(&refused).is_err());
             write(root.path(), relative, &allowed);
             assert_eq!(
@@ -888,17 +1045,17 @@ mod tests {
     #[test]
     fn selection_parsers_require_exact_actionable_versions() {
         assert_eq!(
-            manifest_version(br#"{"dependencies":{"com.sidequest.creator-sdk":"4.0.25"}}"#)
-                .unwrap(),
+            manifest_reference(br#"{"dependencies":{"com.sidequest.creator-sdk":"4.0.25"}}"#)
+                .unwrap().unwrap().version,
             Some("4.0.25".into())
         );
         assert_eq!(
-            manifest_version(br#"{"dependencies":{"com.sidequest.creator-sdk":"file:../sdk"}}"#)
-                .unwrap(),
+            manifest_reference(br#"{"dependencies":{"com.sidequest.creator-sdk":"file:../sdk"}}"#)
+                .unwrap().unwrap().version,
             None
         );
-        assert_eq!(lock_version(br#"{"dependencies":{"com.sidequest.creator-sdk":{"version":"4.0.25","source":"registry"}}}"#).unwrap(), Some("4.0.25".into()));
-        assert!(lock_version(br#"{"dependencies":{"com.sidequest.creator-sdk":{"version":"4.0.25","version":"4.0.26"}}}"#).is_err());
+        assert_eq!(lock_reference(br#"{"dependencies":{"com.sidequest.creator-sdk":{"version":"4.0.25","source":"registry"}}}"#).unwrap().unwrap().version, Some("4.0.25".into()));
+        assert!(lock_reference(br#"{"dependencies":{"com.sidequest.creator-sdk":{"version":"4.0.25","version":"4.0.26"}}}"#).is_err());
     }
     #[test]
     fn embedded_inspection_is_read_only_and_bound_to_selection() {
@@ -1117,6 +1274,53 @@ mod tests {
         .unwrap();
         assert!(installed(root.path(), "4.0.25").is_err());
     }
+    #[test]
+    fn custom_selections_cannot_authorize_registry_cache_even_with_held_manifest() {
+        let root = project("4.0.38");
+        write(
+            root.path(),
+            "Library/PackageCache/com.sidequest.creator-sdk@4.0.38/package.json",
+            &metadata("4.0.38"),
+        );
+        for (reference, source, locked) in [
+            ("4.0.38", "embedded", "file:CustomSdk"),
+            ("4.0.38", "embedded", "4.0.38"),
+            ("4.0.38", "local", "file:../CustomSdk"),
+            ("4.0.38", "git", "4.0.38"),
+            ("4.0.38", "registry", "file:CustomSdk"),
+            ("file:../CustomSdk", "registry", "4.0.38"),
+        ] {
+            let manifest = serde_json::to_vec(&json!({"dependencies": {PACKAGE_NAME:reference}})).unwrap();
+            write(root.path(), "Packages/manifest.json", &manifest);
+            write(root.path(), "Packages/packages-lock.json", &serde_json::to_vec(&json!({
+                "dependencies": {PACKAGE_NAME: {"version":locked, "source":source}}
+            })).unwrap());
+            assert_eq!(installed(root.path(), "4.0.38").unwrap(), None, "{reference} {source} {locked}");
+            assert_eq!(installed_with_manifest(root.path(), "4.0.38", &manifest).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn canonical_embedded_metadata_still_wins_over_the_same_version_cache() {
+        let root = project("4.0.38");
+        write(
+            root.path(),
+            "Library/PackageCache/com.sidequest.creator-sdk@4.0.38/package.json",
+            &metadata("4.0.38"),
+        );
+        write(
+            root.path(),
+            "Packages/packages-lock.json",
+            br#"{"dependencies":{"com.sidequest.creator-sdk":{"version":"file:com.sidequest.creator-sdk","source":"embedded"}}}"#,
+        );
+        let local = br#"{"name":"com.sidequest.creator-sdk","version":"4.0.38","dependencies":{"com.unity.inputsystem":"1.20.0"}}"#;
+        let path = "Packages/com.sidequest.creator-sdk/package.json";
+        write(root.path(), path, local);
+        assert_eq!(installed(root.path(), "4.0.38").unwrap(), Some(parse(local).unwrap()));
+        write(root.path(), path, b"unreadable");
+        assert_eq!(installed(root.path(), "4.0.38").unwrap(), None);
+    }
+
     #[test]
     fn package_cache_matches_version_or_hash_folders_and_rejects_conflicts() {
         let root = project("4.0.25");

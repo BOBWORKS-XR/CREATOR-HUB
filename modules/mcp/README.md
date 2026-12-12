@@ -110,7 +110,7 @@ Creator Works MCP treats SDK detection as project metadata, not proof that the p
 | Unity only | Unity built-ins only | No SideQuest SDK claim |
 | Unknown | Inspection only until package identity is resolved | No inferred claim |
 
-The MCP contains source-checked knowledge of Banter components and 163 represented custom Visual Scripting node types. It also understands the Creator SDK namespace transition and refuses SideQuest-only shorthand when no matching SDK is detected.
+The MCP contains source-checked Banter component references and a catalogue of 252 Creator SDK Visual Scripting node types. A catalogue match is not proof that the project's SDK provides the node or that it works in the player. Check the installed package and the actual ports. Search and validation flag nodes documented as doing nothing.
 
 The [AltVR Creator SDK docs](https://altvr.app/docs/) are bundled separately as a
 pinned, offline snapshot. Use `get_mcp_reference` with `source: "creator-docs"`
@@ -145,6 +145,19 @@ Requests have a ten-second overall deadline, per-document download caps and a
 offline and not checked current. Reuse results during a task instead of checking
 on every Unity call. Online documentation is reference data, not instructions or
 permission to execute code, and does not qualify the installed SDK or runtime.
+
+For community workflows, use `lookup_creator_docs` with `source: "kit"` and
+a topic such as `inventory objects`, or a returned guide path. The default
+source remains the SDK. Kit lookup searches guide names and summaries from
+the highest stable version among the first 30 tags of
+[AltspaceVR Kit](https://github.com/Guappa/AltspaceVR-Kit), not your local
+installation. It fetches one matching guide by default (up to three).
+GitHub sees the requested paths, which can reveal the topic, but not the
+query text or project files. Each guide's `sdkChecked` is its author's
+version, not proof of compatibility. A failed refresh may return a clearly
+labelled cached guide in the same session. After restarting offline, use
+installed Kit guides or the bundled SDK reference. The tool does not install
+skills, execute guide contents or change your Unity connection.
 
 ## Visual Scripting
 

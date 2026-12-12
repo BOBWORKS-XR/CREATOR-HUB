@@ -7,6 +7,7 @@
   function report(value) {
     const text = (item, limit = 4096) => typeof item === 'string' && item.length <= limit;
     const list = items => Array.isArray(items) && items.length <= 64 && items.every(item => text(item));
+    const kept = value?.keptProjects;
     if (!value || typeof value.enabled !== 'boolean' || typeof value.required !== 'boolean'
       || !stages.has(value.stage) || !list(value.settings) || !list(value.backups)
       || !text(value.message, 8192) || !Array.isArray(value.legacyApps) || value.legacyApps.length > 8
@@ -16,6 +17,11 @@
       || (value.moveAvailable !== undefined && typeof value.moveAvailable !== 'boolean')
       || (value.settingsImportAvailable !== undefined && typeof value.settingsImportAvailable !== 'boolean')
       || (value.keepCurrentAvailable !== undefined && typeof value.keepCurrentAvailable !== 'boolean')
+      || (kept != null && (!Number.isInteger(kept.newCount) || kept.newCount < 0 || kept.newCount > 256
+        || typeof kept.reviewConnections !== 'boolean' || !['review', 'backed-up'].includes(value.stage)
+        || value.required || value.moveAvailable !== false || value.recoveryHelp != null
+        || value.retirementAvailable || value.keepCurrentAvailable
+        || value.settingsImportAvailable !== (value.stage === 'review' && kept.newCount > 0)))
       || (value.recoveryHelp != null && !text(value.recoveryHelp, 16384))
       || (value.reviewKey != null && (typeof value.reviewKey !== 'string' || !/^[a-f0-9]{64}$/.test(value.reviewKey)))
       || (value.stage === 'complete' && (value.required || value.retirementAvailable === true || value.legacyApps.length))) {
@@ -25,12 +31,29 @@
       streamlined: value.streamlined === true,
       moveAvailable: value.moveAvailable !== false,
       settingsImportAvailable: value.settingsImportAvailable === true,
+      keptProjects: kept == null ? null : { newCount: kept.newCount, reviewConnections: kept.reviewConnections },
       keepCurrentAvailable: value.keepCurrentAvailable === true,
       settings: [...value.settings], backups: [...value.backups], message: value.message,
       reviewKey: value.reviewKey || null,
       recoveryHelp: value.recoveryHelp || null,
       retirementAvailable: value.retirementAvailable === true,
       legacyApps: value.legacyApps.map(app => ({ name: app.name, path: app.path })) };
+  }
+
+  function hasReview(value) {
+    return value.enabled && (value.required || value.settingsImportAvailable || value.keptProjects?.reviewConnections
+      || value.recoveryHelp || value.keepCurrentAvailable);
+  }
+
+  function reviewLabel(value) {
+    return value && !value.required && (value.settingsImportAvailable || value.keptProjects)
+      ? 'Review saved MCP settings' : 'Review migration';
+  }
+
+  function hideReview(button) {
+    if (!button) return;
+    button.hidden = true;
+    button.style?.setProperty('display', 'none');
   }
 
   function reminderMatches(key) {
@@ -56,13 +79,14 @@
       let current, initialError;
       try { current = report(await native.invoke('convergence_status')); }
       catch (reason) { initialError = reason; }
-      if (!initialError && (!current.enabled || (!current.required && !current.settingsImportAvailable && !current.recoveryHelp && !current.keepCurrentAvailable))) {
+      if (!initialError && !hasReview(current)) {
         const reopen = resumeButton || (current.streamlined && document.querySelector('#convergence-reopen'));
-        if (reopen) { reopen.hidden = true; reopen.style?.setProperty('display', 'none'); }
+        hideReview(reopen);
         active = undefined; resolve(); return;
       }
       const reopen = document.querySelector('#convergence-reopen');
       if (reopen) {
+        reopen.textContent = reviewLabel(current);
         reopen.hidden = false;
         reopen.style?.removeProperty('display');
         if (resumeButton !== reopen) {
@@ -80,8 +104,6 @@
       if (Object.values(elements).some(node => !node)) throw new Error('The migration guide is unavailable. Existing apps are kept.');
       const { dialog, title, summary, details, error, prepare, connections, retire, refresh, later } = elements;
       const streamlined = current?.streamlined === true || (!current && native.integratedFeatures === true);
-      const settingsOnly = current?.required === false && current.settingsImportAvailable;
-      if (reopen) reopen.textContent = settingsOnly ? 'Review saved MCP settings' : 'Review migration';
       const move = streamlined && document.querySelector('#convergence-move');
       const progress = streamlined && document.querySelector('#convergence-progress');
       const explanation = document.querySelector('#convergence-explanation');
@@ -92,12 +114,13 @@
       const copyRecovery = document.querySelector('#convergence-copy-recovery');
       const copyStatus = document.querySelector('#convergence-copy-status');
       const keepCurrent = document.querySelector('#convergence-keep-current');
+      const openMcp = document.querySelector('#convergence-open-mcp');
       if (streamlined && (!move || !progress || !explanation || !backupDetails)) throw new Error('The migration guide is unavailable. Existing apps are kept.');
       if (explanation) explanation.hidden = !streamlined;
       const locked = [...document.body.children].filter(node => node !== dialog && !node.inert);
       const previousFocus = document.activeElement;
       let busy = false, ended = false, reminderSaveFailed = false, stopped = false, phase = '', result = '', unlisten;
-      let currentKept = false;
+      let currentKept = false, imported = false, inspectionFailed = false;
       prepare.textContent = 'Back up and continue';
       connections.textContent = 'Move existing connections';
       later.textContent = 'Keep existing apps for now';
@@ -116,6 +139,13 @@
       }
       function render() {
         const stage = current?.stage || 'review';
+        const kept = current?.keptProjects;
+        const settingsOnly = current?.required === false && (current.settingsImportAvailable || imported || kept);
+        const noReview = current && stage === 'review' && !hasReview(current);
+        if (reopen) {
+          reopen.textContent = reviewLabel(current);
+          if (noReview || (currentKept && !kept)) hideReview(reopen);
+        }
         title.textContent = stage === 'review' ? 'Move to unified Creator Hub'
           : stage === 'backed-up' ? 'Review existing connections'
           : stage === 'complete' ? 'Migration complete' : 'Connections reviewed';
@@ -132,7 +162,7 @@
         details.replaceChildren(...rows.map(value => {
           const item = document.createElement('li'); item.textContent = value; return item;
         }));
-        const writable = current?.enabled === true && (current.required === true || (settingsOnly && current.settingsImportAvailable));
+        const writable = !inspectionFailed && current?.enabled === true && (current.required || current.settingsImportAvailable);
         prepare.hidden = stage !== 'review';
         connections.hidden = stage !== 'backed-up';
         retire.hidden = stage !== 'connections-reviewed' || !current?.retirementAvailable;
@@ -151,7 +181,11 @@
           copyRecovery.disabled = busy || recovery.hidden;
           copyStatus.textContent = '';
         }
-        if (importExplanation) importExplanation.hidden = !settingsOnly || stage !== 'review';
+        if (importExplanation) importExplanation.hidden = !settingsOnly || Boolean(kept) || stage !== 'review';
+        if (openMcp) {
+          openMcp.hidden = !kept?.reviewConnections || noReview;
+          openMcp.disabled = busy || inspectionFailed || openMcp.hidden;
+        }
         if (streamlined && !settingsOnly) {
           title.textContent = stage === 'complete' ? 'Move complete' : current?.recoveryHelp ? 'Finish setting up Hub' : 'Move to Hub';
           summary.textContent = stage === 'complete' ? 'Your existing setup is now managed in Creator Hub.'
@@ -160,7 +194,7 @@
           explanation.hidden = Boolean(current?.recoveryHelp);
           if (backupDetails) backupDetails.hidden = !details.childElementCount;
           prepare.hidden = connections.hidden = retire.hidden = true;
-          move.hidden = stage === 'complete' || stopped || stage !== 'review' || !current?.moveAvailable;
+          move.hidden = stopped || stage !== 'review' || !current?.required || !current.moveAvailable;
           move.disabled = busy || !writable || stopped || !current?.moveAvailable;
           later.textContent = stage === 'complete' ? 'Continue in Hub' : 'Not now';
           refresh.hidden = busy || stage === 'complete' || (!stopped && stage === 'review' && current?.moveAvailable);
@@ -172,7 +206,6 @@
           progress.hidden = !progress.textContent;
         }
         if (settingsOnly) {
-          const imported = stage === 'backed-up' && !current.settingsImportAvailable;
           title.textContent = imported ? 'Saved MCP projects imported' : 'Import saved MCP projects';
           summary.textContent = imported
             ? 'Current preferences and project selection were kept. Original settings are backed up.'
@@ -182,19 +215,33 @@
           if (move) move.hidden = true;
           if (progress) progress.hidden = true;
           connections.hidden = retire.hidden = true;
-          prepare.hidden = imported || !current?.settingsImportAvailable;
+          prepare.hidden = imported || !current.settingsImportAvailable;
           prepare.textContent = 'Back up and import projects';
           refresh.hidden = imported || (error.hidden && current.settingsImportAvailable);
           refresh.textContent = 'Check again';
           later.textContent = imported ? 'Continue in Hub' : reminderSaveFailed ? 'Continue without saving reminder' : 'Not now';
+          if (kept) {
+            const projects = kept.newCount === 1 ? 'project' : 'projects';
+            const count = `${kept.newCount} new ${projects}`;
+            title.textContent = imported ? 'New MCP projects imported' : currentKept ? 'Current setup kept'
+              : current.settingsImportAvailable ? 'Import new MCP projects' : 'Review MCP connections';
+            summary.textContent = imported
+              ? `Hub imported ${count}. Your older list, apps and connections are unchanged.`
+              : current.settingsImportAvailable
+                ? `Add only ${count} to Hub. Skipped folders stay skipped. Your older list, apps and connections stay unchanged.`
+                : currentKept ? 'Your settings were backed up.' : 'Your current setup is unchanged.';
+            if (kept.reviewConnections) summary.textContent += ' To check connections separately, open MCP and choose Review selected connections.';
+            prepare.textContent = `Import new ${projects}`;
+            refresh.hidden = imported;
+          }
         }
         if (keepCurrent) {
           keepCurrent.hidden = currentKept || current?.keepCurrentAvailable !== true;
           keepCurrent.disabled = busy || current?.enabled !== true || keepCurrent.hidden;
         }
-        if (currentKept) {
+        if ((currentKept && !kept) || noReview) {
           title.textContent = 'Current setup kept';
-          summary.textContent = current.message;
+          summary.textContent = currentKept ? current.message : 'There is nothing to review right now.';
           prepare.hidden = connections.hidden = retire.hidden = refresh.hidden = true;
           if (move) move.hidden = true;
           if (progress) progress.hidden = true;
@@ -213,6 +260,7 @@
         later.removeEventListener('click', laterClick);
         if (move) move.removeEventListener('click', moveClick);
         keepCurrent?.removeEventListener('click', keepCurrentClick);
+        openMcp?.removeEventListener('click', openMcpClick);
         copyRecovery?.removeEventListener('click', copyRecoveryClick);
         if (typeof unlisten === 'function') unlisten();
         locked.forEach(node => { node.inert = false; });
@@ -222,11 +270,35 @@
         event.preventDefault();
         if (streamlined && !busy) laterClick(event);
       }
+      function finish() {
+        ended = true; dialog.close(); release();
+        if (previousFocus?.isConnected && !previousFocus.inert) previousFocus.focus({ preventScroll: true });
+        resolve();
+      }
+      function openMcpClick(event) {
+        event.preventDefault();
+        if (ended || busy || !dialog.open || openMcp.hidden || openMcp.disabled || !current?.keptProjects?.reviewConnections) return;
+        const menu = document.querySelector('#suite-menu [data-view="mcp"]');
+        if (!menu || native.integratedFeatures !== true || window.CreatorHubNative !== native) {
+          showError('The MCP page is unavailable.'); return;
+        }
+        finish();
+        // Startup resumes after the dialog closes and restores its own page first.
+        // Use the ordinary menu selection only once the shell releases its startup lock.
+        const startup = document.querySelector('#retry-startup');
+        if (!startup?.disabled) { menu.click(); return; }
+        const ready = new MutationObserver(() => {
+          if (startup.disabled) return;
+          ready.disconnect();
+          if (startup.hidden && !active) menu.click();
+        });
+        ready.observe(startup, { attributes: true, attributeFilter: ['disabled'] });
+      }
       function laterClick(event) {
         event.preventDefault();
         if (ended || busy || later.disabled || !dialog.open) return;
-        const imported = settingsOnly && current?.stage === 'backed-up' && !current.settingsImportAvailable;
-        if (!currentKept && current?.stage !== 'complete' && !imported && current?.reviewKey && reopen && !reminderSaveFailed) {
+        const finished = current && (!hasReview(current) || (currentKept && !current.keptProjects));
+        if (!finished && !imported && current?.reviewKey && reopen && !reminderSaveFailed) {
           try {
             window.localStorage.setItem(REMINDER, JSON.stringify({ schemaVersion: 1, reviewKey: current.reviewKey }));
             if (!reminderMatches(current.reviewKey)) throw new Error('Reminder readback failed');
@@ -236,17 +308,14 @@
             render(); return;
           }
         }
-        if ((currentKept || current?.stage === 'complete' || imported) && reopen) {
-          reopen.hidden = true;
-          reopen.style?.setProperty('display', 'none');
-        }
-        ended = true; dialog.close(); release();
-        if (previousFocus?.isConnected && !previousFocus.inert) previousFocus.focus({ preventScroll: true });
-        resolve();
+        if (finished) hideReview(reopen);
+        finish();
       }
       async function change(command, from, to) {
-        if (ended || busy || !dialog.open || current?.stage !== from
-          || current.enabled !== true || (!current.required && !(settingsOnly && current.settingsImportAvailable))) return;
+        if (ended || busy || inspectionFailed || !dialog.open || current?.stage !== from
+          || current.enabled !== true || (!current.required && !current.settingsImportAvailable)) return;
+        const settingsOnly = !current.required;
+        const kept = current.keptProjects;
         if (window.CreatorHubNative !== native || native.convergencePersistence !== true) {
           showError('Native migration support changed. Existing apps are kept.'); return;
         }
@@ -254,29 +323,41 @@
         try {
           const next = report(await native.invoke(command));
           if (![from, to].includes(next.stage)) throw new Error('The native migration phase changed unexpectedly. Review again before continuing.');
+          if ((kept || next.keptProjects) && (!kept || next.stage !== 'backed-up' || !next.enabled
+            || next.keptProjects?.newCount !== kept.newCount || next.keptProjects.reviewConnections !== kept.reviewConnections)) {
+            throw new Error('The imported projects did not match the review. Check again before continuing.');
+          }
           if (settingsOnly && (next.required || (next.stage === 'backed-up' && next.settingsImportAvailable))) throw new Error('Settings import could not be verified. Check retained settings before continuing.');
+          imported = settingsOnly && next.stage === 'backed-up';
           current = next;
-        } catch (reason) { showError(reason); }
+        } catch (reason) {
+          showError(reason, kept ? 'Import was not confirmed. Check again or choose Not now.' : undefined);
+        }
         finally { busy = false; render(); }
       }
       function prepareClick(event) {
-        event.preventDefault(); void change('prepare_convergence', 'review', 'backed-up');
+        event.preventDefault();
+        if (prepare.hidden || prepare.disabled) return;
+        void change('prepare_convergence', 'review', 'backed-up');
       }
       function connectionsClick(event) {
-        event.preventDefault(); void change('migrate_convergence_connections', 'backed-up', 'connections-reviewed');
+        event.preventDefault();
+        if (connections.hidden || connections.disabled) return;
+        void change('migrate_convergence_connections', 'backed-up', 'connections-reviewed');
       }
       function retireClick(event) {
         event.preventDefault();
-        if (!current?.retirementAvailable || retire.disabled) return;
+        if (!current?.retirementAvailable || retire.hidden || retire.disabled) return;
         void change('retire_convergence_apps', 'connections-reviewed', 'complete');
       }
       async function moveClick(event) {
         event.preventDefault();
-        if (ended || busy || stopped || move.disabled || !dialog.open || current?.stage !== 'review'
+        if (ended || busy || stopped || move.hidden || move.disabled || !dialog.open || current?.stage !== 'review'
           || current.enabled !== true || current.required !== true) return;
         if (window.CreatorHubNative !== native || native.convergencePersistence !== true) {
           showError('Native migration support changed. Existing data are kept.'); return;
         }
+        let declined = false;
         busy = true; phase = 'review'; result = ''; error.hidden = true; render();
         try {
           const outcome = await native.invoke('move_to_hub');
@@ -286,9 +367,18 @@
             throw new Error('The native migration outcome is unknown. Keep retained files; do not repeat the move.');
           }
           const next = report(outcome.report);
-          if (!next.streamlined || (outcome.outcome === 'complete') !== (next.stage === 'complete')
-            || (outcome.outcome === 'cancelled' && next.stage !== 'review')) {
+          if (!next.streamlined || (outcome.outcome === 'complete') !== (next.stage === 'complete')) {
             throw new Error('Native completion could not be verified. Keep retained files and review the outcome.');
+          }
+          if (outcome.outcome === 'cancelled') {
+            // Only the native review's Not now precedes all migration writes.
+            if (outcome.phase !== 'review' || phase !== 'review' || next.stage !== 'review'
+              || !next.reviewKey || next.reviewKey !== current.reviewKey || !next.enabled || !next.required
+              || !next.moveAvailable || next.backups.length || next.recoveryHelp || next.keepCurrentAvailable
+              || next.retirementAvailable || window.CreatorHubNative !== native || native.convergencePersistence !== true) {
+              throw new Error('Native cancellation could not be verified. Check the retained outcome.');
+            }
+            declined = true;
           }
           current = next; result = outcome.message;
           stopped = outcome.outcome === 'stopped';
@@ -314,10 +404,11 @@
           stopped = true;
           showError(`Outcome needs review; no automatic retry was started. ${String(reason).slice(0, 2000)}`);
         } finally { busy = false; render(); }
+        if (declined) laterClick(event);
       }
       async function refreshClick(event) {
         event.preventDefault();
-        if (ended || busy || refresh.disabled || !dialog.open) return;
+        if (ended || busy || refresh.hidden || refresh.disabled || !dialog.open) return;
         if (window.CreatorHubNative !== native || native.convergencePersistence !== true) {
           showError('Native migration support changed. Existing data are kept.'); return;
         }
@@ -325,10 +416,10 @@
         try {
           const next = report(await native.invoke(streamlined ? 'inspect_convergence_outcome' : 'refresh_convergence'));
           if (streamlined && !next.streamlined) throw new Error('Native migration support changed. Keep retained files.');
-          current = next;
+          current = next; currentKept = false; imported = false; inspectionFailed = false;
           stopped = false; result = streamlined ? current.message : ''; phase = '';
         }
-        catch (reason) { showError(reason); }
+        catch (reason) { inspectionFailed = true; showError(reason); }
         finally { busy = false; render(); }
       }
       async function keepCurrentClick(event) {
@@ -347,7 +438,6 @@
             throw new Error('The native keep-current outcome could not be verified. Check the retained state before continuing.');
           }
           current = next; currentKept = true;
-          if (reopen) { reopen.hidden = true; reopen.style?.setProperty('display', 'none'); }
         } catch (reason) {
           showError(reason, 'Your current setup was not confirmed. Keep the saved files and recovery records. Check again, or choose Not now to return to Hub. No automatic retry was started.');
         } finally { busy = false; render(); }
@@ -373,6 +463,7 @@
       later.addEventListener('click', laterClick);
       if (move) move.addEventListener('click', moveClick);
       keepCurrent?.addEventListener('click', keepCurrentClick);
+      openMcp?.addEventListener('click', openMcpClick);
       copyRecovery?.addEventListener('click', copyRecoveryClick);
       if (streamlined && typeof window.__TAURI__?.event?.listen === 'function') {
         try {

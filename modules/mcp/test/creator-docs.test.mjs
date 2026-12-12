@@ -9,15 +9,22 @@ import { registerTools } from '../dist/tools/index.js';
 import { collectCreatorDocs, blobHash, sha256 } from '../scripts/sync-creator-docs.mjs';
 
 test('all pinned SDK pages and licence retain their exact source hashes', () => {
-  assert.equal(CREATOR_DOCS_SNAPSHOT.revision, 'bf638cb228f4bd5633c0ecb403d8aecfbab703f7');
-  assert.equal(CREATOR_DOCS_SNAPSHOT.pages.length, 49);
-  assert.equal(new Set(CREATOR_DOCS_SNAPSHOT.pages.map(page => page.path)).size, 49);
+  assert.equal(CREATOR_DOCS_SNAPSHOT.repository, 'https://github.com/SideQuestVR/CreatorSDK');
+  assert.equal(CREATOR_DOCS_SNAPSHOT.revision, 'fc29250c173d9492fb418a4ab3de2f0908d2927e');
+  assert.equal(CREATOR_DOCS_SNAPSHOT.pages.length, 95);
+  assert.equal(new Set(CREATOR_DOCS_SNAPSHOT.pages.map(page => page.path)).size, 95);
+  let totalBytes = 0;
   for (const input of [CREATOR_DOCS_SNAPSHOT.license, CREATOR_DOCS_SNAPSHOT.sidebar, ...CREATOR_DOCS_SNAPSHOT.pages]) {
     const bytes = Buffer.from(input.text);
+    totalBytes += bytes.length;
     assert.equal(sha256(bytes), input.sha256);
     assert.equal(blobHash(bytes), input.blobSha);
-    assert.ok(input.sourceUrl.includes(`/${CREATOR_DOCS_SNAPSHOT.revision}/`));
+    const path = input === CREATOR_DOCS_SNAPSHOT.license || input === CREATOR_DOCS_SNAPSHOT.sidebar
+      ? input.path : `Docs/${input.path}`;
+    assert.equal(input.sourceUrl, `https://raw.githubusercontent.com/SideQuestVR/CreatorSDK/${CREATOR_DOCS_SNAPSHOT.revision}/${path}`);
   }
+  assert.equal(totalBytes, 1040832);
+  assert.equal(CREATOR_DOCS_SNAPSHOT.license.sha256, '13a77431376172fc19640b667dd2b1c689e5a013ebf5fa8fa93f58f9c5b66504');
   assert.match(CREATOR_DOCS_SNAPSHOT.license.text, /Copyright \(c\) 2024 SideQuest/);
   const sidebarPaths = [...CREATOR_DOCS_SNAPSHOT.sidebar.text.matchAll(/\]\(\/(.*?)\)/g)]
     .map(([, path]) => path || 'README.md').sort();
@@ -79,7 +86,7 @@ test('resource index includes provenance and licence, not a full documentation d
   const response = handleResourceRead('creator://docs-index', config);
   const index = JSON.parse(response.contents[0].text);
   assert.deepEqual(index, CREATOR_DOCS_INDEX);
-  assert.equal(index.pages.length, 49);
+  assert.equal(index.pages.length, 95);
   assert.ok(index.pages.every(page => !Object.hasOwn(page, 'text')));
 });
 
@@ -94,9 +101,15 @@ function fixture(options = {}) {
     const bytes = Buffer.from(text);
     return { path, type: 'blob', size: bytes.length, sha: blobHash(bytes) };
   }) };
-  return async url => {
-    if (url.includes('/git/trees/')) return new Response(JSON.stringify(tree));
-    const key = url.split(`/${CREATOR_DOCS_SNAPSHOT.revision}/`)[1];
+  return async (url, init) => {
+    assert.equal(init.redirect, 'error');
+    const revision = CREATOR_DOCS_SNAPSHOT.revision;
+    if (url === `https://api.github.com/repos/SideQuestVR/CreatorSDK/git/trees/${revision}?recursive=1`) {
+      return new Response(JSON.stringify(tree));
+    }
+    const prefix = `https://raw.githubusercontent.com/SideQuestVR/CreatorSDK/${revision}/`;
+    assert.ok(url.startsWith(prefix), url);
+    const key = url.slice(prefix.length);
     assert.ok(Object.hasOwn(texts, key), url);
     return new Response(key === 'Docs/README.md' && options.corrupt
       ? 'X'.repeat(Buffer.byteLength(texts[key])) : texts[key]);
@@ -105,6 +118,7 @@ function fixture(options = {}) {
 
 test('snapshot importer accepts only complete pinned content with reviewed licence', async () => {
   const result = await collectCreatorDocs(CREATOR_DOCS_SNAPSHOT.revision, fixture());
+  assert.equal(result.repository, 'https://github.com/SideQuestVR/CreatorSDK');
   assert.equal(result.pages.length, 2);
   assert.equal(result.pages.find(page => page.path === 'javascript-api/new.md').url, 'https://altvr.app/docs/javascript-api/new');
   await assert.rejects(collectCreatorDocs('feature/greenfield', fixture()), /immutable SDK commit/);
@@ -112,4 +126,14 @@ test('snapshot importer accepts only complete pinned content with reviewed licen
   await assert.rejects(collectCreatorDocs(CREATOR_DOCS_SNAPSHOT.revision, fixture({ corrupt: true })), /size changed|content differs/);
   await assert.rejects(collectCreatorDocs(CREATOR_DOCS_SNAPSHOT.revision,
     fixture({ license: CREATOR_DOCS_SNAPSHOT.license.text + '\nAdditional restriction.\n' })), /changed SDK licence/);
+});
+
+test('snapshot importer rejects a tree one byte over 1 MiB before requesting any blobs', async () => {
+  const paths = ['LICENSE.md', 'Docs/_sidebar.md', 'Docs/README.md', 'Docs/building-in-unity/inventory-objects.md',
+    'Docs/a.md', 'Docs/b.md', 'Docs/c.md', 'Docs/d.md', 'Docs/e.md'];
+  const tree = paths.map((path, i) => ({ path, type: 'blob', sha: 'a'.repeat(40), size: i < 8 ? 128 * 1024 : 1 }));
+  await assert.rejects(collectCreatorDocs(CREATOR_DOCS_SNAPSHOT.revision, async url => {
+    assert.match(url, /\/git\/trees\//);
+    return new Response(JSON.stringify({ truncated: false, tree }));
+  }), /Documentation snapshot exceeds bounds: 1048577 bytes .*1048576/);
 });

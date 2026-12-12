@@ -114,9 +114,8 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, value: Value) -> Result<V
             )?)
         }
         "save_config" => {
-            let a = args!(value, {config: crate::LauncherConfig});
-            product_settings::save(a.config)?;
-            Ok(Value::Null)
+            let a = args!(value, {config: crate::LauncherConfig, reviewed_backups: Option<Vec<std::path::PathBuf>>});
+            encoded(product_settings::save(a.config, a.reviewed_backups.as_deref())?)
         }
         "discover_unity_projects" => {
             args!(value, {});

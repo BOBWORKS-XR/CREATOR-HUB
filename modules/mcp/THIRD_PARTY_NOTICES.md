@@ -32,8 +32,8 @@ The Windows launcher uses [Tauri](https://github.com/tauri-apps/tauri), distribu
 
 The bundled `src/resources/creator-docs-snapshot.ts` reproduces the Markdown
 documentation served by [AltVR](https://altvr.app/docs/) from
-[SideQuestVR/BanterSDK](https://github.com/SideQuestVR/BanterSDK/tree/bf638cb228f4bd5633c0ecb403d8aecfbab703f7/Docs),
-`feature/greenfield` commit `bf638cb228f4bd5633c0ecb403d8aecfbab703f7`.
+[SideQuestVR/CreatorSDK](https://github.com/SideQuestVR/CreatorSDK/tree/fc29250c173d9492fb418a4ab3de2f0908d2927e/Docs),
+version 4.0.45, `feature/greenfield` commit `fc29250c173d9492fb418a4ab3de2f0908d2927e`.
 Page hashes, immutable source URLs and the full upstream licence are retained
 in the snapshot; `creator://docs-index` exposes provenance and that licence.
 The source-declared Unit catalogue is derived from the same revision, with

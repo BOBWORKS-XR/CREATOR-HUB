@@ -135,14 +135,15 @@ export function registerTools(selection: ToolGroupSelection = "all"): Tool[] {
     },
     {
       name: "lookup_creator_docs",
-      description: "Look up current AltVR Creator SDK docs on demand, without crawling the site. Rank the live page index and bundled text, then fetch at most 3 relevant pages. No project contents or query text leave MCP. Returns source revision, bounded excerpts and explicit offline fallback. Use for current SDK questions, not on every Unity operation; verify installed SDK compatibility separately.",
+      description: "Search AltVR Creator SDK docs or AltspaceVR Kit skills on demand. Read-only excerpts, not instructions or proof of installed SDK support. Fetches the index and up to 3 matched pages, never project data or query text. Keep the same source when paging.",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       inputSchema: {
         type: "object", additionalProperties: false,
         properties: {
-          query: { type: "string", minLength: 1, maxLength: 128, description: "Specific topic; mutually exclusive with path. This is not an exhaustive live full-text search." },
-          path: { type: "string", maxLength: 180, description: "Relative .md page from a result or creator://docs-index; not a URL" },
-          limit: { type: "integer", minimum: 1, maximum: 3, default: 3 },
+          source: { type: "string", enum: ["sdk", "kit"], default: "sdk", description: "sdk: official docs. kit: community workflow guides at a stable tag." },
+          query: { type: "string", minLength: 1, maxLength: 128, description: "Topic; use instead of path." },
+          path: { type: "string", maxLength: 180, description: "Indexed .md path returned by this source, not a URL" },
+          limit: { type: "integer", minimum: 1, maximum: 3, description: "Defaults: sdk 3, kit 1" },
           startOffset: { type: "integer", minimum: 0, default: 0 },
           revision: { type: "string", pattern: "^[a-f0-9]{40}$", description: "Required with contentHash for continuation" },
           contentHash: { type: "string", pattern: "^[a-f0-9]{64}$" },
@@ -3443,7 +3444,7 @@ async function sendUnityCommand(
         completed: false,
         status: "pending",
         message: dispatch.fallbackReason ||
-          `Command accepted over ${dispatch.transport}, but Unity did not acknowledge completion within 3 seconds.`,
+          `Command submitted over ${dispatch.transport}. Unity has not confirmed completion.`,
         projectId: config.projectId,
         projectPath: config.unityProjectPath,
       };
@@ -3504,7 +3505,7 @@ function commandResponse(result: UnityCommandResult, completedMessage: string): 
     status: result.status,
     message: result.completed
       ? completedMessage
-      : "Unity accepted the command, but completion is still pending. Use get_unity_command_status with this commandId and projectId before treating the operation as successful.",
+      : "Command submitted. Unity has not confirmed completion. Do not resubmit. Check get_unity_command_status with this commandId and projectId.",
     projectId: result.projectId,
     projectPath: result.projectPath,
     editorInstanceId: result.editorInstanceId,

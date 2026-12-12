@@ -15,14 +15,27 @@ exports.fixture = function fixture(options = {}) {
   const files = new Map(), modules = new Map(), writes = [], deletions = [];
   const config = {
     projectId: "unity-fixture", unityProjectPath: path.resolve("synthetic-project"),
-    mcpStatePath: path.resolve("synthetic-project/.mcp/state"),
-    mcpCommandsPath: path.resolve("synthetic-project/.mcp/commands"), hasUnityExtension: true,
+    assetsPath: path.resolve("synthetic-project/Assets"),
+    mcpStatePath: path.resolve("synthetic-project/.bantworks-mcp/state"),
+    mcpCommandsPath: path.resolve("synthetic-project/.bantworks-mcp/commands"), hasUnityExtension: true,
   };
   const key = value => path.resolve(value);
   const put = (file, value) => files.set(key(file), typeof value === "string" ? value : JSON.stringify(value));
   const get = file => files.get(key(file));
+  const directories = new Set([config.unityProjectPath, config.assetsPath, path.dirname(config.mcpStatePath),
+    config.mcpStatePath, config.mcpCommandsPath]);
+  function stat(file, flags) {
+    const name = key(file);
+    options.beforeStat?.(name);
+    if (directories.has(name) || files.has(name)) {
+      return { isDirectory: () => directories.has(name), isFile: () => files.has(name), isSymbolicLink: () => false };
+    }
+    if (flags?.throwIfNoEntry !== false) throw Object.assign(new Error("ENOENT fixture"), { code: "ENOENT" });
+  }
   const vfs = {
     mkdirSync() {},
+    statSync: stat,
+    lstatSync: stat,
     existsSync: file => files.has(key(file)),
     readFileSync(file) {
       options.beforeRead?.(file);
@@ -68,8 +81,10 @@ exports.fixture = function fixture(options = {}) {
       };
       sockets.push(socket);
       queueMicrotask(() => {
-        if (options.pipeUnavailable) socket.emit("error", new Error("fixture unavailable"));
-        else socket.emit("connect");
+        if (options.pipeUnavailable) {
+          options.beforePipeFailure?.(api);
+          socket.emit("error", new Error("fixture unavailable"));
+        } else socket.emit("connect");
       });
       return socket;
     },
@@ -96,10 +111,11 @@ exports.fixture = function fixture(options = {}) {
       if (name === "path") return path;
       if (name === "crypto") return crypto;
       // The virtual filesystem contains ordinary strings only; keep descriptor IO inside it.
-      if (name === "./bounded-json.js") return {
+      if (name.endsWith("/bounded-json.js")) return {
         assertOrdinaryPath(file, root) {
           assert.equal(key(root), config.unityProjectPath);
-          assert.equal(key(file), path.join(config.mcpStatePath, "project-instance.json"));
+          assert(key(file).startsWith(config.mcpStatePath + path.sep) || key(file).startsWith(config.mcpCommandsPath + path.sep));
+          stat(file);
         },
         readBoundedJson(file, maxBytes) {
           const text = vfs.readFileSync(file);

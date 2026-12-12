@@ -10,6 +10,22 @@ const latestSdkTimeoutMs = 20000;
 const stableSdkVersion = value => typeof value === 'string' && value.length <= 128
   && /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(value);
 
+function sdkAdvice(project, latest) {
+  if (project?.sdkEmbedded) return 'Custom SDK: Unity uses the copy in this project. See the Creator SDK finding below before switching to registry updates.';
+  const installed = project?.sdkVersion;
+  if (installed && !stableSdkVersion(installed)) return 'This SDK uses a custom version or source. Check it in Unity Package Manager before changing it.';
+  if (installed && latest) {
+    const parts = version => version.split('+')[0].split('.').map(BigInt);
+    const current = parts(installed);
+    const available = parts(latest.version);
+    const difference = current.findIndex((value, index) => value !== available[index]);
+    if (difference < 0) return `This project lists Creator SDK ${installed}, the latest stable version.`;
+    if (current[difference] > available[difference]) return `This project lists Creator SDK ${installed}, newer than the registry version. Hub will keep it.`;
+    return `This project lists Creator SDK ${installed}. Version ${latest.version} is available. Back up your project, then open it in Unity and choose Update under Creator SDK Setup > SDK version if offered. Repair won't switch SDK versions.`;
+  }
+  return 'For SDK setup issues, use the SDK install/update guide above to update in Unity Package Manager. Open this project and let Unity finish importing and compiling, then Inspect again.';
+}
+
 export function mount(root, api) {
   root.innerHTML = `
     <div class="feature-heading"><h2>Project Setup</h2><div class="feature-actions"><span data-field="status" role="status">Checking availability</span><button data-field="home" class="text-button" type="button">Back to Home</button></div></div>
@@ -57,7 +73,7 @@ export function mount(root, api) {
             <button data-field="review-hub" class="text-button" type="button" hidden>Open Unity Hub</button>
             <label class="feature-check"><input data-field="approval" type="checkbox"><span data-field="approval-label">Back up settings and allow Unity to import and validate this project.</span></label>
             <div class="feature-actions"><button data-field="repair" class="primary-button" type="button" disabled>Back up and apply repairs</button><button data-field="validate" class="text-button" type="button" disabled>Back up and validate</button><button data-field="open-existing" class="text-button" type="button" hidden>Open project in Unity</button></div>
-            <p data-field="import-guidance" class="feature-note" hidden>For SDK setup issues, use the SDK install/update guide above to update in Unity Package Manager. Open this project and let Unity finish importing and compiling, then Inspect again.</p>
+            <p data-field="import-guidance" class="feature-note" hidden></p>
             <div data-field="existing-result" class="feature-output" role="status"></div>
           </section>
           <div data-field="activity" class="feature-section" role="status" hidden><strong data-field="stage"></strong><p data-field="detail"></p><progress data-field="progress" max="100"></progress><p data-field="transfer" class="feature-note"></p></div>
@@ -82,21 +98,31 @@ export function mount(root, api) {
   let latestTimer;
   let selectedSdk = null;
   let sdkSelectionError = null;
+  let sdkRefusalOnly = false;
   let disposed = false;
   let refreshLatestOnShow = false;
   let hub = null;
   let operation = null;
   let stage = 0;
   const run = async (action, label) => {
+    if (!page.busy()) sdkRefusalOnly = false;
     const result = await page.run(action, label);
     if (result && !root.querySelector('#feature-setup-existing').hidden && inspection?.findings.some(finding => finding.status === 'blocked')) $('status').textContent = 'Review findings';
     controls(); return result;
   };
+  function clearSdkError() {
+    sdkSelectionError = null;
+    // The shared alert may instead belong to a later action or a failed requirements probe.
+    if (!sdkRefusalOnly) return;
+    sdkRefusalOnly = false;
+    $('error').hidden = true;
+    $('status').textContent = 'Ready';
+  }
   function controls() {
     $('home').disabled = page.busy();
     const partial = inspection?.partialRepair === true;
     const canBootstrap = ['windows', 'linux'].includes(environment?.platform);
-    $('create').disabled = Boolean(created) || !environment || (!environment.ready && !canBootstrap) || latestPending || !selectedSdk;
+    $('create').disabled = Boolean(created) || !environment || (!environment.ready && !canBootstrap) || !selectedSdk;
     $('name').disabled = $('parent').disabled = $('browse').disabled = Boolean(created);
     $('open').hidden = $('another').hidden = !created;
     $('inspect').disabled = !$('existing-path').value.trim();
@@ -110,16 +136,18 @@ export function mount(root, api) {
     $('review-hub').hidden = !inspection?.findings.some(finding => finding.status === 'blocked');
     $('open-existing').hidden = !inspectedProjectPath;
     $('import-guidance').hidden = !inspectedProjectPath;
+    if (inspection) $('import-guidance').textContent = sdkAdvice(inspection, !latestPending && $('latest-error').hidden ? latestSdk : null);
     $('latest-refresh').disabled = latestPending;
-    $('sdk-retry').disabled = latestPending || Boolean(created);
+    $('sdk-retry').disabled = (latestPending && !selectedSdk) || Boolean(created);
     $('sdk-tested').hidden = !sdkSelectionError || Boolean(created) || !stableSdkVersion(environment?.recipe?.creatorSdkVersion);
-    $('sdk-tested').disabled = latestPending || selectedSdk?.tested === true;
+    $('sdk-tested').disabled = selectedSdk?.tested === true;
     $('sdk-tested').textContent = `Use tested SDK ${environment?.recipe?.creatorSdkVersion || ''}`;
+    const sdkLabel = selectedSdk?.tested ? 'tested fallback, not latest'
+      : latestSdk && latestSdk.version !== selectedSdk?.version ? `latest stable: ${latestSdk.version}` : 'latest stable';
     $('sdk-selection').textContent = latestPending && !selectedSdk && !created ? 'Checking latest stable Creator SDK... No SDK selected.'
-      : selectedSdk ? `Selected: Creator SDK ${selectedSdk.version} (${selectedSdk.tested ? 'tested fallback, not latest' : 'latest stable'}).`
+      : selectedSdk ? `Selected: Creator SDK ${selectedSdk.version} (${sdkLabel}).`
       : 'No SDK selected.';
-    const declaredUrp = !selectedSdk?.tested && selectedSdk?.version === latestSdk?.version
-      ? latestSdk?.dependencies?.['com.unity.render-pipelines.universal'] : null;
+    const declaredUrp = selectedSdk?.declaredUrp;
     const urpOverride = declaredUrp && environment?.recipe?.urpVersion && declaredUrp !== environment.recipe.urpVersion;
     $('sdk-package-plan').hidden = !urpOverride;
     $('sdk-package-plan').textContent = urpOverride
@@ -130,11 +158,15 @@ export function mount(root, api) {
     $('restart').hidden = !hub?.registered || !hub?.refreshPending || !['windows', 'linux'].includes(environment?.platform);
   }
   async function refreshLatestSdk(chooseLatest = false) {
-    if (latestPending || disposed || operation === 'create') return;
-    latestPending = true;
+    if (disposed || operation === 'create' || (latestPending && !chooseLatest)) return;
     // Existing-project refreshes must not undo a refusal or an explicit tested choice.
-    const updateSelection = !created && (chooseLatest || !(selectedSdk && (selectedSdk.tested || sdkSelectionError)));
-    if (updateSelection) { selectedSdk = null; sdkSelectionError = null; }
+    if (!created && (chooseLatest || !(selectedSdk && (selectedSdk.tested || sdkSelectionError)))) {
+      selectedSdk = null;
+      clearSdkError();
+    }
+    // Retry and Create another can adopt an in-flight Existing lookup. Only an empty draft takes its result.
+    if (latestPending) { controls(); return; }
+    latestPending = true;
     $('latest-status').textContent = 'Checking latest Creator SDK requirements...';
     $('latest-error').hidden = true;
     controls();
@@ -153,7 +185,9 @@ export function mount(root, api) {
         throw new Error('Latest SDK requirements were incomplete.');
       }
       latestSdk = value;
-      if (updateSelection) selectedSdk = { version: value.version, tested: false };
+      if (!created && !selectedSdk) selectedSdk = {
+        version: value.version, tested: false, declaredUrp: value.dependencies['com.unity.render-pipelines.universal'],
+      };
       $('latest-status').textContent = `Latest Creator SDK: ${value.version}. ${value.unityVersion ? `Unity requirement: ${value.unityVersion}.` : 'No minimum Unity version declared.'}`;
       $('latest-dependencies').textContent = [
         ['com.unity.render-pipelines.universal', 'URP'],
@@ -162,7 +196,7 @@ export function mount(root, api) {
       ].filter(([name]) => value.dependencies[name]).map(([name, label]) => `${label}: ${value.dependencies[name]}`).join(' · ');
     } catch (error) {
       if (disposed) return;
-      if (updateSelection) sdkSelectionError = `Latest SDK unavailable. ${text(error)}`;
+      if (!created && !selectedSdk) sdkSelectionError = `Latest SDK unavailable. ${text(error)}`;
       $('latest-status').textContent = latestSdk ? `Last retrieved Creator SDK: ${latestSdk.version}. ${latestSdk.unityVersion ? `Unity requirement: ${latestSdk.unityVersion}.` : 'No minimum Unity version declared.'}` : 'Latest SDK requirements unavailable.';
       $('latest-error').textContent = `${text(error)} You can still inspect this project or open the SDK guide.`;
       $('latest-error').hidden = false;
@@ -246,8 +280,9 @@ export function mount(root, api) {
   page.on($('latest-refresh'), 'click', () => { if (!page.busy()) void refreshLatestSdk(); });
   page.on($('sdk-retry'), 'click', () => { if (!page.busy() && !created) void refreshLatestSdk(true); });
   page.on($('sdk-tested'), 'click', () => {
-    if (page.busy() || created || latestPending || !sdkSelectionError || !stableSdkVersion(environment?.recipe?.creatorSdkVersion)) return;
+    if (page.busy() || created || !sdkSelectionError || !stableSdkVersion(environment?.recipe?.creatorSdkVersion)) return;
     selectedSdk = { version: environment.recipe.creatorSdkVersion, tested: true };
+    clearSdkError();
     controls();
   });
   page.on($('sdk-guide'), 'click', () => run(() => page.call('open_official_url', { url: sdkGuideUrl }), 'Opening SDK guide'));
@@ -267,7 +302,7 @@ export function mount(root, api) {
   for (const [name, url] of Object.entries(licenceUrls)) page.on($(`licence-${name}`), 'click', () => run(() => page.call('open_official_url', { url }), 'Opening licence terms'));
   page.on($('create'), 'click', () => run(async () => {
     if (created || !environment || !$('name').value.trim() || !$('parent').value.trim()) throw new Error('Enter a project name and folder.');
-    if (latestPending || !selectedSdk) throw new Error('Wait for the latest SDK lookup, retry it, or explicitly choose the tested SDK before creating a project.');
+    if (!selectedSdk) throw new Error('Wait for the latest SDK lookup, retry it, or explicitly choose the tested SDK before creating a project.');
     startActivity('create', 'Creating project', 'Checking project path and Unity requirements.'); $('created').replaceChildren();
     sdkSelectionError = null;
     controls();
@@ -277,6 +312,7 @@ export function mount(root, api) {
       const value = await page.call('create_project', { request: { projectName: $('name').value, parentDirectory: $('parent').value, ...sdkChoice } });
       if (!selectedSdk.tested && value?.success === false && value.failureCode === 'sdkPrecreationRefused') {
         sdkSelectionError = `SDK ${selectedSdk.version} was refused before project creation. ${value.message}`;
+        sdkRefusalOnly = true;
         throw new Error(value.message);
       }
       lines($('created'), [value.message, value.projectPath, value.logPath ? `Log: ${value.logPath}` : null]);
@@ -287,12 +323,13 @@ export function mount(root, api) {
       operation = null; $('activity').hidden = true;
       try { renderEnvironment(await page.call('probe_environment')); }
       catch (error) {
+        sdkRefusalOnly = false;
         const issue = `Requirements could not be refreshed. Last checked requirements may be out of date. ${text(error)}`;
         throw new Error([creationError?.message || text(creationError), issue].filter(Boolean).join('\n'));
       }
     }
   }, 'Creating project'));
-  page.on($('open'), 'click', () => run(() => page.call('open_project', { path: created }), 'Opening project'));
+  page.on($('open'), 'click', () => { if (created) return run(() => page.call('open_project', { path: created }), 'Opening project'); });
   page.on($('another'), 'click', () => { if (page.busy()) return; created = null; hub = null; $('created').replaceChildren(); $('hub-result').textContent = ''; void refreshLatestSdk(true); $('name').focus(); });
   page.on($('register'), 'click', () => run(async () => showHub(await page.call('register_project', { path: created })), 'Adding to Unity Hub'));
   page.on($('restart'), 'click', () => run(async () => { if (await page.call('restart_hub')) showHub({ ...hub, refreshPending: false, message: 'Unity Hub restarted. Check its Projects list.' }); }, 'Restarting Unity Hub'));
@@ -306,6 +343,8 @@ export function mount(root, api) {
     const inspectionNote = afterOperation ? '' : ' No project files were changed.';
     $('inspection-summary').textContent = blockers
       ? `${blockers} ${blockers === 1 ? 'item needs' : 'items need'} review. See the items marked "Needs attention" below.${unqualified ? ' Hub will keep your newer versions.' : ''}${inspectionNote}`
+      : result.partialRepair === true && !result.canRepair
+        ? `Inspection complete. No automatic repairs available. Some checks will be skipped. Finish checking in Unity.${inspectionNote}`
       : result.partialRepair === true
         ? `Inspection complete. Hub can repair the items below without changing your newer versions. Some checks will be skipped.${inspectionNote}`
       : result.canRepair && !result.canValidate

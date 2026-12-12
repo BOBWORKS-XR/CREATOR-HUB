@@ -118,6 +118,9 @@ if (require.main === module) {
       'public-run': { type: 'string' }, 'public-artifact-sha256': { type: 'string' },
       'public-review': { type: 'string' }, 'public-review-sha256': { type: 'string' } }, allowPositionals: true });
     const publicMode = values['verify-public'] || values['promote-latest'];
+    if (positionals.length === 1 && positionals[0] === '0.1.27') {
+      return require('./windows-027-reviewed-release.cjs').run(values);
+    }
     if (values['verify-public'] && values['promote-latest']) throw Error('Choose one public acceptance mode.');
     if (publicMode) {
       if (positionals.length !== 1) throw Error('One exact release version is required.');

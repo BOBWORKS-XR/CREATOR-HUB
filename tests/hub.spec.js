@@ -27,6 +27,10 @@ async function load(page, launchView = 'hub', options = {}) {
     }
     window.hubUpdate = { currentVersion: '0.1.0-alpha.3', availableVersion: null, downloaded: false };
     window.inventory = { supported: true, apps: ['mcp', 'setup'].map(app => ({ app, installed: false, trusted: false, availableVersion: app === 'mcp' ? '2.6.0' : '0.2.2', downloaded: false, issue: null, installerInteractive: true })) };
+    if (options.integrated) {
+      window.__CREATOR_HUB_FEATURE_PROTOCOL__ = 1;
+      for (const app of window.inventory.apps) Object.assign(app, { builtIn: true, installed: true, trusted: true });
+    }
     if (options.updateAvailable) Object.assign(window.inventory.apps[0], { installed: true, trusted: true, installedVersion: '2.5.0', updateAvailable: true });
     if (options.blockers) window.inventory.apps[0].updateBlockers = options.blockers;
     window.__TAURI__ = { event: { listen: async (name, handler) => { window.events[name] = handler; return () => {}; } }, core: { invoke: async (command, args) => {
@@ -45,11 +49,16 @@ async function load(page, launchView = 'hub', options = {}) {
         if (window.holdInventory) return new Promise(resolve => { window.finishInventory = () => resolve(window.inventory); });
         return window.inventory;
       }
-      if (command === 'hub_update_status') return window.hubUpdate;
+      if (command === 'hub_update_status') {
+        const status = structuredClone(window.hubUpdate);
+        if (args.online && window.onlineCheckWarning) status.warning = window.onlineCheckWarning;
+        return status;
+      }
       if (command === options.hubAction) return new Promise((resolve, reject) => {
         window.finishHubAction = () => reject(options.hubActionError);
+        window.completeHubAction = resolve;
       });
-      if (command === 'download_hub_update') { window.hubUpdate.downloaded = true; return 'Hub update downloaded.'; }
+      if (command === 'download_hub_update') { window.hubUpdate.downloaded = true; return 'Hub update downloaded. Click Update Hub when you are ready.'; }
       if (window.failOpen) throw 'Browser is unavailable.';
       if (window.failAction) throw window.failAction;
       if (command === 'disconnect_mcp') {
@@ -71,6 +80,11 @@ async function load(page, launchView = 'hub', options = {}) {
     return;
   }
   if (options.freshTerms) return;
+  if (options.integrated) {
+    await expect.poll(() => page.evaluate(() => calls.filter(c => c.command === 'hub_update_status').map(c => c.args.online))).toEqual([false, true]);
+    await expect(page.locator('#check-updates')).toBeEnabled();
+    return;
+  }
   await expect.poll(() => page.evaluate(() => window.calls.some(c => c.command === 'app_inventory' && c.args.check))).toBe(true);
   await expect(page.locator('#catalog-status')).toHaveText(/^(Update check complete\. Installation always needs your approval\.|Installed apps checked\.)$/);
   if (launchView === 'hub') await page.locator('#hub-pages [data-view="hub"]').click();
@@ -408,7 +422,7 @@ test('Hub test updates download in-app but only install after the Update Hub cli
   await load(page);
   await page.evaluate(() => Object.assign(window.hubUpdate, { availableVersion: '0.1.0-alpha.4' }));
   await page.locator('#check-updates').click();
-  await expect(page.locator('#hub-update-status')).toContainText('ready to install');
+  await expect(page.locator('#hub-update-status')).toHaveText(/Version 0\.1\.0-alpha\.4 (has been downloaded|is ready to install)\./);
   expect(await page.evaluate(() => window.calls.some(c => c.command === 'install_hub_update'))).toBe(false);
   expect(await page.evaluate(() => window.calls.filter(c => c.command === 'hub_update_status').every(c => c.args.preview))).toBe(true);
   await page.locator('#hub-update-button').click();
@@ -461,9 +475,150 @@ test('an app requiring newer Hub points to Hub updates and keeps existing apps o
   expect(await page.evaluate(() => window.calls.some(c => ['open_resource', 'install_app', 'install_hub_update'].includes(c.command)))).toBe(false);
 });
 
+test('Windows Hub shows one download result and keeps Not now separate from a new approval', async ({ page }) => {
+  await load(page, 'hub', { platform: 'Windows', integrated: true, hubAction: 'install_hub_update' });
+  await page.evaluate(() => {
+    window.holdInventory = true;
+    window.hubUpdate.availableVersion = '0.1.0-alpha.4';
+  });
+  await page.locator('#check-updates').click();
+  await expect(page.locator('#hub-update-status')).toContainText('Checking');
+  await expect(page.locator('#hub-update-button')).toBeDisabled();
+  await page.evaluate(() => { window.holdInventory = false; window.finishInventory(); });
+  await expect(page.locator('#hub-update-status')).toHaveText('Version 0.1.0-alpha.4 has been downloaded.');
+  await expect(page.locator('#operation-progress')).toBeHidden();
+  expect(await page.evaluate(() => calls.filter(c => c.command === 'hub_update_status').map(c => c.args.online))).toEqual([false, true, true, false]);
+  expect(await page.evaluate(() => calls.filter(c => c.command === 'install_hub_update'))).toEqual([]);
+  await page.locator('#hub-update-button').click();
+  await page.evaluate(() => window.completeHubAction('Hub update cancelled. Nothing was installed.'));
+  await expect(page.locator('#progress-message')).toBeVisible();
+  await expect(page.locator('#progress-message')).toHaveText('Hub update cancelled. Nothing was installed.');
+  await page.locator('#hub-update-button').click();
+  await expect(page.locator('#operation-progress')).toBeHidden();
+  await page.locator('#hub-update-button').dispatchEvent('click');
+  await page.evaluate(() => window.events['app-progress']({ payload: { message: 'Restarting Hub to install the update...', cancellable: false } }));
+  await expect(page.locator('#progress-message')).toBeVisible();
+  await expect(page.locator('#cancel-download')).toBeHidden();
+  await page.evaluate(() => window.completeHubAction('Hub update started.'));
+  await expect(page.locator('#progress-message')).toHaveText('Hub update started.');
+  expect(await page.evaluate(() => calls.filter(c => /^(download_hub_update|install_hub_update|open_resource)$/.test(c.command)).map(c => c.command)))
+    .toEqual(['download_hub_update', 'install_hub_update', 'install_hub_update']);
+});
+
+test('Windows Hub keeps a failed release check visible instead of auto-downloading a cached offer', async ({ page }) => {
+  await load(page, 'hub', { platform: 'Windows', integrated: true });
+  const warning = 'Hub could not check for updates. Try again later.';
+  await page.evaluate(warning => {
+    window.onlineCheckWarning = warning;
+    window.hubUpdate.availableVersion = '0.1.0-alpha.4';
+  }, warning);
+  const check = page.locator('#check-updates');
+  await check.click();
+  await expect(check).toBeEnabled();
+  const downloads = () => page.evaluate(() => calls.filter(c => c.command === 'download_hub_update').length);
+  expect(await downloads()).toBe(0);
+  await expect(page.locator('#hub-update-warning')).toHaveText(warning);
+  await page.evaluate(() => { window.onlineCheckWarning = null; });
+  await check.click();
+  await expect(check).toBeEnabled();
+  expect(await downloads()).toBe(1);
+  await expect(page.locator('#hub-update-warning')).toBeHidden();
+  expect(await page.evaluate(() => calls.some(c => c.command === 'install_hub_update'))).toBe(false);
+});
+
+test('Windows Hub keeps cancellation pending across download progress and permits a fresh explicit attempt', async ({ page }) => {
+  await load(page, 'hub', { platform: 'Windows', integrated: true, hubAction: 'install_hub_update', hubActionError: 'Download cancelled.',
+    preferences: { 'creator-hub.auto-download': 'false' } });
+  await page.evaluate(() => {
+    window.hubUpdate.availableVersion = '0.1.0-alpha.4';
+    document.getElementById('view-projects').style.minHeight = '2500px';
+  });
+  await page.locator('#check-updates').click();
+  const update = page.locator('#hub-update-button'), cancel = page.locator('#cancel-download');
+  const progress = received => page.evaluate(received => window.events['app-progress']({ payload: {
+    message: 'Downloading Creator Hub 0.1.0-alpha.4', received, total: 10, cancellable: true,
+  } }), received);
+  await update.click();
+  await progress(1);
+  await expect(cancel).toBeInViewport();
+  await cancel.click();
+  await progress(2);
+  await expect(cancel).toBeDisabled();
+  await cancel.dispatchEvent('click');
+  await expect(update).toBeDisabled();
+  await page.evaluate(() => window.finishHubAction());
+  await expect(page.locator('#action-error')).toBeHidden();
+  await expect(page.locator('#progress-message')).toHaveText('Download cancelled.');
+  await expect(page.locator('#cancel-download')).toBeHidden();
+  await expect(update).toBeEnabled();
+  await update.click();
+  await progress(1);
+  await page.evaluate(() => { window.failAction = 'Could not request cancellation.'; });
+  await cancel.click();
+  await expect(page.locator('#action-error')).toHaveText('Could not request cancellation.');
+  await expect(cancel).toBeEnabled();
+  await page.evaluate(() => { window.failAction = null; });
+  await cancel.click();
+  await page.evaluate(() => window.finishHubAction());
+  await expect(page.locator('#action-error')).toBeHidden();
+  await expect(page.locator('#progress-message')).toHaveText('Download cancelled.');
+  expect(await page.evaluate(() => calls.filter(c => /^(install_hub_update|download_hub_update|cancel_download|open_resource)$/.test(c.command)).map(c => c.command)))
+    .toEqual(['install_hub_update', 'cancel_download', 'install_hub_update', 'cancel_download', 'cancel_download']);
+  await progress(9);
+  await expect(page.locator('#cancel-download')).toBeHidden();
+  await expect(page.locator('#progress-message')).toHaveText('Download cancelled.');
+  await page.evaluate(() => { window.hubUpdate.availableVersion = null; });
+  await page.locator('#check-updates').click();
+  await expect(page.locator('#hub-update-status')).toContainText('No newer update');
+  await progress(10);
+  await expect(page.locator('#operation-progress')).toBeHidden();
+});
+
+test('Windows Hub does not describe a cached installer as ready after verification fails', async ({ page }, testInfo) => {
+  const failure = 'Hub installer signature verification failed.';
+  await load(page, 'hub', { platform: 'Windows', integrated: true, hubAction: 'install_hub_update', hubActionError: failure });
+  await page.evaluate(() => {
+    Object.assign(window.hubUpdate, { availableVersion: '0.1.0-alpha.4', downloaded: true });
+    document.getElementById('view-projects').style.minHeight = '2500px';
+  });
+  await page.locator('#check-updates').click();
+  await page.locator('#hub-update-button').click();
+  await page.evaluate(() => window.finishHubAction());
+  await expect(page.locator('#check-updates')).toBeEnabled();
+  await expect(page.locator('#action-error')).toBeInViewport();
+  await expect(page.locator('#action-error')).toContainText('Nothing was installed.');
+  await expect(page.locator('#action-error')).toContainText('Check for updates');
+  await expect(page.locator('#action-error details p')).toBeHidden();
+  await expect(page.locator('#action-error details p')).toHaveText(failure);
+  await expect(page.locator('#hub-update-status')).not.toContainText('ready to install');
+  await expect(page.locator('#hub-update-fallback')).toBeHidden();
+  await page.screenshot({ path: testInfo.outputPath('verification-failure.png') });
+  expect(await page.evaluate(() => calls.filter(c => c.command === 'hub_update_status').map(c => c.args.online))).toEqual([false, true, true, false]);
+  expect(await page.evaluate(() => calls.filter(c => /^(install_|download_|open_resource)/.test(c.command)).map(c => c.command))).toEqual(['install_hub_update']);
+});
+
+test('Windows Hub keeps an MCP warning visible without reporting a failed release check or prompting for approval', async ({ page }) => {
+  await load(page, 'hub', { platform: 'Windows', integrated: true });
+  const warning = 'Hub could not confirm the MCP connection update. Open Menu > MCP and check the connection. Your projects and AI settings were not changed.';
+  await page.evaluate(warning => { window.hubUpdate.warning = warning; }, warning);
+  await page.locator('#check-updates').click();
+  await expect(page.locator('#hub-update-warning')).toHaveText(warning);
+  await expect(page.locator('#hub-update-status')).toContainText('Hub 0.1.0-alpha.3');
+  await expect(page.locator('#hub-update-fallback')).toBeHidden();
+  await page.evaluate(() => Object.assign(window.hubUpdate, { availableVersion: '0.1.0-alpha.4', downloaded: true, installBlocked: 'This test copy cannot upgrade.' }));
+  await page.locator('#check-updates').click();
+  await expect(page.locator('#hub-update-warning')).toHaveText('This test copy cannot upgrade. ' + warning);
+  await expect(page.locator('#hub-update-status')).not.toContainText('ready to install');
+  await expect(page.locator('#hub-update-button')).toBeDisabled();
+  expect(await page.evaluate(() => calls.filter(c => c.command === 'feature_call' || /^(install_|download_|open_resource)/.test(c.command)))).toEqual([]);
+});
+
 test('blocked or offline Hub updates remain in-app and never run an installer', async ({ page }) => {
-  await load(page);
+  await load(page, 'hub', { platform: 'Windows' });
   await page.evaluate(() => Object.assign(window.hubUpdate, { availableVersion: '0.1.0-alpha.4', installBlocked: 'This test copy cannot upgrade.', warning: 'Connection unavailable.' }));
+  await page.locator('#check-updates').click();
+  await expect(page.locator('#hub-update-warning')).toHaveText('This test copy cannot upgrade. Connection unavailable.');
+  await page.evaluate(() => { window.hubUpdate.warning = window.hubUpdate.installBlocked; });
   await page.locator('#check-updates').click();
   await expect(page.locator('#hub-update-warning')).toHaveText('This test copy cannot upgrade.');
   await expect(page.locator('#hub-update-button')).toBeDisabled();

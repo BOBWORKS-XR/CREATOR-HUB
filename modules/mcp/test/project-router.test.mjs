@@ -109,6 +109,30 @@ test("project router falls back to the launcher's active channel without an envi
   }
 });
 
+test("relative selections cannot turn into cwd routes or silently select a different project", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "creator-router-paths-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const saved = await createUnityProject(root, "Saved", Date.now());
+  const launcher = path.join(root, "launcher-config.json");
+  const channel = { id: "saved", unity_project_path: saved };
+  const relativePaths = ["relative-project", "."];
+  if (process.platform === "win32") relativePaths.push("\\relative-project", "C:relative-project");
+  for (const relative of relativePaths) {
+    await writeFile(launcher, JSON.stringify({ channels: [channel] }));
+    const env = new UnityProjectRouter({ ...createConfigForProject(""), unityProjectPath: relative }, launcher);
+    await writeFile(launcher, JSON.stringify({ active_channel_id: "bad",
+      channels: [channel, { id: "bad", unity_project_path: relative }] }));
+    const fromLauncher = new UnityProjectRouter(createConfigForProject(""), launcher);
+    for (const router of [env, fromLauncher]) {
+      assert.equal(router.getActiveConfig().unityProjectPath, "");
+      assert.equal(router.getActiveConfig().projectId, "");
+      assert.deepEqual(router.listProjects().projects.map(project => project.projectPath), [saved]);
+      assert.equal(router.selectProject(projectIdForPath(saved)).success, true);
+    }
+    assert.equal(projectIdForPath(relative), "");
+  }
+});
+
 test("invalid saved channel field types are ignored without repairing the user's settings", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "creator-router-invalid-"));
   try {

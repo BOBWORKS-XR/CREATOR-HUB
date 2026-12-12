@@ -9,6 +9,9 @@ import { MCP_VERSION } from "../lib/version.js";
 import { editorHeartbeatState } from "../lib/project-router.js";
 import {
   BRIDGE_PROTOCOL_VERSION,
+  bridgeProtocolCompatible,
+  hasAbsoluteBridgePaths,
+  inspectBridgeDirectories,
   inspectBridgeInstance,
   namedPipeEligibility,
 } from "../lib/unity-bridge-transport.js";
@@ -72,30 +75,41 @@ export interface BridgeStatusResult {
  * Inspect the local bridge state without creating commands or modifying Unity.
  */
 export function getBridgeStatus(config: BanterMCPConfig): BridgeStatusResult {
-  if (!config.unityProjectPath) {
+  if (!hasAbsoluteBridgePaths(config)) {
     return {
       success: false,
       mcpServerVersion: MCP_VERSION,
-      error: "UNITY_PROJECT_PATH is not set.",
+      error: "UNITY_PROJECT_PATH must identify an absolute Unity project with project-local bridge paths.",
       nextSteps: [
         "Set UNITY_PROJECT_PATH to the Unity project root, then restart the MCP client.",
       ],
     };
   }
 
-  const projectExists = fs.existsSync(config.unityProjectPath);
-  const assetsExists = fs.existsSync(config.assetsPath);
+  try {
+    return inspectStatus(config);
+  } catch (error) {
+    return {
+      success: false,
+      ready: false,
+      mcpServerVersion: MCP_VERSION,
+      error: "Cannot inspect the selected Unity bridge: " + (error instanceof Error ? error.message : "access failed"),
+      nextSteps: ["Check access to the selected project's Assets and .bantworks-mcp directories and use ordinary, non-linked paths."],
+    };
+  }
+}
+
+function inspectStatus(config: BanterMCPConfig): BridgeStatusResult {
+  const { projectExists, assetsExists, stateDirectoryExists, commandsDirectoryExists } = inspectBridgeDirectories(config);
   const bridgePath = path.join(config.assetsPath, "Editor", "BanterMCPBridge.cs");
   const bridgeInstalled = fs.existsSync(bridgePath);
-  const stateDirectoryExists = fs.existsSync(config.mcpStatePath);
-  const commandsDirectoryExists = fs.statSync(config.mcpCommandsPath, { throwIfNoEntry: false })?.isDirectory() === true;
   const evidence = inspectBridgeInstance(config.mcpStatePath, config.unityProjectPath);
   const descriptor = evidence.descriptor;
   const now = Date.now();
 
   const stateFiles = STATE_FILES.map((name): StateFileStatus => {
     const filePath = path.join(config.mcpStatePath, name);
-    const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+    const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
     if (!stat?.isFile()) {
       return { name, exists: false };
     }
@@ -113,9 +127,7 @@ export function getBridgeStatus(config: BanterMCPConfig): BridgeStatusResult {
   const stateStatus = heartbeat === "live" ? "fresh" : heartbeat === "not_seen" ? "missing" : "stale";
   const bridgeProtocol = descriptor?.protocolVersion;
   const minimumBridgeProtocol = descriptor?.minimumProtocolVersion ?? bridgeProtocol;
-  const protocolCompatible = bridgeProtocol === undefined ||
-    (bridgeProtocol === BRIDGE_PROTOCOL_VERSION &&
-      (minimumBridgeProtocol ?? BRIDGE_PROTOCOL_VERSION) <= BRIDGE_PROTOCOL_VERSION);
+  const protocolCompatible = !evidence.error && bridgeProtocolCompatible(descriptor);
   const capabilities = Array.isArray(descriptor?.capabilities)
     ? descriptor.capabilities.filter((item): item is string => typeof item === "string")
     : [];

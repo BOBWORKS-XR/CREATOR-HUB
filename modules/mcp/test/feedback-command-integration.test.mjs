@@ -17,6 +17,16 @@ function project(t) {
   return config;
 }
 
+test("a submitted command without acknowledgement does not claim Unity accepted it", { timeout: 10000 }, async t => {
+  const config = project(t);
+  const result = JSON.parse((await handleToolCall("create_gameobject", { name: "Fixture" }, config)).content[0].text);
+  assert.equal(result.success, false);
+  assert.equal(result.pending, true);
+  assert.doesNotMatch(result.message, /Unity accepted/);
+  assert.match(result.message, /Do not resubmit/);
+  assert.equal(fs.readdirSync(config.mcpCommandsPath).length, 1);
+});
+
 test("post-send identity errors keep a single recoverable command and its receipt", { timeout: 10000 }, async t => {
   const config = project(t);
   const resultFolder = path.join(config.mcpStatePath, "command-results");

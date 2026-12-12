@@ -62,7 +62,7 @@ export function searchSourceAwareSidequestVSNodes(args: Record<string, unknown>)
   if (input.error) return { success: false, error: input.error, nodes: [] };
   const source = args.source === undefined ? 'all' : args.source;
   if (typeof source !== 'string' || !['all', 'creator', 'legacy'].includes(source)) return { success: false, error: 'source must be all, creator or legacy.', nodes: [] };
-  const terms = input.query!.toLowerCase().split(/\s+/);
+  const terms = input.query!.toLowerCase().replace(/(?<=[a-z0-9])-(?=[a-z0-9])/g, ' ').split(/\s+/);
   const creator = source === 'legacy' ? [] : CREATOR_VS_NODES.filter(node => {
     if (input.category !== undefined && node.category?.toLowerCase() !== input.category.toLowerCase()) return false;
     const text = [node.name, node.fullType, node.title, node.category, ...node.ports.flatMap(port => [port.key, port.valueType || ''])].join(' ').toLowerCase();

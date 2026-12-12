@@ -7,7 +7,8 @@
 import * as fs from "fs";
 import * as path from "path";
 import type { BanterMCPConfig } from "../lib/config.js";
-import { dispatchUnityBridgeCommand } from "../lib/unity-bridge-transport.js";
+import { dispatchUnityBridgeCommand, inspectBridgeInstance } from "../lib/unity-bridge-transport.js";
+import { editorHeartbeatState } from "../lib/project-router.js";
 import { pendingCommandTimeout } from "./get-unity-command-status.js";
 
 export type ProjectStateMatchMode = "contains" | "exact";
@@ -416,9 +417,8 @@ async function refreshHierarchyIfRequested(
 }
 
 function isBridgeLive(config: BanterMCPConfig): boolean {
-  const editorState = readJsonFile(path.join(config.mcpStatePath, "editor-state.json"));
-  const timestamp = numberValue(editorState?.timestamp);
-  return timestamp !== undefined && Date.now() - timestamp <= 5000;
+  const evidence = inspectBridgeInstance(config.mcpStatePath, config.unityProjectPath);
+  return editorHeartbeatState(config.mcpStatePath, config.unityProjectPath, evidence) === "live";
 }
 
 function readHierarchy(

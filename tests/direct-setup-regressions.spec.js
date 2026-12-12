@@ -135,6 +135,34 @@ test('new project waits for latest stable metadata, sends the exact selection an
   expect(await calls(page, 'create_project')).toHaveLength(1);
 });
 
+for (const reject of [false, true]) test(`create another during Existing lookup resets the draft and handles ${reject ? 'failure' : 'success'}`, async ({ page }) => {
+  await openSetup(page, reject ? { failNext: 'latest_sdk_requirements' } : {});
+  if (reject) await field(page, 'sdk-tested').click();
+  await field(page, 'create').click(); await expect(field(page, 'another')).toBeVisible();
+  await page.evaluate(() => { setupFixture.latest.version = '4.0.26'; });
+  await hold(page, 'latest_sdk_requirements'); await field(page, 'existing-tab').click(); await waitPending(page, 'latest_sdk_requirements');
+  await field(page, 'new-tab').click(); await field(page, 'another').click();
+  await expect(field(page, 'name')).toBeEnabled(); await expect(field(page, 'parent')).toBeEnabled();
+  await expect(field(page, 'open')).toBeHidden(); await expect(field(page, 'another')).toBeHidden();
+  await expect(field(page, 'sdk-selection')).toContainText('No SDK selected'); await expect(field(page, 'create')).toBeDisabled();
+  await field(page, 'open').dispatchEvent('click'); expect(await calls(page, 'open_project')).toEqual([]);
+  await field(page, 'name').fill('Second');
+  await settle(page, 'latest_sdk_requirements', reject);
+  expect(await calls(page, 'latest_sdk_requirements')).toHaveLength(2);
+  expect(await calls(page, 'create_project')).toHaveLength(1);
+  if (reject) {
+    await expect(field(page, 'sdk-selection')).toHaveText('No SDK selected.');
+    await expect(field(page, 'sdk-error')).toContainText('Latest SDK unavailable');
+    await expect(field(page, 'create')).toBeDisabled(); await expect(field(page, 'sdk-tested')).toBeEnabled();
+  } else {
+    await expect(field(page, 'sdk-selection')).toContainText('4.0.26 (latest stable)');
+    await field(page, 'create').click();
+    expect((await calls(page, 'create_project'))[1].args.args.request).toEqual({
+      projectName: 'Second', parentDirectory: '/projects', sdkVersion: '4.0.26',
+    });
+  }
+});
+
 test('failed latest lookup requires explicit tested SDK choice and sends only useTestedSdk', async ({ page }) => {
   await openSetup(page, { failNext: 'latest_sdk_requirements' });
   await field(page, 'name').fill('Fallback project'); await field(page, 'parent').fill('/keep/fallback');
@@ -155,6 +183,38 @@ test('failed latest lookup requires explicit tested SDK choice and sends only us
     projectName: 'Fallback project', parentDirectory: '/keep/fallback', useTestedSdk: true,
   } }]);
   expect(await calls(page, 'latest_sdk_requirements')).toHaveLength(1);
+});
+
+test('offline recovery on Existing keeps the tested choice without the stale lookup error', async ({ page }) => {
+  await openSetup(page, { failNext: 'latest_sdk_requirements' });
+  await expect(field(page, 'sdk-error')).toContainText('Latest SDK unavailable');
+  await field(page, 'sdk-tested').click();
+  await field(page, 'existing-tab').click(); await expect(field(page, 'latest-status')).toContainText('4.0.25');
+  await field(page, 'new-tab').click();
+  await expect(field(page, 'sdk-selection')).toContainText('4.0.14 (tested fallback');
+  await expect(field(page, 'sdk-error')).toBeHidden(); await expect(field(page, 'create')).toBeEnabled();
+  expect(await calls(page, 'create_project')).toEqual([]);
+});
+
+for (const action of ['create', 'sdk-retry']) test(`tested choice allows ${action} during an Existing lookup`, async ({ page }) => {
+  await openSetup(page, { failNext: 'latest_sdk_requirements' });
+  await field(page, 'sdk-tested').click();
+  await hold(page, 'latest_sdk_requirements'); await field(page, 'existing-tab').click(); await waitPending(page, 'latest_sdk_requirements');
+  await field(page, 'new-tab').click();
+  await expect(field(page, 'sdk-selection')).toContainText('4.0.14 (tested fallback');
+  await expect(field(page, 'create')).toBeEnabled(); await expect(field(page, 'sdk-retry')).toBeEnabled();
+  await field(page, action).click();
+  if (action === 'sdk-retry') {
+    await expect(field(page, 'sdk-selection')).toContainText('No SDK selected'); await expect(field(page, 'create')).toBeDisabled();
+  } else {
+    await expect(field(page, 'created')).toContainText('Validated project');
+  }
+  await settle(page, 'latest_sdk_requirements');
+  await expect(field(page, 'sdk-error')).toBeHidden();
+  expect(await calls(page, 'latest_sdk_requirements')).toHaveLength(2);
+  await expect(field(page, 'sdk-selection')).toContainText(action === 'create' ? '4.0.14 (tested fallback' : '4.0.25 (latest stable)');
+  expect((await calls(page, 'create_project')).map(call => call.args.args.request)).toEqual(action === 'create'
+    ? [{ projectName: 'My Creator Space', parentDirectory: '/projects', useTestedSdk: true }] : []);
 });
 
 for (const failure of ['refused', 'malformed']) test(`retry invalidates a previous latest SDK selection when ${failure}`, async ({ page }) => {
@@ -317,6 +377,8 @@ test('precreation refusal offers tested without changing the latest choice or cr
   await field(page, 'existing-tab').click(); await expect(field(page, 'latest-status')).toContainText('5.0.0');
   await field(page, 'new-tab').click();
   await field(page, 'sdk-tested').click();
+  await expect(field(page, 'sdk-error')).toBeHidden(); await expect(field(page, 'error')).toBeHidden();
+  await expect(field(page, 'status')).toHaveText('Ready');
   await page.evaluate(() => { setupFixture.latest.version = '5.0.1'; setupFixture.creationOutcome = 'success'; });
   await field(page, 'existing-tab').click(); await expect(field(page, 'latest-status')).toContainText('5.0.1');
   await field(page, 'new-tab').click();
@@ -329,14 +391,48 @@ test('precreation refusal offers tested without changing the latest choice or cr
   ]);
 });
 
+test('Existing lookup keeps the refused version and its URP declaration without calling it latest', async ({ page }) => {
+  await openSetup(page, { latest: incompatibleLatest, creationOutcome: 'sdkRefusal' });
+  await field(page, 'create').click(); await expect(field(page, 'sdk-tested')).toBeVisible();
+  await page.evaluate(() => {
+    setupFixture.latest.version = '5.0.1';
+    setupFixture.latest.dependencies['com.unity.render-pipelines.universal'] = '17.3.0';
+  });
+  await field(page, 'existing-tab').click(); await expect(field(page, 'latest-status')).toContainText('5.0.1');
+  await field(page, 'new-tab').click();
+  await expect(field(page, 'sdk-selection')).toContainText('Selected: Creator SDK 5.0.0');
+  await expect(field(page, 'sdk-selection')).not.toContainText('5.0.0 (latest stable)');
+  await expect(field(page, 'sdk-selection')).toContainText('5.0.1');
+  await expect(field(page, 'sdk-package-plan')).toContainText('18.0.0');
+  await expect(field(page, 'sdk-error')).toContainText('5.0.0 was refused');
+  await expect(field(page, 'sdk-tested')).toBeEnabled();
+  await field(page, 'create').click();
+  expect((await calls(page, 'create_project')).map(call => call.args.args.request.sdkVersion)).toEqual(['5.0.0', '5.0.0']);
+});
+
 test('retry latest after a refused precheck does not create or keep stale fallback eligibility', async ({ page }) => {
   await openSetup(page, { latest: incompatibleLatest, creationOutcome: 'sdkRefusal' });
   await field(page, 'create').click(); await expect(field(page, 'sdk-tested')).toBeVisible();
+  await expect(field(page, 'error')).toContainText('requires URP 18.0.0');
   await page.evaluate(() => { setupFixture.latest.version = '5.0.1'; });
   await field(page, 'sdk-retry').click();
   await expect(field(page, 'sdk-selection')).toContainText('5.0.1 (latest stable)');
   await expect(field(page, 'sdk-tested')).toBeHidden(); await expect(field(page, 'sdk-error')).toBeHidden();
+  await expect(field(page, 'error')).toBeHidden(); await expect(field(page, 'status')).toHaveText('Ready');
   expect(await calls(page, 'create_project')).toHaveLength(1);
+});
+
+for (const failure of ['probe_environment', 'open_official_url']) test(`SDK recovery preserves a separate ${failure} failure`, async ({ page }) => {
+  await openSetup(page, { latest: incompatibleLatest, creationOutcome: 'sdkRefusal' });
+  await page.evaluate(name => { setupFixture.failNext = name; }, failure);
+  await field(page, 'create').click(); await expect(field(page, 'sdk-tested')).toBeVisible();
+  if (failure === 'open_official_url') await field(page, 'licence-android').click();
+  await expect(field(page, 'error')).toContainText(failure);
+  await page.evaluate(() => { setupFixture.latest.version = '5.0.1'; });
+  await field(page, 'sdk-retry').click(); await expect(field(page, 'sdk-selection')).toContainText('5.0.1 (latest stable)');
+  await expect(field(page, 'sdk-error')).toBeHidden();
+  await expect(field(page, 'error')).toBeVisible(); await expect(field(page, 'error')).toContainText(failure);
+  await expect(field(page, 'status')).toHaveText('Needs attention');
 });
 
 test('a partial creation after an SDK refusal clears the previous fallback offer', async ({ page }) => {
@@ -408,6 +504,9 @@ test('existing project requirements use its own Editor and never require a creat
   await field(page, 'existing-tab').click();
   await field(page, 'existing-path').fill('/projects/Newer editor');
   await field(page, 'inspect').click();
+  await expect(field(page, 'inspection-summary')).toContainText('No automatic repairs available');
+  await expect(field(page, 'repair')).toBeHidden();
+  await expect(field(page, 'validate')).toBeHidden();
   await expect(field(page, 'requirements-title')).toHaveText('Existing-project requirements');
   await expect(field(page, 'requirements')).toContainText('Unity 6000.3.27f1');
   await expect(field(page, 'requirements')).not.toContainText('6000.3.21f1');
@@ -816,6 +915,44 @@ test('partial repair keeps newer versions, lists skipped checks and never claims
   await page.setViewportSize({ width: 560, height: 800 });
   await page.screenshot({ path: testInfo.outputPath('partial-repair-mobile.png'), fullPage: true });
   expect(await field(page, 'existing-result').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+});
+
+test('existing SDK advice distinguishes a local copy and never offers to downgrade or change it', async ({ page }) => {
+  await openSetup(page, { inspection: {
+    sdkVersion: '4.0.9', canRepair: false, canValidate: false, findings: [], proposedChanges: [],
+  } });
+  await existing(page);
+  const advice = field(page, 'import-guidance');
+  await expect(advice).toContainText('Version 4.0.25 is available');
+  await expect(advice).toContainText('if offered');
+  await page.evaluate(() => { setupFixture.inspection.sdkVersion = '4.0.25'; });
+  await field(page, 'inspect').click();
+  await expect(advice).toContainText('the latest stable version');
+  await page.evaluate(() => { setupFixture.inspection.sdkVersion = '4.0.100'; });
+  await field(page, 'inspect').click();
+  await expect(advice).toContainText('Hub will keep it');
+  await page.evaluate(() => { setupFixture.inspection.sdkVersion = 'file:../local'; });
+  await field(page, 'inspect').click();
+  await expect(advice).toContainText('custom version or source');
+  await page.evaluate(() => { Object.assign(setupFixture.inspection, {sdkVersion: '4.0.14', sdkEmbedded: true}); });
+  await field(page, 'inspect').click();
+  await expect(advice).toContainText('Custom SDK');
+  await expect(advice).not.toContainText('choose Update');
+  expect(await calls(page, 'run_existing_project')).toEqual([]);
+  expect(await calls(page, 'open_project')).toEqual([]);
+});
+
+test('a failed refresh withdraws old upgrade advice while leaving inspection usable', async ({ page }) => {
+  await openSetup(page, { inspection: {
+    sdkVersion: '4.0.9', canRepair: false, canValidate: false, findings: [], proposedChanges: [],
+  } });
+  await existing(page);
+  await expect(field(page, 'import-guidance')).toContainText('Version 4.0.25 is available');
+  await page.evaluate(() => { setupFixture.failNext = 'latest_sdk_requirements'; });
+  await field(page, 'latest-refresh').click();
+  await expect(field(page, 'latest-error')).toBeVisible();
+  await expect(field(page, 'import-guidance')).not.toContainText('is available');
+  await expect(field(page, 'open-existing')).toBeEnabled();
 });
 
 test('SDK guide and open use explicit clicks and only the exact inspected canonical path', async ({ page }) => {

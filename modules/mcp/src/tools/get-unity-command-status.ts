@@ -2,8 +2,10 @@ import * as fs from "fs";
 import * as path from "path";
 
 import type { BanterMCPConfig } from "../lib/config.js";
+import { assertOrdinaryPath } from "../lib/bounded-json.js";
 import { projectIdForPath } from "../lib/project-router.js";
 import {
+  inspectBridgeDirectories,
   readBridgeInstanceDescriptor,
   validateBridgeCommandResult,
   type BridgeCommandResult,
@@ -58,12 +60,24 @@ export function getUnityCommandStatus(
     );
   }
 
-  const descriptor = readBridgeInstanceDescriptor(config);
+  let descriptor;
+  try {
+    inspectBridgeDirectories(config);
+    descriptor = readBridgeInstanceDescriptor(config);
+  } catch (error) {
+    return {
+      ...failure(commandId, config, "Could not verify Unity command target: " +
+        (error instanceof Error ? error.message : "invalid or unreadable bridge state")),
+      completion: "unknown",
+      message: "Completion is unknown. Do not resubmit. Check the original project's bridge and poll this command again.",
+    };
+  }
   const completionPath = path.join(config.mcpStatePath, "command-results", `${commandId}.json`);
   const retainedPath = path.join(config.mcpStatePath, "command-status", `${commandId}.json`);
   const resultPath = fs.existsSync(completionPath) ? completionPath : retainedPath;
   if (fs.existsSync(resultPath)) {
     try {
+      assertOrdinaryPath(resultPath, config.unityProjectPath);
       const result = JSON.parse(fs.readFileSync(resultPath, "utf-8")) as BridgeCommandResult;
       validateBridgeCommandResult(result, commandId, config, descriptor?.editorInstanceId, "Unity command result");
       if (result.status === "dispatched") {
@@ -127,6 +141,8 @@ export function getUnityCommandStatus(
 
   const commandPath = path.join(config.mcpCommandsPath, `${commandId}.json`);
   if (fs.existsSync(commandPath)) {
+    try { assertOrdinaryPath(commandPath, config.unityProjectPath); }
+    catch { return failure(commandId, config, "The pending command path is linked or unreadable."); }
     return {
       success: false,
       accepted: true,
@@ -159,6 +175,7 @@ export function readUnitySceneResult(commandId: string, config: BanterMCPConfig)
   if (!fs.existsSync(file)) return undefined;
   let result: Record<string, unknown>;
   try {
+    assertOrdinaryPath(file, config.unityProjectPath);
     result = JSON.parse(fs.readFileSync(file, "utf-8"));
   } catch {
     throw new Error("Could not read the correlated Unity scene result.");
@@ -177,6 +194,7 @@ export function readUnityEditorMenuResult(commandId: string, config: BanterMCPCo
   if (!fs.existsSync(file)) return undefined;
   let result: Record<string, unknown>;
   try {
+    assertOrdinaryPath(file, config.unityProjectPath);
     result = JSON.parse(fs.readFileSync(file, "utf-8"));
   } catch {
     throw new Error("Could not read the correlated Unity Editor menu result. It was kept for inspection.");

@@ -134,6 +134,29 @@ Native preflight also checks these captured boundaries:
   privilege. Capture failed parent type/UID/mode before diagnosing; do not clear
   system records or relax permissions checks to make a runner pass.
 
+## Windows Connections And SDK Selection
+
+- Upgrade the previous stable Windows build with an existing managed connection.
+  After the automatic restart to Home, start a **fresh** client using its original
+  configuration. Check the bundled MCP version, selected runtime generation and
+  a tool response before opening MCP, applying settings or repairing anything.
+  Repeat after a normal close and reopen. An old session may keep its old runtime;
+  a later successful repair is not an upgrade pass. A profile without a managed
+  connection must not acquire one. Compare project and account settings byte-for-byte.
+- Inspect a disposable copy whose Claude Code configuration still names the
+  original project. Do not report it as connected to the copy. For an eligible
+  repair, show both folders, cancel once, then approve; verify the original backup,
+  unrelated servers, account settings and the folder a fresh client actually reports.
+  Keep ambiguous or custom connections unchanged.
+- Copy a fresh Unity heartbeat from one fixture to another. Project listing,
+  bridge status and command dispatch must agree that the copy is not live.
+  Check a matching heartbeat and a supported legacy file bridge as positive controls.
+  File timestamps alone do not prove a live Editor round trip.
+- In new-project Setup, simulate a successful latest-SDK lookup followed by a
+  dependency refusal before project creation. Preserve the draft and offer a
+  tested SDK without selecting it. Only a separate Create action may write files.
+  Do not offer that shortcut after a partial creation or for existing projects.
+
 ## Interrupted Portable Updates
 
 - A retained deployment journal can block native activation before Hub opens.

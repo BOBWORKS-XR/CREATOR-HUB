@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { checkRoutingTools } from './helpers/routing-tools.cjs';
 
 const command = process.env.MCP_PROTOCOL_NODE || process.execPath;
 const entry = path.resolve(process.env.MCP_PROTOCOL_ENTRY || 'dist/index.js');
@@ -136,8 +137,15 @@ test('SDK stdio: a fresh user can connect and receives actionable missing-projec
   const root = await fixture(t);
   const before = await snapshot(root);
   const client = await connect(t, root);
-  assert.deepEqual((await client.listTools({}, timeout)).tools.map(tool => tool.name).sort(),
-    ['get_bridge_status', 'get_unity_command_status', 'list_unity_projects', 'register_unity_project', 'select_unity_project', 'unregister_unity_project']);
+  await checkRoutingTools(client, timeout);
+  const { tools } = await client.listTools({}, timeout);
+  for (const invalid of [
+    { tools: tools.slice(0, 4) },
+    { tools: [...tools.slice(1), { name: 'write_vs_graph' }] },
+    { tools, nextCursor: 'more' },
+  ]) {
+    await assert.rejects(checkRoutingTools({ listTools: async () => invalid }, timeout), assert.AssertionError);
+  }
   const status = await call(client, 'get_bridge_status');
   assert.equal(status.success, false);
   assert.match(status.error, /UNITY_PROJECT_PATH/);
@@ -168,8 +176,54 @@ test('SDK stdio: project selection is session-local and reconnect uses saved set
   assert.equal(JSON.parse(invalid.content[0].text).success, false);
   await client.close();
   const reopened = await connect(t, root);
+  await checkRoutingTools(reopened, timeout);
   assert.equal((await call(reopened, 'get_bridge_status')).project.path, first);
   await reopened.close();
+  assert.deepEqual(await snapshot(root), before);
+});
+
+test('SDK stdio: two project bindings survive independent session switches and reverse-order restart', async t => {
+  const root = await fixture(t);
+  const first = await project(root, 'Project A');
+  const second = await project(root, 'Project B');
+  await writeFile(path.join(root, 'launcher-config.json'), JSON.stringify({
+    active_channel_id: 'a', channels: [{ id: 'a', unity_project_path: first }, { id: 'b', unity_project_path: second }],
+    auto_start: false, extra: { preserved: true },
+  }));
+  const before = await snapshot(root);
+  const open = directory => connect(t, root, { UNITY_PROJECT_PATH: directory });
+  async function expectProject(client, directory) {
+    const status = await call(client, 'get_bridge_status');
+    assert.equal(status.project.path, directory);
+    assert.equal(status.ready, false);
+  }
+  async function select(client, directory) {
+    const { projects } = await call(client, 'list_unity_projects');
+    const route = projects.find(item => item.projectPath === directory);
+    assert.ok(route);
+    assert.equal((await call(client, 'select_unity_project', { projectId: route.projectId })).success, true);
+  }
+
+  const a = await open(first);
+  const b = await open(second);
+  await expectProject(a, first);
+  await expectProject(b, second);
+  await select(a, second);
+  await select(b, first);
+  await expectProject(a, second);
+  await expectProject(b, first);
+  assert.deepEqual(await snapshot(root), before);
+  await a.close();
+  await b.close();
+
+  const reopenedB = await open(second);
+  const reopenedA = await open(first);
+  await checkRoutingTools(reopenedB, timeout);
+  await checkRoutingTools(reopenedA, timeout);
+  await expectProject(reopenedB, second);
+  await expectProject(reopenedA, first);
+  await reopenedB.close();
+  await reopenedA.close();
   assert.deepEqual(await snapshot(root), before);
 });
 

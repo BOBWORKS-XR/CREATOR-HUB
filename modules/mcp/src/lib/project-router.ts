@@ -6,7 +6,7 @@ import * as path from "path";
 import { BanterMCPConfig, createConfigForProject } from "./config.js";
 import { projectListPage } from "./project-list.js";
 import { assertOrdinaryPath, readBoundedJson } from "./bounded-json.js";
-import { inspectBridgeInstance, isLiveHeartbeat, type BridgeInstanceDescriptor, type BridgeInstanceEvidence } from "./unity-bridge-transport.js";
+import { inspectBridgeInstance, isAbsoluteProjectPath, isLiveHeartbeat, type BridgeInstanceDescriptor, type BridgeInstanceEvidence } from "./unity-bridge-transport.js";
 
 interface LauncherProjectChannel {
   id?: string;
@@ -64,7 +64,8 @@ export class UnityProjectRouter {
   constructor(initialConfig: BanterMCPConfig, launcherConfigPath = getLauncherConfigPath()) {
     this.launcherConfigPath = launcherConfigPath;
     this.environmentProjectPath = canonicalProjectPath(initialConfig.unityProjectPath);
-    this.activeProjectPath = this.environmentProjectPath || launcherDefaultProjectPath(launcherConfigPath);
+    // An invalid explicit target must not redirect commands to a different saved project.
+    this.activeProjectPath = initialConfig.unityProjectPath ? this.environmentProjectPath : launcherDefaultProjectPath(launcherConfigPath);
     this.activeProjectId = this.activeProjectPath ? projectIdForPath(this.activeProjectPath) : "";
   }
 
@@ -243,7 +244,7 @@ function resolvedPathKey(projectPath: string): string {
 }
 
 function validateSessionProject(value: unknown): string {
-  if (typeof value !== "string" || value.length > 4096 || !value.trim() || /[\x00-\x1f\x7f]/.test(value) || !path.isAbsolute(value.trim())) {
+  if (typeof value !== "string" || value.length > 4096 || /[\x00-\x1f\x7f]/.test(value) || !isAbsoluteProjectPath(value.trim())) {
     throw new Error("Supply an absolute Unity project directory path.");
   }
   const absolute = path.resolve(value.trim());
@@ -303,7 +304,7 @@ export function isValidProjectId(projectId: string): boolean {
 }
 
 function canonicalProjectPath(projectPath: string): string {
-  if (typeof projectPath !== "string" || !projectPath.trim()) return "";
+  if (typeof projectPath !== "string" || !isAbsoluteProjectPath(projectPath.trim())) return "";
   return path.resolve(projectPath.trim());
 }
 

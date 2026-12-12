@@ -6,6 +6,7 @@ use serde::Serialize;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Selection {
     pub version: String,
+    pub registry_scopes: Vec<String>,
     pub visual_scripting_version: String,
     pub declared_urp_version: Option<String>,
     pub declared_input_version: String,
@@ -73,6 +74,7 @@ fn explicit_choice(request: &logic::CreateRequest) -> Result<Option<Selection>, 
         }
         return Ok(Some(Selection {
             version: logic::CREATOR_SDK_VERSION.into(),
+            registry_scopes: sdk_requirements::REGISTRY_SCOPES.iter().map(|s| s.to_string()).collect(),
             visual_scripting_version: "1.9.1".into(),
             declared_urp_version: Some(logic::SDK_DECLARED_URP_VERSION.into()),
             declared_input_version: "1.4.4".into(),
@@ -131,8 +133,10 @@ fn verify_registry_selection(
         "The SDK does not declare an exact Input System dependency.",
     )?;
     let compatibility_overrides = validate_tool_versions(urp, input)?;
+    let registry_scopes = sdk_requirements::creation_scopes(&metadata)?;
     Ok(Selection {
         version: metadata.version,
+        registry_scopes,
         visual_scripting_version: vs.into(),
         declared_urp_version: Some(urp.clone()),
         declared_input_version: input.clone(),
@@ -157,6 +161,10 @@ pub(crate) fn resolve(request: &logic::CreateRequest) -> Result<Selection, Strin
     resolve_with(request, registry_lookup)
 }
 
+pub(crate) fn is_creation_urp_trial(editor: &str, declared: &str, selected: &str) -> bool {
+    (editor, declared, selected) == ("6000.3.21f1", "17.4.0", "17.3.0")
+}
+
 fn validate_tool_versions(urp: &str, input: &str) -> Result<Vec<String>, String> {
     let mut overrides = Vec::new();
     for (name, declared, selected) in [
@@ -169,9 +177,7 @@ fn validate_tool_versions(urp: &str, input: &str) -> Result<Vec<String>, String>
         // Exact SDK/node/pipeline validation in two Unity processes must pass;
         // this does not qualify arbitrary SDKs or downgrade existing projects.
         let validate_urp_in_new_project = name == "URP"
-            && declared == "17.4.0"
-            && selected == "17.3.0"
-            && logic::EDITOR_VERSION == "6000.3.21f1";
+            && is_creation_urp_trial(logic::EDITOR_VERSION, declared, selected);
         if (required.major != installed.major || required > installed) && !validate_urp_in_new_project {
             return Err(format!("The SDK requires {name} {declared}; this creation recipe uses {selected}."));
         }

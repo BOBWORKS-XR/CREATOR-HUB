@@ -12,7 +12,7 @@ const { CREATOR_VS_NODES, inspectCreatorCatalogPort, hasVerifiedCompletePortCont
 const { CREATOR_DOCS_SNAPSHOT } = await loadSourceModule('../src/resources/creator-docs-snapshot.ts');
 const { getMCPReference, REFERENCE_RESPONSE_MAX_BYTES } = await loadSourceModule('../src/tools/get-mcp-reference.ts');
 const { createCreatorDocsLookup } = await loadSourceModule('../src/tools/lookup-creator-docs.ts');
-const { SIDEQUEST_NODE_RESPONSE_MAX_BYTES } = await loadSourceModule('../src/tools/search-sidequest-vs-nodes.ts');
+const { searchSourceAwareSidequestVSNodes, SIDEQUEST_NODE_RESPONSE_MAX_BYTES } = await loadSourceModule('../src/tools/search-sidequest-vs-nodes.ts');
 const indexSource = await readFile(new URL('../src/tools/index.ts', import.meta.url), 'utf8');
 let guardedTools;
 
@@ -149,6 +149,25 @@ test('integrated live aliases remain bounded and return only current pinned page
   assert.match(player.entries[0].guidance, /Altspace Windows player MCP server/);
   assert.equal(player.networkRequests, 1);
   assert.ok(requests.every(url => !url.includes('external%20server') && !url.includes('?')));
+});
+
+test('inactive Creator nodes remain searchable but warn with graph, unit and alternative without editing', () => {
+  const expected = ['Base64ToCDN', 'GetMenuBrowserUrl', 'OnBase64CDNLink', 'OnCameraSnap', 'OnReceiveMenuBrowserMessage',
+    'OnSelectFile', 'OnUIKeyboardEvent', 'SelectFile', 'SetAvatar'];
+  assert.deepEqual(CREATOR_VS_NODES.filter(n => n.limitation).map(n => n.name).sort(), expected);
+  for (const name of expected) {
+    const node = searchSourceAwareSidequestVSNodes({ source: 'creator', query: name }).nodes[0];
+    assert.equal(node.name, name);
+    assert.match(node.limitation, /4\.0\.45 documents this node as inactive/);
+    const graph = generate([{ id: 'example', type: name }]);
+    assert.equal(graph.success, true, name);
+    const validation = validateVSGraph(graph.graphJson, { sdkProfile: 'creator', graphName: 'Lobby' });
+    assert.equal(validation.valid, true, validation.errors.join('; '));
+    assert.ok(validation.warnings.some(w => w.includes('Lobby') && w.includes(name) && w.includes(node.limitation)));
+  }
+  const trigger = searchSourceAwareSidequestVSNodes({ source: 'creator', query: 'pointer-enter' });
+  assert.equal(trigger.nodes[0].name, 'OnBSPointerEnter');
+  assert.equal(trigger.nodes[0].limitation, undefined);
 });
 
 test('static validation rejects a known fixed-source port-kind mismatch', () => {

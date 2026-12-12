@@ -10,15 +10,28 @@ const { creatorDocsTerms, scoreCreatorDocsPage, scoreCreatorDocsSection, matches
 const { splitReferenceMarkdown, getMCPReference, REFERENCE_RESPONSE_MAX_BYTES } = await loadSourceModule('../src/tools/get-mcp-reference.ts');
 const { createCreatorDocsLookup } = await loadSourceModule('../src/tools/lookup-creator-docs.ts');
 
-test('refreshed snapshot contains exactly 49 hash-verified content pages at the immutable revision', () => {
-  assert.equal(snapshot.revision, 'bf638cb228f4bd5633c0ecb403d8aecfbab703f7');
-  assert.equal(snapshot.pages.length, 49);
-  assert.equal(CREATOR_DOCS_INDEX.pages.length, 49);
+test('Creator SDK 4.0.45 snapshot contains exactly 95 hash-verified content pages', () => {
+  assert.equal(snapshot.revision, 'fc29250c173d9492fb418a4ab3de2f0908d2927e');
+  assert.equal(snapshot.pages.length, 95);
+  assert.equal(CREATOR_DOCS_INDEX.pages.length, 95);
   assert.ok(!snapshot.pages.some(page => page.path === '_sidebar.md'));
   for (const input of [snapshot.license, snapshot.sidebar, ...snapshot.pages]) {
     assert.equal(sha256(Buffer.from(input.text)), input.sha256);
     assert.equal(blobHash(Buffer.from(input.text)), input.blobSha);
     assert.ok(input.sourceUrl.includes(`/${snapshot.revision}/`));
+  }
+});
+
+test('offline inventory searches distinguish the object guide, walkthrough and private storage', () => {
+  for (const [query, path] of [
+    ['inventory objects', 'building-in-unity/inventory-objects.md'],
+    ['inventory walkthrough', 'safety-levels/object-walkthrough.md'],
+    ['private player inventory', 'javascript-api/saving-data.md'],
+  ]) {
+    const result = getMCPReference({ source: 'creator-docs', query, limit: 1 });
+    assert.equal(result.success, true, query);
+    assert.equal(result.entries[0]?.entryId.split('#')[0], path, query);
+    assert.equal(result.entries[0].sourceUrl, `https://raw.githubusercontent.com/SideQuestVR/CreatorSDK/${snapshot.revision}/Docs/${path}`);
   }
 });
 

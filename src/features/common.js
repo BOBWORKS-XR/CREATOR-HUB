@@ -54,7 +54,7 @@ export function controller(root, api, feature) {
     enable(value, issue) { available = value; field('retry').hidden = value || !issue; if (issue) showError(issue, 'This page could not connect. Choose Check connection again, or return Home and try later.'); update(); },
     lock(value) { locked = value; update(); },
     hide() { for (const dialog of root.querySelectorAll('dialog[open]')) dialog.close(); },
-    async run(action, label = 'Working') {
+    async run(action, label = 'Working', afterRelease) {
       if (working || !available || poisoned) return false;
       working = true; error.hidden = true; status.textContent = label; update();
       let lease;
@@ -73,6 +73,11 @@ export function controller(root, api, feature) {
         if (lease !== undefined) {
           try { await call('finish_ui_operation', { id: lease }); }
           catch (reason) { succeeded = false; poisoned = true; status.textContent = 'Operation state unknown'; showError(`Operation state is unknown. Restart Hub before continuing. ${text(reason)}`); }
+        }
+        // Keep controls busy through any readback that depends on a clean release.
+        if (succeeded && afterRelease) {
+          try { await afterRelease(); }
+          catch (reason) { succeeded = false; showError(reason); status.textContent = 'Needs attention'; }
         }
         working = false; update();
       }

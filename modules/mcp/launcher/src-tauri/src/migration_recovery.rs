@@ -15,6 +15,7 @@ mod unix_publication;
 
 const SCHEMA: u32 = 1;
 const MAX_FILES: usize = 16;
+pub(crate) const MAX_PRODUCT_HISTORY: usize = 128;
 
 pub(crate) struct ReviewedWrite {
     client: String,
@@ -271,9 +272,26 @@ impl Transaction {
         Self::prepare_with(root, writes, &mut |_| Ok(()))
     }
 
+    pub(crate) fn prepare_with_history_limit(
+        root: &Path,
+        writes: Vec<ReviewedWrite>,
+        limit: Option<usize>,
+    ) -> Result<Self, String> {
+        Self::prepare_inner(root, writes, limit, &mut |_| Ok(()))
+    }
+
     fn prepare_with(
         root: &Path,
         writes: Vec<ReviewedWrite>,
+        hook: &mut impl FnMut(Boundary) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        Self::prepare_inner(root, writes, None, hook)
+    }
+
+    fn prepare_inner(
+        root: &Path,
+        writes: Vec<ReviewedWrite>,
+        limit: Option<usize>,
         hook: &mut impl FnMut(Boundary) -> Result<(), String>,
     ) -> Result<Self, String> {
         if !root.is_absolute() || writes.is_empty() || writes.len() > MAX_FILES {
@@ -320,6 +338,7 @@ impl Transaction {
         let _lock = lock(root)?;
         let root = fs::canonicalize(root).map_err(|_| "Cannot resolve migration storage.")?;
         let directory = root.join(&id);
+        let mut other_records = 0;
         // An unresolved overlapping transaction cannot be bypassed with a new operation ID.
         for child in fs::read_dir(&root).map_err(|_| "Cannot enumerate migration evidence.")? {
             let child = child
@@ -327,6 +346,11 @@ impl Transaction {
                 .path();
             if child.file_name().is_some_and(|name| name == "hub.lock") || child == directory {
                 continue;
+            }
+            // Count under the journal lock. Reopening this operation needs no new slot.
+            other_records += 1;
+            if limit.is_some_and(|max| other_records >= max) {
+                return Err("Settings history is full. This change was not saved. Continue with your existing settings and keep the backups for review.".into());
             }
             storage::reject_links(&child)?;
             if !child.is_dir() {

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
-const repository = 'SideQuestVR/BanterSDK';
+const repository = 'SideQuestVR/CreatorSDK';
 const maxPageBytes = 128 * 1024;
 const maxTotalBytes = 1024 * 1024;
 const reviewedLicenseSha256 = '13a77431376172fc19640b667dd2b1c689e5a013ebf5fa8fa93f58f9c5b66504';
@@ -38,11 +38,18 @@ export async function collectCreatorDocs(revision, fetcher = fetch) {
   assert.ok(selected.some(entry => entry.path === 'LICENSE.md') &&
     selected.some(entry => entry.path === 'Docs/README.md') &&
     selected.some(entry => entry.path === 'Docs/_sidebar.md'), 'Missing SDK provenance inputs');
-  const inputs = [];
-  let total = 0;
+  // Reject oversized trees before fetching blobs; still verify actual bytes below.
+  let declaredTotal = 0;
   for (const entry of selected) {
     assert.match(entry.sha, /^[a-f0-9]{40}$/);
     assert.ok(Number.isSafeInteger(entry.size) && entry.size > 0 && entry.size <= maxPageBytes);
+    declaredTotal += entry.size;
+  }
+  assert.ok(declaredTotal <= maxTotalBytes,
+    `Documentation snapshot exceeds bounds: ${declaredTotal} bytes (limit ${maxTotalBytes})`);
+  const inputs = [];
+  let total = 0;
+  for (const entry of selected) {
     const sourceUrl = `https://raw.githubusercontent.com/${repository}/${revision}/${entry.path}`;
     const bytes = await read(sourceUrl, maxPageBytes, fetcher);
     assert.equal(bytes.length, entry.size, `SDK size changed: ${entry.path}`);

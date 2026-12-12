@@ -32,7 +32,7 @@ export function connectionStep({ status, project, activePath, client, label, can
   if (!client) return ['prompt', 'Hub saw recent Unity activity. Choose your AI app above to check its connection.', 'Copy connection check'];
   if (client.id === 'claude' && p.claudeProjectEntry === 'present') {
     if (p.claudeProjectRoute === 'direct') return ['prompt', "Claude starts MCP directly for this project. Changing Hub's connection won't affect it. If it works, no setup needed.", 'Copy connection check'];
-    if (p.claudeProjectRoute === 'shared') return ['prompt', "Claude uses Hub's connection. No setup needed. If Claude reports an older version, check for an update below.", 'Copy connection check'];
+    if (p.claudeProjectRoute === 'shared') return ['prompt', "Claude uses Hub's connection. It may follow the project selected in Hub. After restarting Claude, check which project answers before making changes.", 'Copy connection check'];
     return ['prompt', 'This project has Claude Code settings. Open Claude Code here and type /mcp to check them before setting up anything else.', 'Copy connection check'];
   }
   if (client.id === 'claude' && p.claudeProjectEntry === 'unreadable') return ['prompt', 'Hub could not check this project\'s Claude settings. Open Claude Code in the project and check there first. Hub has not changed the file.', 'Copy connection check'];

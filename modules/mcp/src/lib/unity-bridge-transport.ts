@@ -94,6 +94,63 @@ interface PipeAttempt {
   reason?: string;
 }
 
+export function isAbsoluteProjectPath(root: string): boolean {
+  // On Windows \Project depends on the current drive despite passing path.isAbsolute.
+  return Boolean(root) && path.isAbsolute(root) && !/[\x00-\x1f\x7f]/.test(root) &&
+    (path.sep !== "\\" || path.parse(root).root.length > 1);
+}
+
+export function hasAbsoluteBridgePaths(config: BanterMCPConfig): boolean {
+  const root = config.unityProjectPath;
+  if (!isAbsoluteProjectPath(root)) return false;
+  const bridge = path.join(root, ".bantworks-mcp");
+  return path.normalize(config.assetsPath) === path.join(root, "Assets") &&
+    path.normalize(config.mcpStatePath) === path.join(bridge, "state") &&
+    path.normalize(config.mcpCommandsPath) === path.join(bridge, "commands");
+}
+
+function ordinaryDirectoryExists(directory: string): boolean {
+  const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
+  if (!stat) return false;
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error("Expected an ordinary, non-linked directory: " + directory);
+  }
+  return true;
+}
+
+export function inspectBridgeDirectories(config: BanterMCPConfig) {
+  if (!hasAbsoluteBridgePaths(config)) {
+    throw new Error("Select an absolute Unity project path with project-local bridge paths before sending a command.");
+  }
+  // Check parents before their children. A missing legacy queue may be created; a link must never be followed.
+  const projectExists = ordinaryDirectoryExists(config.unityProjectPath);
+  const assetsExists = projectExists && ordinaryDirectoryExists(config.assetsPath);
+  const bridgeExists = projectExists && ordinaryDirectoryExists(path.join(config.unityProjectPath, ".bantworks-mcp"));
+  const stateDirectoryExists = bridgeExists && ordinaryDirectoryExists(config.mcpStatePath);
+  const commandsDirectoryExists = bridgeExists && ordinaryDirectoryExists(config.mcpCommandsPath);
+  return { projectExists, assetsExists, stateDirectoryExists, commandsDirectoryExists };
+}
+
+export function bridgeProtocolCompatible(descriptor?: BridgeInstanceDescriptor): boolean {
+  // Legacy file bridges may omit the version, but an explicit minimum still applies.
+  return (descriptor?.protocolVersion === undefined || descriptor.protocolVersion === BRIDGE_PROTOCOL_VERSION) &&
+    (descriptor?.minimumProtocolVersion === undefined || descriptor.minimumProtocolVersion <= BRIDGE_PROTOCOL_VERSION);
+}
+
+function commandTarget(config: BanterMCPConfig, context: BridgeTransportErrorContext): BridgeInstanceDescriptor | undefined {
+  if (!inspectBridgeDirectories(config).assetsExists) {
+    throw new Error("The selected Unity project is missing its Assets directory. Check the project path.");
+  }
+  const evidence = inspectBridgeInstance(config.mcpStatePath, config.unityProjectPath);
+  if (evidence.error) throw new Error(evidence.error);
+  const descriptor = evidence.descriptor;
+  if (!context.transport) context.editorInstanceId = descriptor?.editorInstanceId;
+  if (!bridgeProtocolCompatible(descriptor)) {
+    throw new Error(`Bridge protocol ${descriptor?.protocolVersion ?? "unspecified"} (minimum ${descriptor?.minimumProtocolVersion ?? "unspecified"}) is not compatible with server protocol ${BRIDGE_PROTOCOL_VERSION}.`);
+  }
+  return descriptor;
+}
+
 export async function dispatchUnityBridgeCommand(
   command: Record<string, unknown>,
   config: BanterMCPConfig,
@@ -107,10 +164,7 @@ export async function dispatchUnityBridgeCommand(
     deliveryPhase: "not_sent",
   };
   try {
-    const evidence = inspectBridgeInstance(config.mcpStatePath, config.unityProjectPath);
-    if (evidence.error) throw new Error(evidence.error);
-    const descriptor = evidence.descriptor;
-    context.editorInstanceId = descriptor?.editorInstanceId;
+    const descriptor = commandTarget(config, context);
     const payload = {
       ...command,
       id: commandId,
@@ -146,6 +200,13 @@ export async function dispatchUnityBridgeCommand(
         };
       }
 
+      // Only a pre-send failure can fall back. Do not silently downgrade a changed or lost handshake.
+      const current = commandTarget(config, context);
+      if (!current || current.protocolVersion !== descriptor.protocolVersion ||
+          current.editorInstanceId !== descriptor.editorInstanceId ||
+          (descriptor.projectPath && !current.projectPath)) {
+        throw new Error("Unity bridge identity or protocol changed before file fallback. No command was sent.");
+      }
       return await dispatchOverFiles(
         payload,
         commandId,
@@ -174,32 +235,50 @@ export async function dispatchUnityBridgeCommand(
 export function readBridgeInstanceDescriptor(
   config: BanterMCPConfig
 ): BridgeInstanceDescriptor | undefined {
-  // Metadata consumers (including receipt correlation) do not require a valid heartbeat.
-  try { return readInstanceObject(config.mcpStatePath, config.unityProjectPath); }
-  catch { return undefined; }
+  // Receipt correlation needs the identity even if the heartbeat is stale or malformed.
+  return readInstanceObject(config.mcpStatePath, config.unityProjectPath);
+}
+
+class BridgeIdentityError extends Error {}
+
+function validEditorIdentity(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 4096 &&
+    value.trim() === value && !/[\x00-\x1f\x7f]/.test(value);
 }
 
 function readInstanceObject(statePath: string, projectPath: string): Record<string, unknown> | undefined {
   const file = path.join(statePath, "project-instance.json");
-  assertOrdinaryPath(file, projectPath);
+  try {
+    assertOrdinaryPath(file, projectPath);
+  } catch (error) {
+    // Missing at inspection is legacy. Disappearing during the bounded read is not.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
   const value = readBoundedJson(file, 65536);
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid bridge instance descriptor.");
+  const raw = value as Record<string, unknown>;
+  if (raw.editorInstanceId !== undefined && !validEditorIdentity(raw.editorInstanceId)) {
+    throw new BridgeIdentityError("Invalid Unity bridge Editor identity.");
+  }
+  if (raw.projectPath !== undefined) {
+    const reported = raw.projectPath;
+    if (typeof reported !== "string" || reported.length > 4096 || !isAbsoluteProjectPath(reported)) {
+      throw new BridgeIdentityError("Invalid Unity bridge project path.");
+    }
+    // Compare the reported spelling only. Never resolve a descriptor-supplied path on disk.
+    if (!pathsReferToSameProject(reported, projectPath)) {
+      throw new BridgeIdentityError(`Unity bridge project mismatch: selected '${projectPath}', descriptor reports '${reported}'.`);
+    }
+  }
+  return raw;
 }
 
 export function inspectBridgeInstance(statePath: string, projectPath: string): BridgeInstanceEvidence {
   const invalid = { error: "The Unity bridge instance descriptor is invalid or unreadable." };
   try {
     const raw = readInstanceObject(statePath, projectPath);
-    if (!raw) return invalid;
-    if (raw.projectPath !== undefined) {
-      const reported = raw.projectPath;
-      if (typeof reported !== "string" || reported.length > 4096 || /[\x00-\x1f\x7f]/.test(reported) ||
-        !path.isAbsolute(reported.trim())) return invalid;
-      // Compare the reported spelling only. Never resolve a descriptor-supplied path on disk.
-      if (!pathsReferToSameProject(reported, projectPath)) {
-        return { error: `Unity bridge project mismatch: selected '${projectPath}', descriptor reports '${reported}'.` };
-      }
-    }
+    if (!raw) return {};
     const descriptor: BridgeInstanceDescriptor = {};
     for (const key of ["editorInstanceId", "bridgeVersion", "preferredTransport", "pipeName", "projectPath", "projectName", "unityVersion"] as const) {
       if (typeof raw[key] === "string" && raw[key].length <= 4096) descriptor[key] = raw[key];
@@ -216,7 +295,7 @@ export function inspectBridgeInstance(statePath: string, projectPath: string): B
       raw.capabilities.every(item => typeof item === "string" && item.length <= 128)) descriptor.capabilities = raw.capabilities;
     return { descriptor };
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT" ? {} : invalid;
+    return error instanceof BridgeIdentityError ? { error: error.message } : invalid;
   }
 }
 
@@ -232,14 +311,8 @@ export function namedPipeEligibility(
   if (!isLiveHeartbeat(descriptor.updatedAt)) {
     return { eligible: false, reason: "The bridge instance descriptor is stale." };
   }
-  if (
-    descriptor.protocolVersion !== BRIDGE_PROTOCOL_VERSION ||
-    (descriptor.minimumProtocolVersion ?? BRIDGE_PROTOCOL_VERSION) > BRIDGE_PROTOCOL_VERSION
-  ) {
-    return {
-      eligible: false,
-      reason: `Bridge protocol ${String(descriptor.protocolVersion)} is not compatible with server protocol ${BRIDGE_PROTOCOL_VERSION}.`,
-    };
+  if (descriptor.protocolVersion === undefined || !bridgeProtocolCompatible(descriptor)) {
+    return { eligible: false, reason: "Named pipes require an explicitly compatible bridge protocol." };
   }
   if (!Array.isArray(descriptor.capabilities) || !descriptor.capabilities.includes("named_pipe_commands")) {
     return { eligible: false, reason: "The bridge does not advertise named-pipe commands." };
@@ -301,6 +374,7 @@ async function waitForFileAcknowledgement(
       if (context) context.receiptPath = resultPath;
       let result: unknown;
       try {
+        assertOrdinaryPath(resultPath, config.unityProjectPath);
         result = JSON.parse(fs.readFileSync(resultPath, "utf-8"));
       } catch {
         throw new Error("Could not read the Unity acknowledgement. It was kept for inspection.");
@@ -339,11 +413,15 @@ export function validateBridgeCommandResult(
   if (acknowledgement.projectId && acknowledgement.projectId !== config.projectId) {
     throw new Error(`${label} project ID mismatch. It was not accepted.`);
   }
-  if (acknowledgement.projectPath &&
-      !pathsReferToSameProject(acknowledgement.projectPath, config.unityProjectPath)) {
+  if (acknowledgement.projectPath != null &&
+      (!isAbsoluteProjectPath(acknowledgement.projectPath) ||
+       !pathsReferToSameProject(acknowledgement.projectPath, config.unityProjectPath))) {
     throw new Error(
       `${label} project mismatch: selected '${config.unityProjectPath}', result reports '${acknowledgement.projectPath}'. It was not accepted.`
     );
+  }
+  if (acknowledgement.editorInstanceId != null && !validEditorIdentity(acknowledgement.editorInstanceId)) {
+    throw new Error(label + " has an invalid Editor identity. It was not accepted.");
   }
   if (expectedEditorInstanceId && acknowledgement.editorInstanceId &&
       acknowledgement.editorInstanceId !== expectedEditorInstanceId) {

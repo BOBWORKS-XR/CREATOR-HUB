@@ -193,7 +193,13 @@ mod tests {
         let start = |base: &Path| {
             let exe = base.join("server/runtime/node.exe");
             fs::create_dir_all(exe.parent().unwrap()).unwrap();
-            fs::copy(node.trim(), &exe).unwrap();
+            // Restart the same verified fixture. Windows may keep the previous
+            // process image mapped briefly after exit, blocking an overwrite.
+            if exe.exists() {
+                assert!(fs::read(&exe).unwrap() == fs::read(node.trim()).unwrap());
+            } else {
+                fs::copy(node.trim(), &exe).unwrap();
+            }
             let mut child = Fixture(
                 crate::platform::command(&exe)
                     .args(arguments)

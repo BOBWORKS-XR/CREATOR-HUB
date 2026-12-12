@@ -1,6 +1,7 @@
 use crate::community_project::EditorLockState;
 use crate::hub::unique_id;
 use crate::logic::{self, SetupProgress};
+use crate::sdk_requirements::REGISTRY_SCOPES;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -24,14 +25,6 @@ const BACKUP_PATHS: &[&str] = &[
     VS_GENERATED,
     "Assets/Unity.VisualScripting.Generated.meta",
     ".creator-project-setup/unity-validation.json",
-];
-const REGISTRY_SCOPES: &[&str] = &[
-    "com.sidequest.creator-sdk",
-    "com.basis.bundlemanagement",
-    "com.basis.common",
-    "com.basis.sdk",
-    "com.sidequest.ora",
-    "com.sidequest.thirdparty.bouncycastle",
 ];
 const REVIEW_FILES: &[&str] = &[
     "ProjectSettings/ProjectVersion.txt",
@@ -105,6 +98,7 @@ pub struct Inspection {
     pub fingerprint: String,
     pub editor_version: String,
     pub sdk_version: Option<String>,
+    pub sdk_embedded: bool,
     pub findings: Vec<Finding>,
     pub proposed_changes: Vec<String>,
     pub can_repair: bool,
@@ -377,7 +371,7 @@ fn package_plan(manifest: &Value) -> Result<(Value, Vec<String>, Vec<Finding>), 
             ),
         ));
     }
-    repair_registries(&mut updated, &mut changes, &mut findings)?;
+    repair_registries(&mut updated, &mut changes, &mut findings, None)?;
     Ok((updated, changes, findings))
 }
 
@@ -385,6 +379,7 @@ fn repair_registries(
     updated: &mut Value,
     changes: &mut Vec<String>,
     findings: &mut Vec<Finding>,
+    installed: Option<&crate::sdk_requirements::Requirements>,
 ) -> Result<(), String> {
     let registries = updated
         .as_object_mut()
@@ -394,7 +389,13 @@ fn repair_registries(
         .as_array_mut()
         .ok_or("scopedRegistries must be an array.")?;
     let mut missing_scopes = Vec::new();
-    for required in REGISTRY_SCOPES {
+    // Offline inspection must not grant an arbitrary registry scope based on
+    // untrusted project metadata. These dependencies are hosted by Greenfield.
+    let optional = ["com.sidequest.flexabody", "com.gator-dragon-games.jigglephysics"];
+    let extra = optional.iter().filter(|name| {
+        installed.is_some_and(|sdk| sdk.dependencies.contains_key(**name))
+    });
+    for required in REGISTRY_SCOPES.iter().chain(extra) {
         let mut covered = false;
         for registry in registries.iter() {
             let scopes = registry["scopes"]
@@ -553,7 +554,17 @@ fn partial_package_plan(
             plan.findings.push(finding("check", title, "Installed SDK metadata has no exact requirement for this package. Its existing reference is unchanged."));
             continue;
         };
-        match current.and_then(Value::as_str).and_then(numeric_version) {
+        let current = current.and_then(Value::as_str);
+        if let Some(version) = current.filter(|version| {
+            name == "com.unity.render-pipelines.universal"
+                && crate::creation_sdk::is_creation_urp_trial(editor_version, required, version)
+        }) {
+            plan.findings.push(finding("check", title, format!(
+                "Keep URP {version}. The SDK declares {required}, but Create tests {version} with Unity {editor_version}. Check compatibility in Unity; this repair does not validate it."
+            )));
+            continue;
+        }
+        match current.and_then(numeric_version) {
             None => {
                 dependencies.insert(name.into(), json!(required));
                 plan.changes.push(format!("Add {name} {required} from installed SDK metadata."));
@@ -607,7 +618,12 @@ fn partial_package_plan(
             }
         }
     }
-    repair_registries(&mut plan.manifest, &mut plan.changes, &mut plan.findings)?;
+    repair_registries(
+        &mut plan.manifest,
+        &mut plan.changes,
+        &mut plan.findings,
+        requirements.as_ref(),
+    )?;
     Ok(plan)
 }
 
@@ -641,6 +657,22 @@ fn known_visual_scripting_failure(previous: Option<&Value>, fingerprint: &str) -
     })
 }
 
+fn embedded_sdk(root: &Path) -> Result<bool, String> {
+    if checked_path(root, "Packages/com.sidequest.creator-sdk")?
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(true);
+    }
+    // A folder can have a different name from the package Unity resolved.
+    let Some(bytes) = read(root, "Packages/packages-lock.json")? else {
+        return Ok(false);
+    };
+    Ok(serde_json::from_slice::<Value>(&bytes).is_ok_and(|lock| {
+        lock["dependencies"][crate::sdk_requirements::PACKAGE_NAME]["source"] == "embedded"
+    }))
+}
+
 pub fn inspect(path: &Path) -> Result<Inspection, String> {
     let root = fs::canonicalize(path).map_err(|_| "Choose an existing Unity project folder.")?;
     if !checked_path(&root, "Assets")?.is_dir() {
@@ -659,6 +691,7 @@ pub fn inspect(path: &Path) -> Result<Inspection, String> {
         read(&root, "Packages/manifest.json")?.ok_or("Packages/manifest.json is missing.")?;
     let manifest: Value = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| format!("Invalid package manifest: {e}"))?;
+    let sdk_embedded = embedded_sdk(&root)?;
     let (mut updated, mut changes, mut findings) = package_plan(&manifest)?;
     let partial_repair = newer_unity(&version)
         || findings
@@ -684,6 +717,21 @@ pub fn inspect(path: &Path) -> Result<Inspection, String> {
     let sdk_added = manifest["dependencies"]
         .get("com.sidequest.creator-sdk")
         .is_none();
+    if sdk_embedded {
+        let review_only = !partial_repair || sdk_added
+            || findings.iter().any(|f| f.title == "Creator SDK" && f.status == "blocked");
+        findings.retain(|f| f.title != "Creator SDK");
+        findings.push(finding(
+            if review_only { "blocked" } else { "check" },
+            "Creator SDK (Custom)",
+            "Unity uses a local SDK copy. Keep it if you made changes. To switch to registry updates, back up your project first. In Unity, look for Creator SDK Setup > SDK version > Replace, if available. Don't delete the folder.",
+        ));
+        if review_only {
+            updated = manifest.clone();
+            changes.clear();
+            findings.retain(|f| f.status != "repair");
+        }
+    }
     let manifest_changed = updated != manifest;
     findings.insert(0, if version == logic::EDITOR_VERSION {
         finding("pass", "Unity version", version.clone())
@@ -744,7 +792,7 @@ pub fn inspect(path: &Path) -> Result<Inspection, String> {
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
     let known_vs_failure = known_visual_scripting_failure(previous.as_ref(), &current_fingerprint);
     let configure_vs =
-        !partial_repair && (sdk_added || settings_missing || database_missing || known_vs_failure);
+        !sdk_embedded && !partial_repair && (sdk_added || settings_missing || database_missing || known_vs_failure);
     if configure_vs {
         changes.push("Initialize Creator Visual Scripting and rebuild its node database; retain existing type selections.".into());
         findings.push(finding(
@@ -793,6 +841,7 @@ pub fn inspect(path: &Path) -> Result<Inspection, String> {
         sdk_version: manifest["dependencies"]["com.sidequest.creator-sdk"]
             .as_str()
             .map(str::to_owned),
+        sdk_embedded,
         editor_version: version,
         can_repair: !blocked && !changes.is_empty(),
         can_validate: !partial_repair && !blocked && !manifest_changed,
@@ -948,6 +997,9 @@ fn review_unchanged_with_manifest(
     held_manifest: Option<&[u8]>,
 ) -> Result<(), String> {
     require_editor_lock_clear(editor_lock_state(root)?)?;
+    if embedded_sdk(root)? != inspection.sdk_embedded {
+        return Err("The project's local SDK copy changed. Inspect again before repair.".into());
+    }
     let current = if inspection.partial_repair {
         let bytes = match held_manifest {
             Some(bytes) => std::borrow::Cow::Borrowed(bytes),
@@ -1782,6 +1834,69 @@ mod tests {
     }
 
     #[test]
+    fn partial_repair_preserves_creation_urp_when_sdk_declares_174() {
+        let temp = fixture();
+        let mut source = manifest();
+        source["dependencies"]["com.sidequest.creator-sdk"] = json!("4.0.25");
+        write_json(&temp.path().join("Packages/manifest.json"), &source).unwrap();
+        let cache = temp.path().join("Library/PackageCache/com.sidequest.creator-sdk@4.0.25");
+        fs::create_dir_all(&cache).unwrap();
+        write_json(&cache.join("package.json"), &json!({
+            "name": "com.sidequest.creator-sdk", "version": "4.0.25",
+            "dependencies": {"com.unity.render-pipelines.universal": "17.4.0"}
+        })).unwrap();
+
+        let reviewed = inspect_unchanged(temp.path());
+        assert_eq!(reviewed.manifest, source);
+        assert!(reviewed.partial_repair && !reviewed.can_validate && !reviewed.can_repair);
+        assert!(reviewed.findings.iter().any(|f| f.title == "URP package"
+            && f.status == "check" && f.detail.contains("17.3.0") && f.detail.contains("17.4.0")));
+    }
+
+    #[test]
+    fn partial_repair_urp_exception_requires_the_exact_creation_combination() {
+        let urp = "com.unity.render-pipelines.universal";
+        for (editor, current, declared) in [
+            ("6000.3.27f1", "17.3.0", "17.4.0"),
+            ("6000.3.21f1", "17.3.0", "17.5.0"),
+            ("6000.3.21f1", "17.2.0", "17.4.0"),
+        ] {
+            let mut source = manifest();
+            source["dependencies"]["com.sidequest.creator-sdk"] = json!("4.0.25");
+            source["dependencies"][urp] = json!(current);
+            let sdk = crate::sdk_requirements::Requirements {
+                version: "4.0.25".into(),
+                unity_version: None,
+                dependencies: [(urp.into(), declared.into())].into(),
+            };
+            let plan = partial_package_plan(&source, editor, Ok(Some(sdk))).unwrap();
+            assert_eq!(plan.manifest["dependencies"][urp], declared);
+        }
+    }
+
+    #[test]
+    fn renamed_embedded_sdk_never_plans_cached_dependency_repairs() {
+        let temp = future_fixture("4.0.38", logic::EDITOR_VERSION);
+        let root = temp.path();
+        write_json(&root.join("Packages/packages-lock.json"), &json!({
+            "dependencies": {"com.sidequest.creator-sdk": {"source":"embedded", "version":"file:CustomSdk"}}
+        })).unwrap();
+        let custom = root.join("Packages/CustomSdk");
+        let cache = root.join("Library/PackageCache/com.sidequest.creator-sdk@abc123");
+        for (dir, input) in [(&custom, "1.20.0"), (&cache, "1.21.0")] {
+            fs::create_dir_all(dir).unwrap();
+            write_json(&dir.join("package.json"), &json!({
+                "name":"com.sidequest.creator-sdk", "version":"4.0.38",
+                "dependencies":{"com.unity.inputsystem":input}
+            })).unwrap();
+        }
+        let reviewed = inspect_unchanged(root);
+        assert!(reviewed.sdk_embedded && reviewed.partial_repair);
+        assert_eq!(reviewed.manifest["dependencies"]["com.unity.inputsystem"], "1.20.0");
+        assert!(reviewed.skipped_checks.iter().any(|s| s.contains("com.unity.inputsystem")));
+    }
+
+    #[test]
     fn partial_plan_uses_installed_dependency_versions_without_downgrades() {
         let temp = future_fixture("4.0.25", logic::EDITOR_VERSION);
         let mut source: Value =
@@ -1796,7 +1911,7 @@ mod tests {
         let first = inspect_unchanged(temp.path());
         assert_eq!(
             first.manifest["dependencies"]["com.unity.render-pipelines.universal"],
-            "17.4.0"
+            "17.3.0"
         );
         assert_eq!(
             first.manifest["dependencies"]["com.unity.visualscripting"],
@@ -2118,6 +2233,45 @@ mod tests {
             inspection.findings
         );
         assert!(!inspection.can_repair && !inspection.can_validate);
+    }
+
+    #[test]
+    fn custom_sdk_prevents_duplicate_add_even_when_missing_from_manifest() {
+        for renamed in [false, true] {
+            let temp = existing_urp_without_sdk();
+            let root = temp.path();
+            let original = inspect_unchanged(root);
+            if renamed {
+                write_json(&root.join("Packages/packages-lock.json"), &json!({
+                    "dependencies":{"com.sidequest.creator-sdk":{"version":"file:CustomSdk","source":"embedded"}}
+                })).unwrap();
+            } else {
+                installed_metadata(root, "4.0.45", "17.4.0");
+            }
+            assert!(review_unchanged(root, &original).is_err());
+            let custom = inspect_unchanged(root);
+            assert!(custom.sdk_embedded && !custom.manifest_changed && !custom.configure_vs);
+            assert_refused(&custom, "Creator SDK (Custom)");
+            assert!(custom.proposed_changes.is_empty());
+        }
+    }
+
+    #[test]
+    fn partial_repair_adds_only_known_required_registry_packages() {
+        let temp = future_fixture("4.0.45", logic::EDITOR_VERSION);
+        let package = installed_metadata(temp.path(), "4.0.45", "17.4.0");
+        let mut metadata: Value = serde_json::from_slice(&fs::read(&package).unwrap()).unwrap();
+        metadata["dependencies"]["com.sidequest.flexabody"] = json!("0.0.36");
+        metadata["dependencies"]["com.gator-dragon-games.jigglephysics"] = json!("16.0.4");
+        metadata["dependencies"]["org.untrusted.package"] = json!("1.0.0");
+        write_json(&package, &metadata).unwrap();
+        let reviewed = inspect_unchanged(temp.path());
+        let scopes = reviewed.manifest["scopedRegistries"][0]["scopes"].as_array().unwrap();
+        assert!(scopes.contains(&json!("com.sidequest.flexabody")));
+        assert!(scopes.contains(&json!("com.gator-dragon-games.jigglephysics")));
+        assert!(!scopes.contains(&json!("org.untrusted.package")));
+        assert!(reviewed.sdk_embedded && reviewed.partial_repair && reviewed.can_repair);
+        assert!(!reviewed.can_validate);
     }
 
     #[test]

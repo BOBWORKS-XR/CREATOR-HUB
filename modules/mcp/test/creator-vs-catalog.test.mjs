@@ -17,11 +17,18 @@ function input(text, path = 'VisualScripting/Test.cs') {
 }
 
 test('Creator snapshot retains immutable source identity, licence, and Unit-only coverage', () => {
-  assert.equal(snapshot.revision, 'bf638cb228f4bd5633c0ecb403d8aecfbab703f7');
-  assert.equal(snapshot.packageVersion, '4.0.25');
-  assert.ok(snapshot.nodes.length > 190);
+  assert.equal(snapshot.repository, 'https://github.com/SideQuestVR/CreatorSDK');
+  assert.equal(snapshot.revision, 'fc29250c173d9492fb418a4ab3de2f0908d2927e');
+  assert.equal(snapshot.packageVersion, '4.0.45');
+  assert.equal(snapshot.sources.length, 226);
+  assert.equal(snapshot.sources.filter(source => /^VisualScripting\/.*\.cs$/.test(source.path)).length, 224);
+  assert.equal(snapshot.nodes.length, 252);
   assert.equal(new Set(snapshot.nodes.map(node => node.fullType)).size, snapshot.nodes.length);
+  assert.equal(snapshot.sourceSetSha256, 'a6d3d54f13a9537ad3ff228f4f8e2571eed10ce6eed6ed8002f6355c178cf88f');
   assert.equal(snapshot.sourceSetSha256, createHash('sha256').update(JSON.stringify(snapshot.sources.map(({ path, sha256 }) => ({ path, sha256 })))).digest('hex'));
+  for (const source of snapshot.sources) {
+    assert.equal(source.sourceUrl, `https://raw.githubusercontent.com/SideQuestVR/CreatorSDK/${snapshot.revision}/${source.path}`);
+  }
   assert.equal(blobHash(Buffer.from(snapshot.license.text)), snapshot.license.blobSha);
   assert.equal(sha256(Buffer.from(snapshot.license.text)), snapshot.license.sha256);
   for (const node of snapshot.nodes) {
@@ -32,7 +39,7 @@ test('Creator snapshot retains immutable source identity, licence, and Unit-only
     const source = snapshot.sources.find(source => source.path === node.source.path);
     assert.equal(node.source.sha256, source.sha256);
     assert.equal(node.source.blobSha, source.blobSha);
-    assert.ok(source.sourceUrl.includes(`/${snapshot.revision}/`));
+    assert.equal(node.source.sourceUrl, source.sourceUrl);
   }
   for (const helper of ['StateUnitUtil', 'PersistFileUnitSupport', 'RecordingUnitSupport', 'CoroutineRunner', 'VisualScriptingEvent']) {
     assert.ok(!snapshot.nodes.some(node => node.name === helper), helper);
@@ -65,7 +72,47 @@ test('inherited and dynamic event ports remain unresolved; alternate typed/defau
   assert.ok(trigger.ports.some(port => port.key === 'Target' && port.valueType === 'VisualScriptingEvent'));
   assert.ok(trigger.defaultAssignments.some(item => item.field === 'Target' && item.value.value === null));
   assert.equal(trigger.obsolete, true);
-  assert.ok(CREATOR_VS_NODES.some(node => node.name === 'OnBanterTriggerEnter' && node.ancestry.some(type => type.includes('TriggerEventUnit'))));
+});
+
+test('BS pointer events retain the reviewed Unity ancestry and only their declared outputs', () => {
+  for (const name of ['OnBSPointerEnter', 'OnBSPointerMove', 'OnBSPointerExit']) {
+    const node = CREATOR_VS_NODES.find(node => node.fullType === `BS.VisualScripting.${name}`);
+    assert.ok(node, name);
+    assert.equal(node.isEvent, true);
+    assert.equal(node.callsBaseDefinition, true);
+    assert.deepEqual(node.ancestry, ['Unity.VisualScripting.GameObjectEventUnit<BSPointerHit>',
+      'Unity.VisualScripting.EventUnit<BSPointerHit>', 'Unity.VisualScripting.Unit']);
+    const hits = name === 'OnBSPointerExit' ? [] : [['ValueOutput', 'Point', 'Vector3'], ['ValueOutput', 'Normal', 'Vector3']];
+    assert.deepEqual(node.ports.map(port => [port.kind, port.key, port.valueType]), [...hits, ['ValueOutput', 'Hand Side', 'int']]);
+  }
+});
+
+test('pointer extraction refuses unreviewed and shadowed GameObjectEventUnit roots', () => {
+  const parsed = extractCreatorUnits([input(`using Unity.VisualScripting;
+namespace BS.VisualScripting {
+ public class Pointer : GameObjectEventUnit<BSPointerHit> { }
+ public class Other : GameObjectEventUnit<UnknownHit> { }
+ public class Foreign : External.GameObjectEventUnit<BSPointerHit> { }
+}`), input(`using Unity.VisualScripting;
+using GameObjectEventUnit = External.Fake;
+namespace BS.VisualScripting { public class Alias : GameObjectEventUnit<BSPointerHit> { } }`, 'VisualScripting/Alias.cs')]);
+  assert.deepEqual(parsed.nodes.map(node => [node.name, node.isEvent]), [['Pointer', true]]);
+});
+
+test('OnBanterTriggerEnter declares the exact bool isUser output without inferring inherited ports', () => {
+  const fullType = 'BS.VisualScripting.OnBanterTriggerEnter';
+  const node = CREATOR_VS_NODES.find(node => node.fullType === fullType);
+  assert.ok(node.ancestry.includes('Unity.VisualScripting.TriggerEventUnit'));
+  assert.equal(node.isEvent, true);
+  assert.deepEqual(node.ports.map(port => [port.kind, port.key, port.valueType]), [
+    ['ValueOutput', 'user', 'BSUser'], ['ValueOutput', 'isUser', 'bool'],
+  ]);
+  const args = { source: 'creator', revision: snapshot.revision, fullType, kind: 'ValueOutput', key: 'isUser' };
+  const result = inspectCreatorCatalogPort(args);
+  assert.equal(result.success, true);
+  assert.equal(result.runtimeVerified, false);
+  assert.equal(inspectCreatorCatalogPort({ ...args, key: 'Is User' }).success, false);
+  assert.equal(inspectCreatorCatalogPort({ ...args, kind: 'ControlOutput', key: 'trigger' }).success, false);
 });
 
 test('source reader ignores strings/comments/helper classes and refuses guessed default/dynamic values', () => {
@@ -150,13 +197,14 @@ test('unknown sources/arguments/ports refuse and never claim runtime validation'
 
 test('collector verifies complete immutable source, licence and corruption before extracting', async () => {
   const revision = 'a'.repeat(40);
-  const texts = { 'LICENSE.md': snapshot.license.text, 'package.json': '{"name":"com.sidequest.creator-sdk","version":"4.0.25"}',
+  const texts = { 'LICENSE.md': snapshot.license.text, 'package.json': '{"name":"com.sidequest.creator-sdk","version":"4.0.45"}',
     'VisualScripting/Test.cs': 'using Unity.VisualScripting; namespace BS.VisualScripting { public class Test : Unit { } }' };
   const fixture = (options = {}) => async url => {
-    if (url.includes('/git/trees/')) return new Response(JSON.stringify({ sha: revision, truncated: options.truncated ?? false,
+    if (url === `https://api.github.com/repos/SideQuestVR/CreatorSDK/git/trees/${revision}?recursive=1`) return new Response(JSON.stringify({ sha: revision, truncated: options.truncated ?? false,
       tree: Object.entries(texts).map(([path, text]) => ({ type: 'blob', path, sha: blobHash(Buffer.from(text)), size: Buffer.byteLength(text) })) }));
     const key = url.split(`/${revision}/`)[1];
     assert.ok(Object.hasOwn(texts, key));
+    assert.equal(url, `https://raw.githubusercontent.com/SideQuestVR/CreatorSDK/${revision}/${key}`);
     return new Response(options.corrupt && key === 'VisualScripting/Test.cs' ? texts[key].replace('Test', 'Lost') : texts[key]);
   };
   assert.equal((await collectCreatorNodes(revision, { fetcher: fixture() })).nodes.length, 1);

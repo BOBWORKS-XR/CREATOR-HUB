@@ -86,6 +86,25 @@ async function createHierarchyFixture() {
   return { projectPath, config, timestamp };
 }
 
+test("targeted reads use the same heartbeat and descriptor precedence as bridge status", async () => {
+  const { config, projectPath } = await createHierarchyFixture();
+  try {
+    const descriptor = path.join(config.mcpStatePath, "project-instance.json");
+    for (const updatedAt of [Date.now() + 60_000, Date.now() - 60_000]) {
+      await writeFile(descriptor, JSON.stringify({ updatedAt }));
+      const stale = await queryProjectState("hierarchy", "Root", config, { timeoutMs: 1000 });
+      assert.match(stale.error, /heartbeat is stale/);
+      assert.deepEqual(await readdir(config.mcpCommandsPath), []);
+    }
+    await writeFile(descriptor, JSON.stringify({ updatedAt: Date.now() - 7000 }));
+    await writeFile(path.join(config.mcpStatePath, "editor-state.json"), JSON.stringify({ timestamp: Date.now() - 60_000 }));
+    await queryProjectState("hierarchy", "Root", config, { timeoutMs: 1000 });
+    assert.equal((await readdir(config.mcpCommandsPath)).length, 1);
+  } finally {
+    await rm(projectPath, { recursive: true, force: true });
+  }
+});
+
 test("hierarchy root queries exclude descendants by default and report snapshot state", async () => {
   const fixture = await createHierarchyFixture();
   try {

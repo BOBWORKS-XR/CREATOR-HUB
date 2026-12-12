@@ -44,16 +44,23 @@ async function open(page, options = {}) {
         }
         switch (name) {
           case 'begin_ui_operation': return 17;
-          case 'finish_ui_operation': return null;
+          case 'finish_ui_operation':
+            if (window.duringFinishReport) window.productReport = structuredClone(window.duringFinishReport);
+            return null;
           case 'product_settings_status': return window.productReport;
           case 'review_product_settings':
             if (options.partialProductReview) window.savedConfig.unrelated.recovered = true;
-            return options.productReviewResult || { ...window.productReport, approved: true };
+            return options.productReviewResult || { ...window.productReport, approved: window.approveProduct !== false };
           case 'load_config': return structuredClone(window.savedConfig);
           case 'save_config':
             window.savedConfig = structuredClone(fields.config);
             if (window.failNextReadback) { window.failNextReadback = false; window.failNext = 'load_config'; }
             if (window.failAfterSave) { window.failAfterSave = false; throw new Error('Save outcome unknown after publication'); }
+            if (window.afterSaveReport) {
+              const reviewed = JSON.stringify(fields.reviewedBackups) === JSON.stringify(window.productReport.backups);
+              window.productReport = structuredClone(window.afterSaveReport);
+              if (reviewed && !window.omitSaveReceipt) return structuredClone(window.productReport);
+            }
             return null;
           case 'discover_unity_projects': return channels.map(channel => ({ name: channel.name, path: channel.unity_project_path }));
           case 'review_shared_mcp_update': return { status: options.sharedOutcome };
@@ -82,6 +89,7 @@ async function open(page, options = {}) {
           }
           case 'review_existing_client_connections': return { status: 'unchanged' };
           case 'one_click_setup': {
+            if (options.setupRejection) throw options.setupRejection;
             const channel = window.savedConfig.channels.find(channel => channel.unity_project_path === fields.unityProjectPath);
             window.savedConfig.active_channel_id = channel.id;
             if (options.partialSetup) throw new Error('Setup stopped after saving; earlier steps remain');
@@ -463,12 +471,12 @@ for (const outcome of ['updated', 'cancelled', 'unexpected']) {
   });
 }
 
-for (const [route, message] of [['direct', "starts MCP directly for this project"], ['shared', "uses Hub's connection. No setup needed"]]) {
+for (const [route, message] of [['direct', "starts MCP directly for this project"], ['shared', "check which project answers before making changes"]]) {
   test(`Claude project route ${route}: guide only offers actions that apply`, async ({ page }) => {
     await open(page, { sharedReview: true, checkedBridge: { claudeProjectEntry: 'present', claudeProjectRoute: route }, claudeUserConfigured: false });
     await field(page, 'assist-client').selectOption('claude');
     await expect(field(page, 'assist-message')).toContainText(message);
-    await expect(page.locator('#feature-mcp [data-client="claude"]').locator('xpath=../..')).toContainText('No second setup needed');
+    await expect(page.locator('#feature-mcp [data-client="claude"]').locator('xpath=../..')).toContainText(route === 'shared' ? 'Check in Claude Code' : 'No second setup needed');
     await expect(field(page, 'shared-connection')).toBeVisible({ visible: route === 'shared' });
     await expect(field(page, 'assist-relink')).toBeHidden();
     await expect(field(page, 'assist-prompt')).toContainText('version not reported');
@@ -660,6 +668,74 @@ const backedUpConflict = () => ({
     `/legacy/.creator-hub-settings-backups/launcher-config.json.${'b'.repeat(64)}.bak`], recovery: [],
 });
 
+async function declineReopenedConflict(page) {
+  await open(page, { productReport: backedUpConflict() });
+  await field(page, 'product-review').click(); await idle(page); await controlsLocked(page, false);
+  await page.evaluate(() => { window.approveProduct = false; });
+  await field(page, 'product-review').click(); await idle(page); await controlsLocked(page, true);
+  await field(page, 'product-details').locator('summary').click();
+  expect(await commands(page, 'load_config')).toHaveLength(1);
+}
+
+test('declined repeat review: Check again reloads the unchanged approved setup without writes', async ({ page }) => {
+  await declineReopenedConflict(page);
+  const receipt = await page.evaluate(() => localStorage.getItem('creator-hub.mcp-product-review.v1'));
+  await page.evaluate(() => { window.hold = 'load_config'; });
+  await field(page, 'product-check').click();
+  await page.waitForFunction(() => pending.load_config);
+  await controlsLocked(page, true);
+  await expect(field(page, 'product-status')).not.toContainText('is ready');
+  await page.evaluate(() => { window.hold = null; pending.load_config(); }); await idle(page);
+  await controlsLocked(page, false);
+  await expect(field(page, 'setup')).toBeEnabled();
+  await expect(field(page, 'product-status')).toContainText('Your saved setup is ready.');
+  expect(await commands(page, 'load_config')).toHaveLength(2);
+  expect(await page.evaluate(() => localStorage.getItem('creator-hub.mcp-product-review.v1'))).toBe(receipt);
+  expect((await mutationCalls(page)).map(call => call.args.command)).toEqual(['review_product_settings', 'review_product_settings']);
+});
+
+for (const hold of ['load_config', 'finish_ui_operation']) {
+  test(`declined repeat review: losing approval during ${hold} never enables the form`, async ({ page }) => {
+    await declineReopenedConflict(page);
+    await page.evaluate(hold => {
+      window.hold = hold;
+      window.unlocked = false;
+      window.addEventListener('creator-feature-state', () => {
+        if (!document.querySelector('#feature-mcp [data-field="controls"]').disabled) window.unlocked = true;
+      });
+    }, hold);
+    await field(page, 'product-check').click(); await page.waitForFunction(() => pending[window.hold]);
+    await page.evaluate(() => {
+      if (window.hold === 'load_config') productReport.recovery = [{ historical_completed: false, files: [] }];
+      else localStorage.removeItem('creator-hub.mcp-product-review.v1');
+      pending[window.hold](); window.hold = null;
+    }); await idle(page);
+    await controlsLocked(page, true);
+    expect(await page.evaluate(() => window.unlocked)).toBe(false);
+    await expect(field(page, 'product-status')).not.toContainText('is ready');
+    expect(await commands(page, 'save_config')).toEqual([]);
+  });
+}
+
+for (const fault of ['changed backup', 'missing receipt', 'load_config', 'finish_ui_operation']) {
+  test(`declined repeat review: Check again stays locked after ${fault}`, async ({ page }) => {
+    await declineReopenedConflict(page);
+    await page.evaluate(fault => {
+      if (fault === 'changed backup') productReport.backups[0] = productReport.backups[0].replace('a'.repeat(64), 'c'.repeat(64));
+      else if (fault === 'missing receipt') localStorage.removeItem('creator-hub.mcp-product-review.v1');
+      else window.failNext = fault;
+    }, fault);
+    await field(page, 'product-check').click(); await idle(page);
+    await controlsLocked(page, true);
+    await expect(field(page, 'status')).not.toHaveText('Ready');
+    await expect(field(page, 'product-status')).not.toContainText('is ready');
+    if (fault === 'finish_ui_operation') await expect(field(page, 'product-status')).toContainText('Close and reopen Hub');
+    else await expect(field(page, 'product-review')).toBeEnabled();
+    expect(await commands(page, 'load_config')).toHaveLength(['load_config', 'finish_ui_operation'].includes(fault) ? 2 : 1);
+    expect((await mutationCalls(page)).map(call => call.args.command)).toEqual(['review_product_settings', 'review_product_settings']);
+  });
+}
+
 test('approved backed-up settings remain usable after a full page restart without automatic writes', async ({ page }) => {
   await open(page, { productReport: backedUpConflict() });
   await controlsLocked(page, true);
@@ -673,6 +749,71 @@ test('approved backed-up settings remain usable after a full page restart withou
   await expect(field(page, 'project')).toHaveValue('/projects/Creator');
   expect(await mutationCalls(page)).toEqual([]);
   expect(await page.evaluate(() => savedConfig.unrelated)).toEqual({ retain: ['exact', 'values'] });
+});
+
+for (const outcome of ['verified', 'missing proof', 'legacy changed', 'recovery pending', 'failed finish', 'receipt removed', 'external edit on finish']) {
+  test(`review after preference save: ${outcome}`, async ({ page }) => {
+    const before = backedUpConflict();
+    const after = backedUpConflict();
+    after.backups[0] = after.backups[0].replace('a'.repeat(64), 'c'.repeat(64));
+    if (outcome === 'legacy changed') after.backups[1] = after.backups[1].replace('b'.repeat(64), 'd'.repeat(64));
+    if (outcome === 'recovery pending') after.recovery = [{ historical_completed: false, files: [] }];
+    await open(page, { productReport: before });
+    await field(page, 'product-review').click(); await idle(page); await controlsLocked(page, false);
+    await page.getByText('Advanced settings', { exact: true }).click();
+    await field(page, 'follow').uncheck();
+    await page.evaluate(({ after, outcome }) => {
+      window.afterSaveReport = after;
+      if (outcome === 'external edit on finish') {
+        window.duringFinishReport = structuredClone(after);
+        window.duringFinishReport.backups[0] = after.backups[0].replace('c'.repeat(64), 'd'.repeat(64));
+      }
+      window.omitSaveReceipt = outcome === 'missing proof';
+      if (outcome === 'failed finish') window.failNext = 'finish_ui_operation';
+      if (outcome === 'receipt removed') localStorage.removeItem('creator-hub.mcp-product-review.v1');
+    }, { after, outcome });
+    await field(page, 'save').click(); await idle(page);
+    const saved = await page.evaluate(() => ({ config: savedConfig, report: productReport }));
+    expect(saved.config.auto_start).toBe(false);
+    if (outcome !== 'verified') await expect(field(page, 'product-status')).not.toContainText('setup is ready');
+    const calls = await commands(page, 'save_config');
+    expect(calls).toHaveLength(1);
+    await page.reload();
+    await page.evaluate(async saved => {
+      window.savedConfig = saved.config;
+      window.productReport = saved.report;
+      await CreatorUsageTerms.requireAcceptance(); await CreatorFeaturePages.show('mcp');
+    }, saved);
+    await idle(page); await controlsLocked(page, outcome !== 'verified');
+    if (outcome === 'verified') await expect(field(page, 'follow')).not.toBeChecked();
+    expect(await mutationCalls(page)).toEqual([]);
+  });
+}
+
+test('optional review proof never puts a valid preference save over the native message limit', async ({ page }) => {
+  const before = backedUpConflict();
+  await open(page, { productReport: before });
+  await field(page, 'product-review').click(); await idle(page); await controlsLocked(page, false);
+  const config = await page.evaluate(() => structuredClone(savedConfig));
+  config.auto_start = false;
+  config.unrelated.padding = '';
+  const available = 60000 - Buffer.byteLength(JSON.stringify({ config }));
+  config.unrelated.padding = '\u00e9'.repeat(Math.floor(available / 2));
+  await page.reload();
+  await page.evaluate(async config => {
+    window.savedConfig = config;
+    await CreatorUsageTerms.requireAcceptance(); await CreatorFeaturePages.show('mcp');
+  }, config);
+  await idle(page); await controlsLocked(page, false);
+  await page.getByText('Advanced settings', { exact: true }).click();
+  await field(page, 'follow').check();
+  await field(page, 'save').click(); await idle(page);
+  const [call] = await commands(page, 'save_config');
+  const fields = call.args.args;
+  expect(fields.config.auto_start).toBe(true);
+  expect(fields.config.unrelated).toEqual(config.unrelated);
+  expect(Buffer.byteLength(JSON.stringify(fields))).toBeLessThanOrEqual(60000);
+  expect(fields.reviewedBackups).toBeUndefined();
 });
 
 test('a changed saved file or unfinished recovery invalidates the remembered settings review', async ({ page }) => {
@@ -712,6 +853,23 @@ test('explicit review repairs a malformed remembered receipt after rechecking ba
   await controlsLocked(page, false);
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem('creator-hub.mcp-product-review.v1')).version)).toBe(1);
   expect(await commands(page, 'save_config')).toEqual([]);
+});
+
+test('runtime repair does not ask a second time after a verified save', async ({ page }) => {
+  await open(page, { productReport: backedUpConflict(), managedRouting: false,
+    runtime: { bundled: true, command: 'C:/Hub/mcp/server/runtime/node.exe' } });
+  await field(page, 'product-review').click(); await idle(page); await controlsLocked(page, false);
+  await page.evaluate(() => {
+    window.afterSaveReport = structuredClone(window.productReport);
+    window.afterSaveReport.backups[0] = productReport.backups[0].replace('a'.repeat(64), 'c'.repeat(64));
+    window.approveProduct = false;
+  });
+  await field(page, 'repair-runtime').click();
+  await page.getByRole('button', { name: 'Use Hub runtime', exact: true }).click(); await idle(page);
+  await expect(field(page, 'setup-result')).toContainText("Hub's MCP choice is saved");
+  await controlsLocked(page, false);
+  expect(await commands(page, 'review_product_settings')).toHaveLength(1);
+  expect(await commands(page, 'save_config')).toHaveLength(1);
 });
 
 test('runtime repair before route binding preserves every other setting without Unity or client writes', async ({ page }) => {
@@ -928,6 +1086,36 @@ test('post-operation reload failure exposes retry and preserves unsaved options 
   expect((await commands(page, 'review_existing_client_connections')).length).toBe(1);
   expect(await commands(page, 'save_config')).toEqual([]);
   expect(await page.evaluate(() => savedConfig.mcp_server_path)).toBe('/private/server.mjs');
+});
+
+const routingDeclined = 'Managed MCP routing was declined. Existing connections were not changed.';
+
+test('declined managed routing leaves first-run setup retryable without reopening the guide or saving', async ({ page }) => {
+  await open(page, { config: { connection_guide_version: 0 }, setupRejection: routingDeclined });
+  await field(page, 'guide-start').click();
+  await field(page, 'discovered').selectOption('/projects/Other'); await idle(page);
+  await page.locator('[data-client="claude"]').uncheck();
+  await field(page, 'setup').click(); await page.getByRole('button', { name: 'Apply setup', exact: true }).click(); await idle(page);
+  await controlsLocked(page, false);
+  await expect(field(page, 'error')).toBeHidden();
+  await expect(field(page, 'retry')).toBeHidden();
+  await expect(field(page, 'setup-result')).toContainText('Setup did not start');
+  await expect(field(page, 'project')).toHaveValue('/projects/Other');
+  await expect(page.locator('[data-client="claude"]')).not.toBeChecked();
+  await field(page, 'setup').click();
+  await expect(field(page, 'guide-dialog')).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Apply setup', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click(); await idle(page);
+  expect((await mutationCalls(page)).map(call => call.args.command)).toEqual(['one_click_setup']);
+  expect(await page.evaluate(() => savedConfig)).toMatchObject({ active_channel_id: '0', connection_guide_version: 0 });
+});
+
+test('ambiguous setup rejection mentioning declined managed routing still requires readback', async ({ page }) => {
+  await open(page, { setupRejection: `${routingDeclined} Setup outcome unknown.` });
+  await field(page, 'setup').click(); await page.getByRole('button', { name: 'Apply setup', exact: true }).click(); await idle(page);
+  await controlsLocked(page, true); await expect(field(page, 'retry')).toBeVisible();
+  await expect(field(page, 'error')).toContainText('Setup outcome unknown');
+  expect(await commands(page, 'save_config')).toEqual([]);
 });
 
 test('partial setup failure requires readback instead of replaying setup or overwriting saved selection', async ({ page }) => {
@@ -1163,6 +1351,18 @@ test('feedback failures keep a clear explanation and collapse raw read and write
   await expect(error.locator('details p')).toHaveText('Error: Fixture failure: set_project_feedback_settings');
   await expect(error.locator('details p')).not.toBeVisible();
   await expect(field(page, 'feedback-save')).toBeDisabled();
+});
+
+test('guide retry reads the saved preference after a lost response and never replays it', async ({ page }) => {
+  await open(page, { config: { connection_guide_version: 0 } });
+  await page.evaluate(() => { window.failAfterSave = true; });
+  await field(page, 'guide-skip').click(); await idle(page);
+  await expect(field(page, 'guide-dialog')).toBeVisible();
+  await field(page, 'guide-skip').click(); await idle(page);
+  await expect(field(page, 'guide-dialog')).toBeHidden();
+  expect(await commands(page, 'save_config')).toHaveLength(1);
+  expect(await commands(page, 'load_config')).toHaveLength(2);
+  await controlsLocked(page, false);
 });
 
 test('guide workflow failure shows restart guidance without concatenated diagnostic copy', async ({ page }) => {

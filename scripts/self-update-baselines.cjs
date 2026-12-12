@@ -33,6 +33,11 @@ const baselines = Object.freeze([
     exe: '06908120c81f471e9774edbe5a2d09fa3c985357eea373e29e75404d1f133cf5',
   }),
   Object.freeze({"version":"0.1.21","asset":"Creator.Hub_0.1.21_x64-setup.exe","installer":"09dd6563e5e93a533f7ddedc600c785f56d123f55d1e29a8eada6ab3941cf2b3","exe":"b29fe05699196383bbd376f23af934fe9f603761c3de285f16e6c4a3095222f5"}),
+  Object.freeze({
+    version: '0.1.28', asset: 'Creator.Hub_0.1.28_x64-setup.exe',
+    installer: '1cb612c8cff49950004d0c429cf4b4ddb9adf2e2821ab72e31e8351490cad1b1',
+    exe: '0d0dac1967c65c1f0ba1373949122596825751e87a9a2c27030794d89a6856f8',
+  }),
 ]);
 
 function selectBaseline(targetVersion) {

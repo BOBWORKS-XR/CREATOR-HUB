@@ -25,6 +25,8 @@
   let inventory = null;
   let inventoryError = '';
   let hubUpdate = null;
+  let checkingHub = false;
+  let windowsUpdate = null;
   let previewSupported = true;
   let retainedUpdate = null;
   let startupRecoveryRetry = false;
@@ -98,6 +100,13 @@
     return 'Desktop';
   };
   byId('platform-status').textContent = platformLabel();
+  const windowsHub = platformLabel() === 'Windows';
+  const projectBusy = () => windowsHub && directFeatures && window.CreatorProjects.busy();
+  if (windowsHub && directFeatures) {
+    // Keep Cancel and recovery above long project lists, even on a different tool page.
+    byId('unified-home-updater').after(error, retryStartup, byId('operation-progress'));
+    window.addEventListener('creator-project-state', renderState);
+  }
   if (typeof window.CreatorHubNative.version === 'string') document.querySelector('.footer-version').textContent = window.CreatorHubNative.version;
   for (const [id, key, field] of preferenceControls) {
     byId(id).checked = true;
@@ -319,13 +328,29 @@
       : 'Close the listed app or disconnect its MCP connection, then Check for updates. Unrecognised processes will not be closed.';
     return '';
   }
+  function hubStatusText() {
+    if (windowsHub && (checkingHub || (!hubUpdate && startupRunning))) return 'Checking for Hub updates...';
+    if (!hubUpdate) return 'Hub update check is unavailable. Try Check for updates.';
+    if (hubUpdate.paused) return 'Update check paused while Hub was busy. Choose Check for updates when ready.';
+    if (hubUpdate.availableVersion) {
+      const version = `Version ${hubUpdate.availableVersion}`;
+      if (!hubUpdate.downloaded) return `${version} is available.`;
+      // The installer and online restart metadata are verified at install time.
+      if (windowsHub) return `${version} has been downloaded.`;
+      return `${version} is ready to install.`;
+    }
+    // Windows also reports shared MCP connection notices through warning.
+    if (hubUpdate.warning) return windowsHub && hubUpdate.currentVersion
+      ? `Hub ${hubUpdate.currentVersion} needs attention.` : 'Could not check for a Hub update.';
+    return `You are using Hub ${hubUpdate.currentVersion}. No newer update was found.`;
+  }
   function renderState() {
     renderToolView();
     const featureBusy = directFeatures && window.CreatorFeaturePages?.busy() === true;
     retryStartup.hidden = !startupRecoveryRetry;
     retryStartup.classList.toggle('hidden', retryStartup.hidden);
     retryStartup.disabled = busy || featureBusy || startupRunning;
-    byId('check-updates').disabled = busy || featureBusy || startupRunning;
+    byId('check-updates').disabled = busy || featureBusy || projectBusy() || startupRunning;
     byId('retry-inventory').disabled = busy;
     byId('inventory-error').classList.toggle('hidden', !inventoryError);
     byId('inventory-error-message').textContent = inventoryError ? `App discovery failed: ${inventoryError}${inventory ? ' Last-known versions are shown; retry before using app controls.' : ''}` : '';
@@ -363,13 +388,14 @@
     retryPreferences.disabled = preferencesLoading || preferencesSaving || busy || featureBusy || startupRunning;
     retryPreferences.setAttribute('aria-busy', String(preferencesLoading));
     for (const [id] of preferenceControls) byId(id).disabled = !preferencesReady || preferencesSaving || (id === 'preview-channel' && (busy || previewSupported !== true));
-    byId('hub-update-button').disabled = busy || featureBusy || preferencesSaving || !hubUpdate?.availableVersion || Boolean(hubUpdate?.installBlocked);
-    byId('hub-update-status').textContent = !hubUpdate ? 'Hub update check is unavailable. Try Check for updates.'
-      : hubUpdate.availableVersion ? `Version ${hubUpdate.availableVersion}${hubUpdate.downloaded ? ' is ready to install.' : ' is available.'}`
-      : hubUpdate.warning ? 'Could not check for a Hub update.' : `You are using Hub ${hubUpdate.currentVersion}. No newer update was found.`;
-    byId('hub-update-warning').textContent = hubUpdate?.installBlocked || hubUpdate?.warning || '';
+    byId('hub-update-button').disabled = busy || featureBusy || projectBusy() || preferencesSaving || !hubUpdate?.availableVersion || Boolean(hubUpdate?.installBlocked);
+    const status = byId('hub-update-status'), text = hubStatusText();
+    if (status.textContent !== text) status.textContent = text;
+    byId('hub-update-warning').textContent = windowsHub
+      ? [...new Set([hubUpdate?.installBlocked, hubUpdate?.warning].filter(Boolean))].join(' ')
+      : hubUpdate?.installBlocked || hubUpdate?.warning || '';
     byId('hub-update-warning').classList.toggle('hidden', !byId('hub-update-warning').textContent);
-    byId('hub-update-fallback').classList.toggle('hidden', platformLabel() !== 'Windows' || !hubUpdate?.installBlocked);
+    byId('hub-update-fallback').classList.toggle('hidden', !windowsHub || !hubUpdate?.installBlocked);
     byId('hub-update-review').classList.toggle('hidden', !updateRecovery || retainedUpdate?.retained !== true);
     byId('hub-update-review').disabled = busy;
     for (const app of inventory?.apps || []) {
@@ -472,6 +498,16 @@
     }
   }
 
+  function showUpdateWait() {
+    const wait = byId('update-tool-wait');
+    wait.hidden = !tools[current] || !windowsUpdate;
+    if (wait.hidden) return;
+    const text = byId('cancel-download').classList.contains('hidden') || windowsUpdate.cancelRequested
+      ? 'This tool will open when the Hub update finishes.'
+      : 'Wait for the download to finish or cancel it above to use this tool.';
+    if (wait.textContent !== text) wait.textContent = text;
+  }
+
   function renderToolView() {
     if (directFeatures) {
       const tool = tools[current];
@@ -479,8 +515,14 @@
       document.body.classList.remove('hosting-app');
       byId('view-detail').classList.add('hidden');
       byId('view-builtin').classList.add('hidden');
-      const opening = window.CreatorFeaturePages?.show(tool ? current : null, { load: directReady });
-      if (focusConnectionHelp && current === 'mcp') {
+      // An already mounted page can still send commands even with load:false.
+      // Keep its inputs intact, but leave Cancel outside the paused page.
+      if (windowsHub) {
+        window.CreatorProjects.setUpdating(Boolean(windowsUpdate));
+        showUpdateWait();
+      }
+      const opening = window.CreatorFeaturePages?.show(tool && !windowsUpdate ? current : null, { load: directReady && !windowsUpdate });
+      if (focusConnectionHelp && current === 'mcp' && !windowsUpdate) {
         focusConnectionHelp = false;
         opening?.then(ready => {
           if (ready && current === 'mcp' && !document.querySelector('dialog[open]')) {
@@ -526,7 +568,8 @@
     byId('operation-progress').classList.remove('hidden');
     byId('progress-message').textContent = payload.message;
     byId('cancel-download').classList.toggle('hidden', !payload.cancellable);
-    byId('cancel-download').disabled = false;
+    byId('cancel-download').disabled = Boolean(windowsUpdate?.cancelRequested);
+    if (windowsUpdate && directFeatures) showUpdateWait();
     byId('download-progress').hidden = !payload.total;
     if (payload.total) {
       byId('download-progress').max = payload.total;
@@ -551,8 +594,10 @@
 
   async function refresh(check = false) {
     if (busy) return;
+    if (windowsHub && directFeatures && check && !windowsUpdate) byId('operation-progress').classList.add('hidden');
     let succeeded = false;
     let hubChecked = false;
+    checkingHub = check;
     busy = true; renderState();
     byId('catalog-status').textContent = check ? 'Checking verified releases...' : 'Checking installed apps...';
     try {
@@ -565,6 +610,12 @@
     } catch (reason) { inventoryError = String(reason); byId('catalog-status').textContent = inventoryError; }
     // A broken companion scan must not hide a Hub update that can repair it.
     try {
+      // Local recovery, restoration and inventory have finished. On integrated
+      // Windows only the local phase of update discovery holds the operation lock.
+      if (windowsHub && directFeatures && check && startupRunning && !directReady) {
+        directReady = true;
+        renderState();
+      }
       const result = await invoke('hub_update_status', { online: check, preview: byId('preview-channel').checked });
       if (!result || typeof result.currentVersion !== 'string'
         || (result.previewSupported !== undefined && typeof result.previewSupported !== 'boolean')) throw 'Hub update response is unavailable.';
@@ -572,7 +623,11 @@
       mcpRouteUpdate.observe(result.mcpRouteUpdate);
       previewSupported = result.previewSupported !== false;
       hubChecked = true;
-    } catch (reason) { hubUpdate = { warning: String(reason) }; mcpRouteUpdate.failed(reason); }
+    } catch (reason) {
+      const paused = windowsHub && directFeatures && String(reason) === 'Another Hub operation is already running.';
+      hubUpdate = paused ? { paused: true } : { warning: String(reason) };
+      if (!paused) mcpRouteUpdate.failed(reason);
+    }
     finally {
       if (updateRecovery) {
         try { acceptRecovery(await invoke('hub_update_recovery_status')); }
@@ -582,6 +637,7 @@
           }
         }
       }
+      checkingHub = false;
       busy = false; renderState();
     }
     if (!directFeatures && check && succeeded && automaticDownloads() && inventory?.supported) {
@@ -590,13 +646,17 @@
         if (app.updateAvailable && !app.downloaded && !app.issue && !app.installBlocked) await action('download_app', app.app, app.availableVersion);
       }
     }
-    if (check && hubChecked && automaticDownloads() && hubUpdate?.availableVersion && !hubUpdate.downloaded && !hubUpdate.installBlocked) await hubAction('download_hub_update');
+    // A warning may accompany a cached offer. Don't start a second request
+    // and lose that notice in the offline readback. Manual updates stay available.
+    const usingTool = windowsHub && directFeatures && (current !== 'projects' || window.CreatorFeaturePages.busy() || projectBusy());
+    if (check && hubChecked && automaticDownloads() && hubUpdate?.availableVersion && !hubUpdate.downloaded
+      && !hubUpdate.installBlocked && !(windowsHub && hubUpdate.warning) && !usingTool) await hubAction('download_hub_update');
     if (succeeded && Object.hasOwn(tools, current)) void openHostedWhenReady(current);
     return succeeded;
   }
 
   async function hubAction(command) {
-    if (busy || !hubUpdate?.availableVersion || hubUpdate.installBlocked) return;
+    if (busy || projectBusy() || !hubUpdate?.availableVersion || hubUpdate.installBlocked) return;
     if (directFeatures && window.CreatorFeaturePages?.busy()) {
       error.textContent = 'MCP or Project Setup is still working. Finish that operation before updating Hub.';
       error.classList.remove('hidden'); return;
@@ -605,20 +665,42 @@
       error.textContent = 'An app view is still working. Wait for it to finish, then update Hub. No views were closed.';
       error.classList.remove('hidden'); return;
     }
+    if (windowsHub) {
+      windowsUpdate = { cancelRequested: false };
+      byId('operation-progress').classList.add('hidden');
+    }
     busy = true; renderState(); error.classList.add('hidden');
     if (command === 'install_hub_update') window.CreatorHosted.updating(true);
     try {
       const message = await invoke(command, { version: hubUpdate.availableVersion, restoreViews: byId('restore-hosted-views').checked });
-      setProgress({ message, total: 0, cancellable: false });
+      // The offline readback below reports readiness, including any new blocker.
+      if (windowsHub && command === 'download_hub_update') byId('operation-progress').classList.add('hidden');
+      else setProgress({ message, total: 0, cancellable: false });
     } catch (reason) {
-      byId('operation-progress').classList.add('hidden');
-      error.textContent = String(reason); error.classList.remove('hidden');
+      const message = String(reason);
+      if (windowsUpdate && directFeatures && ['Download cancelled.', 'Hub update cancelled.'].includes(message)) {
+        error.classList.add('hidden');
+        setProgress({ message, total: 0, cancellable: false });
+      } else {
+        byId('operation-progress').classList.add('hidden');
+        if (windowsUpdate && ['Hub installer signature verification failed.', 'Invalid Hub installer signature.',
+          'Invalid Hub update key.', 'The Hub download changed. Download it again.'].includes(message)) {
+          showFailure('Hub could not verify the update. Nothing was installed. Keep using this version and try Check for updates later.', reason);
+        } else {
+          error.textContent = message; error.classList.remove('hidden');
+        }
+      }
     }
     finally {
+      if (windowsUpdate) windowsUpdate.finished = true;
       byId('cancel-download').classList.add('hidden');
-      if (command === 'install_hub_update') await restoreHostedViews();
-      window.CreatorHosted.updating(false);
-      busy = false; await refresh(false);
+      try {
+        if (command === 'install_hub_update') await restoreHostedViews();
+        window.CreatorHosted.updating(false);
+        busy = false; await refresh(false);
+      } finally {
+        if (windowsUpdate) { windowsUpdate = null; renderState(); }
+      }
     }
   }
 
@@ -783,8 +865,22 @@
     }
   });
   byId('cancel-download').addEventListener('click', async () => {
-    byId('cancel-download').disabled = true;
-    try { await invoke('cancel_download'); } catch (reason) { error.textContent = String(reason); error.classList.remove('hidden'); }
+    const cancel = byId('cancel-download'), update = windowsUpdate;
+    if (cancel.disabled || cancel.classList.contains('hidden')) return;
+    cancel.disabled = true;
+    if (update) {
+      update.cancelRequested = true;
+      if (directFeatures) showUpdateWait();
+    }
+    try { await invoke('cancel_download'); } catch (reason) {
+      if (update) {
+        if (update !== windowsUpdate || update.finished) return;
+        update.cancelRequested = false;
+        cancel.disabled = false;
+        if (directFeatures) showUpdateWait();
+      }
+      error.textContent = String(reason); error.classList.remove('hidden');
+    }
   });
   for (const [id, key] of preferenceControls) {
     byId(id).addEventListener('change', async () => {
@@ -815,7 +911,11 @@
       selectView(request.view);
     }
     try {
-      await window.__TAURI__.event.listen('app-progress', event => setProgress(event.payload));
+      await window.__TAURI__.event.listen('app-progress', event => {
+        // A final download event can arrive after Cancel and the native result.
+        if (windowsHub && directFeatures && (!windowsUpdate || windowsUpdate.finished)) return;
+        setProgress(event.payload);
+      });
       await window.__TAURI__.event.listen('close-blocked', event => { error.textContent = event.payload; error.classList.remove('hidden'); });
       await window.__TAURI__.event.listen('hub-launch-view', event => applyLaunch(event.payload));
       applyLaunch(await invoke('get_launch_request'));
@@ -831,15 +931,18 @@
     directReady = true;
     renderState();
   }
-  function startupFailed(reason) {
-    startupRecoveryRetry = true;
+  function showFailure(advice, reason) {
     const message = document.createElement('p');
-    message.textContent = 'Hub could not finish starting. Try again to check its status; your existing apps and settings are kept.';
+    message.textContent = advice;
     const details = document.createElement('details');
     const summary = document.createElement('summary'); summary.textContent = 'Technical details';
     const description = document.createElement('p'); description.textContent = String(reason);
     details.append(summary, description); error.replaceChildren(message, details);
     error.classList.remove('hidden');
+  }
+  function startupFailed(reason) {
+    startupRecoveryRetry = true;
+    showFailure('Hub could not finish starting. Try again to check its status; your existing apps and settings are kept.', reason);
   }
   async function beginStartup({ readOnly = false } = {}) {
     if (startupRunning || busy || window.CreatorFeaturePages?.busy()) return;

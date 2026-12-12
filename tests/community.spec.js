@@ -6,6 +6,7 @@ const { verifyCommunityMedia } = require('../scripts/verify-community-media.cjs'
 test.beforeEach(async ({ page }) => {
   await page.route('http://127.0.0.1:4188/', route => route.fulfill({ path: path.join(__dirname, 'fixtures/community/legacy-hub.html'), contentType: 'text/html' }));
   await page.route('**/app.js', route => route.fulfill({ path: path.join(__dirname, 'fixtures/community/legacy-app.js'), contentType: 'text/javascript' }));
+  await page.route('**/suite.css', route => route.fulfill({ path: path.join(__dirname, '../src/suite.css'), contentType: 'text/css' }));
   await page.route('**/community.css', route => route.fulfill({ path: path.join(__dirname, 'fixtures/community/legacy-community.css'), contentType: 'text/css' }));
   await page.route('**/community.js', route => route.fulfill({ path: path.join(__dirname, 'fixtures/community/legacy-catalogue.js'), contentType: 'text/javascript' }));
 });
@@ -18,6 +19,7 @@ async function load(page, options = {}) {
     window.__TAURI__ = { event: { listen: async () => () => {} }, core: { invoke: async (command, args) => {
       window.calls.push({ command, args });
       if (command === 'get_launch_request') return { view: 'hub', revision: 0 };
+      if (command === 'pending_hosted_restore') return [];
       if (command === 'project_inventory') return { projects: [], warnings: [] };
       if (command === 'app_inventory') return { supported: true, apps: ['mcp', 'setup'].map(app => ({ app, installed: false, availableVersion: '1.0.0', updateAvailable: false })) };
       if (command === 'hub_update_status') return { currentVersion: '0.1.0-alpha.6' };

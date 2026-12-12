@@ -172,6 +172,81 @@ fn after() -> Vec<u8> {
         .to_vec()
 }
 
+#[test]
+fn preference_save_keeps_verified_conflict_backups_for_next_review() {
+    let fixture = Fixture::new();
+    let paths = &fixture.paths;
+    let legacy = fixture.legacy();
+    let current = after();
+    fs::write(&paths.current, &current).unwrap();
+    let before = snapshot(paths).unwrap();
+    preserve(paths, &inventory(paths).unwrap()).unwrap();
+    let approved = fixture.inspect().backups;
+    assert_eq!(approved.len(), 2);
+    let mut next: serde_json::Value = serde_json::from_slice(&current).unwrap();
+    next["auto_start"] = true.into();
+    let next = serde_json::to_vec_pretty(&next).unwrap();
+    save_snapshot(paths, &before, &next).unwrap();
+    let renewed = review_after_save(paths, &before, &next, &approved).unwrap();
+    let report = fixture.inspect();
+    assert_eq!(renewed.backups, report.backups);
+    assert_eq!(report.backups.len(), 2, "save lost current backup coverage");
+    assert_eq!(fs::read(&report.backups[0]).unwrap(), next);
+    assert_eq!(report.backups[1], approved[1]);
+    assert_eq!(fs::read(&approved[0]).unwrap(), current);
+    assert_eq!(fs::read(&paths.legacy).unwrap(), legacy);
+}
+
+#[test]
+fn preference_save_requires_unchanged_reviewed_files_and_finished_work() {
+    for fault in ["missing", "unknown", "changed legacy", "changed current", "pending", "bad backup"] {
+        let fixture = Fixture::new();
+        let paths = &fixture.paths;
+        let legacy = fixture.legacy();
+        fs::write(&paths.current, after()).unwrap();
+        let before = snapshot(paths).unwrap();
+        preserve(paths, &inventory(paths).unwrap()).unwrap();
+        let mut approved = fixture.inspect().backups;
+        let next = br#"{"channels":[],"auto_start":true,"futureCurrent":"keep"}"#;
+        save_snapshot(paths, &before, next).unwrap();
+        match fault {
+            "missing" => approved.clear(),
+            "unknown" => approved[0] = fixture.root.path().join("not-a-backup"),
+            "changed legacy" => fs::write(&paths.legacy, after()).unwrap(),
+            "changed current" => fs::write(&paths.current, &legacy).unwrap(),
+            "pending" => {
+                recovery::Transaction::prepare(
+                    &paths.journal,
+                    vec![recovery::ReviewedWrite::new("Pending", &paths.current, next, &after())],
+                ).unwrap();
+            }
+            "bad backup" => fs::write(&approved[1], b"changed").unwrap(),
+            _ => unreachable!(),
+        }
+        let untouched = inventory(paths).unwrap();
+        assert!(review_after_save(paths, &before, next, &approved).is_err(), "{fault}");
+        assert_eq!(inventory(paths).unwrap(), untouched);
+        assert!(!fixture.root.path().join("not-a-backup").exists());
+    }
+}
+
+#[test]
+fn preference_save_first_current_file_keeps_legacy_review_and_original() {
+    let fixture = Fixture::new();
+    let paths = &fixture.paths;
+    let legacy = fixture.legacy();
+    let before = snapshot(paths).unwrap();
+    preserve(paths, &before).unwrap();
+    let approved = fixture.inspect().backups;
+    assert_eq!(approved.len(), 1);
+    let current = after();
+    save_snapshot(paths, &before, &current).unwrap();
+    let renewed = review_after_save(paths, &before, &current, &approved).unwrap();
+    assert_eq!(renewed.backups[1], approved[0]);
+    assert_eq!(fs::read(&paths.legacy).unwrap(), legacy);
+    assert_eq!(fs::read(&renewed.backups[0]).unwrap(), current);
+}
+
 fn pending_review_save(fixture: &Fixture, path: &Path) -> recovery::Transaction {
     let before = after();
     let mut changed: serde_json::Value = serde_json::from_slice(&before).unwrap();
@@ -356,6 +431,142 @@ fn review_receipt_records_recovery_approval_or_decline_without_inference() {
             assert_eq!(fs::read(&fixture.paths.current).unwrap(), after());
         }
     }
+}
+
+#[test]
+fn too_many_unfinished_settings_changes_still_stop_review() {
+    let fixture = Fixture::new();
+    let before = after();
+    fs::write(&fixture.paths.current, &before).unwrap();
+    // Prepare refuses overlapping saves. Assemble independent journals to
+    // simulate retained evidence arriving together, not a series of live edits.
+    let staging = fixture.root.path().join("staging");
+    fs::create_dir_all(&fixture.paths.journal).unwrap();
+    for index in 0..33 {
+        let tx = recovery::Transaction::prepare(
+            &staging,
+            vec![recovery::ReviewedWrite::new(
+                &format!("Pending change {index}"),
+                &fixture.paths.current,
+                &before,
+                br#"{"channels":[],"auto_start":true}"#,
+            )],
+        ).unwrap();
+        let journal = tx.inspect().unwrap().journal;
+        fs::rename(&journal, fixture.paths.journal.join(journal.file_name().unwrap())).unwrap();
+        if index == 31 {
+            assert_eq!(transactions(&fixture.paths).unwrap().len(), 32);
+        }
+    }
+    let err = transactions(&fixture.paths).unwrap_err();
+    assert!(err.contains("unfinished settings changes"), "{err}");
+    assert_eq!(fs::read(&fixture.paths.current).unwrap(), before);
+}
+
+#[test]
+fn full_settings_history_rejects_a_new_write_before_losing_review_access() {
+    let fixture = Fixture::new();
+    let path = &fixture.paths.current;
+    let mut before = after();
+    fs::write(path, &before).unwrap();
+    let staging = fixture.root.path().join("staging");
+    fs::create_dir_all(&fixture.paths.journal).unwrap();
+    for index in 0..128 {
+        let mut next: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        next["futureCurrent"] = index.into();
+        let bytes = serde_json::to_vec(&next).unwrap();
+        let tx = recovery::Transaction::prepare(
+            &staging,
+            vec![recovery::ReviewedWrite::new("Reviewed preference", path, &before, &bytes)],
+        ).unwrap();
+        let report = tx.resume(|_| true).unwrap();
+        assert!(report.completed);
+        let journal = report.journal;
+        fs::rename(&journal, fixture.paths.journal.join(journal.file_name().unwrap())).unwrap();
+        before = bytes;
+    }
+    let loaded = snapshot(&fixture.paths).unwrap();
+    save_snapshot(&fixture.paths, &loaded, &before).unwrap();
+    assert_eq!(fixture.inspect().recovery.len(), 128);
+    let result = save_snapshot(&fixture.paths, &loaded, &after());
+    assert!(result.is_err(), "A 129th transaction would make recovery unreadable");
+    assert_eq!(fs::read(path).unwrap(), before);
+    assert_eq!(fixture.inspect().recovery.len(), 128);
+}
+
+#[test]
+fn completed_history_does_not_hide_or_count_as_pending_recovery() {
+    let fixture = Fixture::new();
+    let path = &fixture.paths.current;
+    let mut before = after();
+    fs::write(path, &before).unwrap();
+    let mut first_journal = None;
+    for index in 0..34 {
+        let mut next: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        next["futureCurrent"] = index.into();
+        let bytes = serde_json::to_vec(&next).unwrap();
+        let tx = recovery::Transaction::prepare(
+            &fixture.paths.journal,
+            vec![recovery::ReviewedWrite::new("Reviewed preference", path, &before, &bytes)],
+        ).unwrap();
+        if index < 33 {
+            let report = tx.resume(|_| true).unwrap();
+            assert!(report.completed);
+            first_journal.get_or_insert(report.journal);
+            before = bytes;
+        }
+    }
+    let records = transactions(&fixture.paths).unwrap();
+    assert_eq!(records.len(), 34);
+    assert_eq!(records.iter().filter(|r| !r.historical_completed).count(), 1);
+    assert!(verify_recovery_clear(fixture.root.path()).is_err());
+    assert_eq!(fs::read(path).unwrap(), before);
+
+    // History must still be validated, not skipped because a marker exists.
+    fs::write(first_journal.unwrap().join("completed.json"), b"{}").unwrap();
+    assert!(transactions(&fixture.paths).is_err());
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn declining_first_recovery_keeps_both_journals_pending_until_manual_review() {
+    let fixture = Fixture::new();
+    pending_review_save(&fixture, &fixture.paths.current);
+    pending_review_save(&fixture, &fixture.paths.legacy);
+    let before = inventory(&fixture.paths).unwrap();
+    let mut prompts = 0;
+    let receipt = review_with_refresh(
+        &fixture.paths,
+        |_| {
+            prompts += 1;
+            false
+        },
+        |_| panic!("Unexpected backup prompt"),
+        || panic!("Declining recovery must not refresh settings"),
+    )
+    .unwrap();
+    assert_eq!(prompts, 1);
+    assert!(!receipt.approved);
+    assert_eq!(inventory(&fixture.paths).unwrap(), before);
+    assert_eq!(receipt.report.recovery.len(), 2);
+    assert!(receipt
+        .report
+        .recovery
+        .iter()
+        .all(|record| !record.completed && !record.historical_completed));
+    assert!(verify_recovery_clear(fixture.root.path()).is_err());
+
+    let recheck = review_with_refresh(
+        &fixture.paths,
+        |_| true,
+        |_| panic!("Unexpected backup prompt"),
+        || Ok(()),
+    )
+    .unwrap();
+    assert!(recheck.approved);
+    assert_eq!(recheck.report.recovery.len(), 2);
+    assert!(recheck.report.recovery.iter().all(|record| record.completed));
+    verify_recovery_clear(fixture.root.path()).unwrap();
 }
 
 #[test]

@@ -12,6 +12,19 @@ if (Test-Path -LiteralPath (Join-Path $root 'Temp\UnityLockfile')) { throw 'Clos
 if (!(Test-Path -LiteralPath $UnityExe -PathType Leaf)) { throw 'Unity executable not found.' }
 $validator = Join-Path $root 'Assets\Editor\CreatorProjectSetupValidator.cs'
 if (Test-Path -LiteralPath $validator) { throw 'A validator already exists. It was not overwritten.' }
+
+# New Project writes the same exact Visual Scripting selection to both files.
+$vsVersion = $receipt.sdkSelection.visualScriptingVersion
+if ($vsVersion -isnot [string] -or $vsVersion.Length -gt 128 -or
+    $vsVersion -notmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
+    throw 'Invalid Visual Scripting version in setup receipt.'
+}
+$manifest = Get-Content -LiteralPath (Join-Path $root 'Packages\manifest.json') -Raw | ConvertFrom-Json
+$declaredVS = $manifest.dependencies.'com.unity.visualscripting'
+if ($declaredVS -isnot [string] -or ![string]::Equals($vsVersion, $declaredVS, [StringComparison]::Ordinal)) {
+    throw 'Visual Scripting version does not match the project manifest.'
+}
+
 $audit = Join-Path $statusFolder ('audit-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Path $audit | Out-Null
 $settings = Join-Path $root 'ProjectSettings\VisualScriptingSettings.asset'
@@ -28,6 +41,7 @@ $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\src-tauri\src\Pr
 $versions = @{
     EDITOR_VERSION=$receipt.recipe.editorVersion
     CREATOR_SDK_VERSION=$receipt.recipe.creatorSdkVersion
+    VISUAL_SCRIPTING_VERSION=$vsVersion
     URP_VERSION=$receipt.recipe.urpVersion
     INPUT_SYSTEM_VERSION=$receipt.recipe.inputSystemVersion
 }

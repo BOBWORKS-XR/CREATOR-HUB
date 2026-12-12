@@ -12,7 +12,7 @@ export const CREATOR_STORAGE_AUTH_GUIDANCE =
   'Review javascript-api/saving-data.md and multiplayer/overview.md; verify issuer, audience, expiry and guest handling before designing backend authentication.';
 
 export const CREATOR_PLAYER_MCP_GUIDANCE =
-  'These pages describe the Altspace Windows player MCP server, not Creator Works Unity Editor tools. ' +
+  'These pages describe the Altspace Windows player MCP server and Quest player MCP, not Creator Works Unity Editor tools. Check the connected device and its available tools first. ' +
   'Do not assume its movement/view/voice tools are registered here or automatically configure a player connection.';
 
 export function creatorDocsPageGuidance(path: string): string | undefined {
@@ -25,9 +25,16 @@ function preferredPages(query: string): Map<string, number> {
   const terms = creatorDocsTerms(query);
   const has = (pattern: RegExp) => terms.some(term => pattern.test(term));
   const result = new Map<string, number>();
-  if (has(/^(?:auth(?:entication|enticated|orization)?|token|tokens|jwt|credentials?|signedin|signin|login|playerprefs|storage|persist(?:ence|ent|filebridge|fileset|fileget)?|durable|saves?|saving|inventory|progress)$/)) {
+  const inventory = terms.includes('inventory');
+  if (inventory && has(/^(?:objects?|capacity|limits?|size)$/) && !has(/^(?:saves?|saving|progress|private|persist|localstorage)$/)) {
+    result.set('building-in-unity/inventory-objects.md', 12);
+  } else if ((inventory && terms.includes('private')) ||
+      has(/^(?:auth(?:entication|enticated|orization)?|token|tokens|jwt|credentials?|signedin|signin|login|playerprefs|storage|persist(?:ence|ent|filebridge|fileset|fileget)?|durable|saves?|saving|progress)$/)) {
     result.set('javascript-api/saving-data.md', 80);
     result.set('multiplayer/overview.md', 12);
+  } else if (inventory) {
+    // Break the title tie with the inventory walkthrough without outweighing an explicit "walkthrough".
+    result.set('building-in-unity/inventory-objects.md', 1);
   }
   if (has(/^(?:mcp|agents?)$/)) {
     result.set('reference/ai-agents-mcp.md', 40);

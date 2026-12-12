@@ -8,6 +8,7 @@ const { pathToFileURL } = require('node:url');
 const { testSigner } = require('./generate-router-test-fixtures.cjs');
 const { verifyStage } = require('./build-unified.cjs');
 const { runtimeDescriptor } = require('./mcp-runtime-descriptor.cjs');
+const { checkRoutingTools } = require('../modules/mcp/test/helpers/routing-tools.cjs');
 
 if (process.platform !== 'win32') throw Error('Writable routing acceptance is currently Windows only.');
 if (process.argv.length !== 3) throw Error('Provide one immutable unified candidate directory.');
@@ -115,18 +116,20 @@ function stage(signer, name, hubVersion) {
     return { client, transport, nodePid, descendantPid, routerPid: transport.pid };
   }
   const a = await connect('A');
-  assert.equal((await a.client.listTools({}, timeout)).tools.length, 4);
+  await checkRoutingTools(a.client, timeout);
   sentinel = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
   const swapped = driverRun('activate', second.document, second.signature);
   assert.equal(swapped.status, 0, swapped.stderr);
   const b = await connect('B');
   await a.client.ping(timeout); await b.client.ping(timeout);
-  assert.equal((await a.client.listTools({}, timeout)).tools.length, 4);
+  await checkRoutingTools(a.client, timeout);
+  await checkRoutingTools(b.client, timeout);
   report.checks.push('Real SDK connects to A; after activation new connections use B while active A still responds');
   await b.client.close(); clients.delete(b.client);
   await exited(b.nodePid); await exited(b.descendantPid); await exited(b.routerPid);
   report.checks.push('EOF/normal client close exits the owned router, Node runtime and its descendant');
   const resumed = await connect('B');
+  await checkRoutingTools(resumed.client, timeout);
   const routerPid = resumed.transport.pid;
   assert.ok(Number.isSafeInteger(routerPid) && routerPid > 0);
   const actual = execFileSync('powershell.exe', ['-NoProfile', '-Command',

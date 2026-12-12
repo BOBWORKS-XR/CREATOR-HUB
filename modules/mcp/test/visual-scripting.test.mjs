@@ -423,6 +423,20 @@ test("writer rejects a legacy custom-node namespace in a Creator SDK project", a
   }
 });
 
+test("incompatible Unity bridge stops graph write and refresh before creating any files", async t => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "creator-graph-protocol-"));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  const config = { ...createConfigForProject(project), hasUnityExtension: true };
+  fs.mkdirSync(config.assetsPath);
+  fs.mkdirSync(config.mcpStatePath, { recursive: true });
+  fs.writeFileSync(path.join(config.mcpStatePath, "project-instance.json"), JSON.stringify({ minimumProtocolVersion: 2 }));
+  const result = await writeVSGraph(graphWith([node(undefined, UUIDS.one)]), "Test", "Graphs", config);
+  assert.equal(result.success, false);
+  assert.match(result.error, /Incompatible Unity bridge/);
+  assert.deepEqual(fs.readdirSync(config.assetsPath), []);
+  assert.equal(fs.existsSync(config.mcpCommandsPath), false);
+});
+
 test("writer emits NativeFormatImporter and migrates old MCP metadata without changing GUID", async () => {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), "bantworks-vs-write-"));
   const graphJson = graphWith([node(undefined, UUIDS.one)]);

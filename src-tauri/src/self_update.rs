@@ -352,13 +352,30 @@ fn selected(handle: &tauri::AppHandle, expected: &str) -> Result<Release, String
     Ok(release)
 }
 
+// Only the read-only request may run alongside integrated Windows workflows.
+// If another operation or shutdown won the race, discard its result before
+// the caller can touch the cache or change the selected release.
+fn begin_check<T>(
+    manager: &Manager,
+    online: bool,
+    discover: impl FnOnce() -> T,
+) -> Result<(manager::Operation, Option<T>), String> {
+    let remote = (cfg!(all(windows, feature = "integrated-features")) && online).then(discover);
+    Ok((manager.begin()?, remote))
+}
+
 fn check(handle: &tauri::AppHandle, online: bool, preview: bool) -> Result<State, String> {
     #[cfg(all(target_os = "linux", feature = "experimental-linux-portable-update"))]
     if crate::portable_update::handles(handle) {
         return crate::portable_update::check(handle, online);
     }
-    let _operation = handle.state::<Manager>().begin()?;
     let target = Target::native()?;
+    let discover = || {
+        catalog::client().and_then(|client| {
+            catalog::discover_target(&client, REPO, APP_ID, preview, &current(), target)
+        })
+    };
+    let (_operation, remote) = begin_check(&handle.state::<Manager>(), online, &discover)?;
     #[cfg(target_os = "linux")]
     let dir = manager::prepare_linux_update_cache(manager::LinuxUpdateCache::DebRecords)?;
     #[cfg(not(target_os = "linux"))]
@@ -375,10 +392,7 @@ fn check(handle: &tauri::AppHandle, online: bool, preview: bool) -> Result<State
     };
     let mut warning = None;
     if online {
-        let result = catalog::client().and_then(|client| {
-            catalog::discover_target(&client, REPO, APP_ID, preview, &current(), target)
-        });
-        match result {
+        match remote.unwrap_or_else(discover) {
             Ok(Some((release, bytes, signature))) => {
                 let path = dir.join(format!("{}.json", release.version));
                 if path.exists() {
@@ -687,6 +701,30 @@ pub async fn install_hub_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, feature = "integrated-features"))]
+    #[test]
+    fn late_online_discovery_cannot_take_over_a_workflow_or_shutdown() {
+        let manager = Manager::default();
+        let mut project = None;
+        let check = begin_check(&manager, true, || {
+            assert!(!manager.busy());
+            project = Some(manager.fixture_operation(tempfile::tempfile().unwrap()));
+            "new update"
+        });
+        assert_eq!(check.err().unwrap(), "Another Hub operation is already running.");
+        assert!(manager.busy());
+        assert!(!manager.allow_close());
+        assert!(begin_check(&manager, false, || panic!("offline discovery")).is_err());
+        drop(project);
+        assert!(!manager.busy());
+        let closing = begin_check(&manager, true, || {
+            assert!(manager.allow_close());
+            "new update"
+        });
+        assert!(closing.err().unwrap().contains("closing"));
+    }
+
     #[test]
     fn cache_routing_is_linux_only_and_non_linux_paths_keep_the_legacy_layout() {
         let text = include_str!("self_update.rs").replace("\r\n", "\n");

@@ -541,10 +541,15 @@ fn extract_project_template(template: &Path, target: &Path) -> Result<(), String
 
 #[cfg(test)]
 fn update_manifest(project: &Path) -> Result<(), String> {
-    update_manifest_sdk(project, CREATOR_SDK_VERSION, "1.9.1")
+    update_manifest_sdk(project, CREATOR_SDK_VERSION, "1.9.1", crate::sdk_requirements::REGISTRY_SCOPES)
 }
 
-fn update_manifest_sdk(project: &Path, sdk: &str, visual_scripting: &str) -> Result<(), String> {
+fn update_manifest_sdk(
+    project: &Path,
+    sdk: &str,
+    visual_scripting: &str,
+    scopes: &[impl AsRef<str>],
+) -> Result<(), String> {
     let path = project.join("Packages/manifest.json");
     let text =
         fs::read_to_string(&path).map_err(|error| format!("Cannot read manifest: {error}"))?;
@@ -573,14 +578,7 @@ fn update_manifest_sdk(project: &Path, sdk: &str, visual_scripting: &str) -> Res
     manifest["scopedRegistries"] = json!([{
         "name": "Greenfield-registry.sdq.st",
         "url": REGISTRY_URL,
-        "scopes": [
-            "com.sidequest.creator-sdk",
-            "com.basis.bundlemanagement",
-            "com.basis.common",
-            "com.basis.sdk",
-            "com.sidequest.ora",
-            "com.sidequest.thirdparty.bouncycastle"
-        ]
+        "scopes": scopes.iter().map(AsRef::as_ref).collect::<Vec<&str>>()
     }]);
     let serialized = serde_json::to_string_pretty(&manifest)
         .map_err(|error| format!("Cannot serialize manifest: {error}"))?;
@@ -935,7 +933,7 @@ pub(crate) fn create_project_with_sdk(
             ),
         )
         .map_err(|error| format!("Cannot write ProjectVersion.txt: {error}"))?;
-        update_manifest_sdk(&target, &sdk.version, &sdk.visual_scripting_version)?;
+        update_manifest_sdk(&target, &sdk.version, &sdk.visual_scripting_version, &sdk.registry_scopes)?;
         update_project_name(&target, project_name)?;
 
         let validator_dir = target.join("Assets/Editor");
@@ -1014,6 +1012,18 @@ pub(crate) fn create_project_with_sdk(
             6,
             "Adding the validated project to Unity Hub.",
         ));
+        #[cfg(test)]
+        let hub = if env::var("CREATOR_SETUP_SMOKE_SKIP_REGISTRATION").as_deref() == Ok("yes") {
+            crate::hub::HubRegistration {
+                registered: false,
+                message: "Registration omitted by the isolated creation test.".into(),
+                requires_hub_update: false,
+                refresh_pending: false,
+            }
+        } else {
+            crate::hub::register_project(&target, |detail| progress(SetupProgress::new(6, detail)))
+        };
+        #[cfg(not(test))]
         let hub =
             crate::hub::register_project(&target, |detail| progress(SetupProgress::new(6, detail)));
         let receipt_path = write_receipt(
@@ -2133,7 +2143,12 @@ mod tests {
         })
         .expect("real Unity setup should succeed");
         assert!(result.success);
-        assert!(result.hub.registered, "{}", result.hub.message);
+        if env::var("CREATOR_SETUP_SMOKE_SKIP_REGISTRATION").as_deref() == Ok("yes") {
+            assert!(!result.hub.registered);
+            assert_eq!(result.hub.message, "Registration omitted by the isolated creation test.");
+        } else {
+            assert!(result.hub.registered, "{}", result.hub.message);
+        }
         assert!(Path::new(&result.receipt_path).is_file());
         let receipt: Value = serde_json::from_slice(&fs::read(&result.receipt_path).unwrap()).unwrap();
         let manifest: Value = serde_json::from_slice(&fs::read(

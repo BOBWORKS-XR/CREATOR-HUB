@@ -22,7 +22,10 @@ Function .onInit
     SetErrorLevel 91
     Abort
   ${EndIf}
-  ; Intentionally hold a no-share handle until this disposable process exits.
+FunctionEnd
+Function .onInstFailed
+  ; Keep the lock through refusal, then let NSIS remove its extracted helper.
+  System::Call 'kernel32::CloseHandle(p r8)'
 FunctionEnd
 !endif
 !ifdef TRANSIENT_PREFLIGHT_FIXTURE
@@ -50,8 +53,9 @@ Function LegacyPage
   FileClose $0
   Quit
 FunctionEnd
+; Mirror Tauri's direct check immediately before the first file write.
 Section
-  !insertmacro NSIS_HOOK_PREINSTALL
+  !insertmacro CheckIfAppIsRunning "creator-hub.exe" "Creator Hub"
   FileOpen $0 "$EXEDIR\install-section.reached" w
   FileWrite $0 "reached"
   FileClose $0

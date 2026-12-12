@@ -131,10 +131,16 @@ export function validateVSGraph(graphJson: string, options: VSValidationOptions 
     const nodes = collectNodes(graphData);
     nodeCount = nodes.length;
     const nodeIds = new Map<string, unknown>();
+    const graphName = options.graphName || (typeof graphData.title === "string" ? graphData.title : "(unnamed graph)");
 
     if (nodes.length > 0) {
       for (const node of nodes) {
         validateNode(node, connectedInputs, errors, warnings, nodeIds, options.sdkProfile);
+        const limitation = typeof node.$type === "string" && node.$type.startsWith("BS.VisualScripting.")
+          ? CREATOR_VS_NODES.find(unit => unit.fullType === node.$type)?.limitation : undefined;
+        if (limitation) {
+          warnings.push(`Graph ${JSON.stringify(graphName)}, unit ${node.$id ?? node.guid} (${node.$type}): ${limitation}`);
+        }
       }
     } else {
       warnings.push("No nodes found in graph (expected graph.elements or units.$content)");
@@ -145,7 +151,6 @@ export function validateVSGraph(graphJson: string, options: VSValidationOptions 
       validateConnection(conn, type, nodeIds, errors, warnings);
     }
     validateCoroutinePaths(nodes, connections, errors);
-    const graphName = options.graphName || (typeof graphData.title === "string" ? graphData.title : "(unnamed graph)");
     performanceWarnings = getVSPerformanceAdvice(graphName, nodes, connections);
     warnings.push(...performanceWarnings.map(advice =>
       `[${advice.code}] Graph ${JSON.stringify(advice.graph)}, unit ${advice.unitId} (${advice.unitType}): ${advice.message} ${advice.suggestion}`));

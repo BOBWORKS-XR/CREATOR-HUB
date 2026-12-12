@@ -128,7 +128,37 @@ test("status correlation failures and unsafe IDs do not read or delete a foreign
   assert.equal(f.deletions.length, 0);
 });
 
-for (const invalid of [null, [], "bad json", {}, { success: "true" },
+test("malformed explicit Editor identity cannot dispatch or consume a receipt", async () => {
+  for (const editorInstanceId of [null, 123, {}, "", "  ", "bad\nidentity", "x".repeat(4097)]) {
+    const f = fixture({ platform: "win32" }), id = randomUUID();
+    f.descriptor({ editorInstanceId });
+    const file = f.receipt("command-results", id);
+    f.put(file, envelope(id, { editorInstanceId: "other-editor" }));
+    await assert.rejects(f.dispatchUnityBridgeCommand({ type: "refresh" }, f.config), error =>
+      error.deliveryPhase === "not_sent" && error.completion === "not_started");
+    const status = f.getUnityCommandStatus(id, f.config.projectId, f.config);
+    assert.equal(status.status, "unknown");
+    assert.ok(f.get(file));
+    assert.equal(f.writes.length + f.sockets.length + f.deletions.length, 0);
+  }
+});
+
+test("a descriptor lost or replaced after inspection is not a descriptor-less bridge", async () => {
+  for (const code of ["ENOENT", "EACCES", "ESTALE"]) {
+    const f = fixture({ beforeRead(file) {
+      if (file.endsWith("project-instance.json")) throw Object.assign(new Error("descriptor changed"), { code });
+    } });
+    f.descriptor();
+    const id = randomUUID(), file = f.receipt("command-results", id);
+    f.put(file, envelope(id, { editorInstanceId: "other-editor" }));
+    assert.equal(f.getUnityCommandStatus(id, f.config.projectId, f.config).status, "unknown");
+    await assert.rejects(f.dispatchUnityBridgeCommand({ type: "refresh" }, f.config), error => error.deliveryPhase === "not_sent");
+    assert.ok(f.get(file));
+    assert.equal(f.writes.length + f.sockets.length + f.deletions.length, 0);
+  }
+});
+
+for (const invalid of [null, [], "bad json", {}, { success: "true" }, { editorInstanceId: "" },
   { projectPath: path.resolve("different-project") }, { projectId: "unity-other" }, { editorInstanceId: "wrong-editor" },
   { commandId: randomUUID() }]) {
   test(`post-send file rejection keeps recovery identity and invalid receipt: ${JSON.stringify(invalid)}`, async () => {
@@ -280,6 +310,30 @@ test("unavailable pipe falls back before delivery; synchronous write errors neve
   assert.equal(unknown.transport, "named_pipe");
   assert.equal(unknown.queued, true);
   assert.equal(writeError.writes.length, 0);
+});
+
+test("failed pipe rechecks the original target and file channel before publishing", async () => {
+  let denied;
+  for (const change of [
+    f => f.descriptor({ editorInstanceId: "other-editor" }),
+    f => f.descriptor({ editorInstanceId: undefined }),
+    f => f.descriptor({ projectPath: path.resolve("other-project") }),
+    f => f.descriptor({ protocolVersion: 2 }),
+    f => f.descriptor({ minimumProtocolVersion: 2 }),
+    f => f.descriptor({ protocolVersion: undefined }),
+    f => f.files.delete(path.join(f.config.mcpStatePath, "project-instance.json")),
+    f => f.put(path.join(f.config.mcpStatePath, "project-instance.json"), "{"),
+    f => { denied = f.config.mcpCommandsPath; },
+  ]) {
+    denied = undefined;
+    const f = fixture({ platform: "win32", pipeUnavailable: true, beforePipeFailure: change,
+      beforeStat(file) { if (file === denied) throw Object.assign(new Error("access denied"), { code: "EACCES" }); } });
+    f.descriptor();
+    await assert.rejects(f.dispatchUnityBridgeCommand({ type: "create_gameobject" }, f.config), error =>
+      error.deliveryPhase === "not_sent" && error.completion === "not_started" && error.editorInstanceId === "fixture-editor");
+    assert.equal(f.sockets.length, 1);
+    assert.deepEqual(f.writes, []);
+  }
 });
 
 test("recovery target is frozen across an awaited dispatch", async () => {

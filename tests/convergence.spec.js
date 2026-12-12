@@ -1,7 +1,7 @@
 const { test, expect } = require('@playwright/test');
 
-async function load(page, { required = true, failPrepare = false, holdPrepare = false, retirementReady = false, pauseRetirement = false, reviewKey = 'a'.repeat(64), streamlined = false, failPhase = '', nativeCancel = false, holdMove = false, uncertain = false, invalidComplete = false, initialRecovery = null, settingsImportAvailable = false, keepCurrentAvailable, cancelKeepCurrent = false, holdKeepCurrent = false, missingPreviousServer = false } = {}) {
-  await page.addInitScript(({ required, failPrepare, holdPrepare, retirementReady, pauseRetirement, reviewKey, streamlined, failPhase, nativeCancel, holdMove, uncertain, invalidComplete, initialRecovery, settingsImportAvailable, keepCurrentAvailable, cancelKeepCurrent, holdKeepCurrent, missingPreviousServer }) => {
+async function load(page, { required = true, failPrepare = false, holdPrepare = false, retirementReady = false, pauseRetirement = false, reviewKey = 'a'.repeat(64), streamlined = false, failPhase = '', nativeCancel = false, holdMove = false, uncertain = false, invalidComplete = false, initialRecovery = null, settingsImportAvailable = false, keepCurrentAvailable, cancelKeepCurrent = false, holdKeepCurrent = false, missingPreviousServer = false, initialReport } = {}) {
+  await page.addInitScript(({ required, failPrepare, holdPrepare, retirementReady, pauseRetirement, reviewKey, streamlined, failPhase, nativeCancel, holdMove, uncertain, invalidComplete, initialRecovery, settingsImportAvailable, keepCurrentAvailable, cancelKeepCurrent, holdKeepCurrent, missingPreviousServer, initialReport }) => {
     localStorage.setItem('creator-usage-terms.hub', JSON.stringify({ policyVersion: '2026-09-28-v1', acceptedAt: '2026-09-28T00:00:00.000Z' }));
     localStorage.setItem('creator-hub.auto-download', 'false');
     window.__CREATOR_HUB_CONVERGENCE_PROTOCOL__ = 1;
@@ -14,6 +14,7 @@ async function load(page, { required = true, failPrepare = false, holdPrepare = 
       reviewKey,
       streamlined, moveAvailable: !initialRecovery, recoveryHelp: initialRecovery, settingsImportAvailable,
       ...(keepCurrentAvailable !== undefined ? { keepCurrentAvailable } : {}),
+      ...initialReport,
     };
     window.__TAURI__ = {
       event: { listen: async (name, callback) => {
@@ -36,6 +37,7 @@ async function load(page, { required = true, failPrepare = false, holdPrepare = 
         if (command === 'move_to_hub') {
           window.phases = [];
           if (holdMove) await new Promise(resolve => { window.releaseMove = resolve; });
+          if (window.moveOverride) return window.moveOverride;
           if (nativeCancel) return { outcome: 'cancelled', phase: 'review', report: window.report, message: 'Native review cancelled. Settings, clients and installations were not changed.' };
           for (const phase of ['backup', 'connections', 'cleanup']) {
             window.phases.push(phase); window.progress?.({ payload: phase });
@@ -63,6 +65,8 @@ async function load(page, { required = true, failPrepare = false, holdPrepare = 
         if (command === 'prepare_convergence') {
           if (holdPrepare) await new Promise(resolve => { window.releasePrepare = resolve; });
           if (failPrepare) throw Error('Settings changed; original retained.');
+          if (window.declineImport) throw Error('Import cancelled. Existing settings were kept.');
+          if (window.prepareOverride) return window.prepareOverride;
           window.report = { ...window.report, stage: 'backed-up', settingsImportAvailable: false, backups: ['C:/fixture-only/exact-before-image.bak'], message: 'Backups verified. Review existing AI connections.' };
           return window.report;
         }
@@ -82,6 +86,13 @@ async function load(page, { required = true, failPrepare = false, holdPrepare = 
         }
         if (command === 'get_launch_request') return { view: 'hub', revision: 0 };
         if (command === 'feature_status') return { integrated: streamlined, features: streamlined ? ['setup', 'mcp'] : [] };
+        if (command === 'feature_call') {
+          if (args.command === 'product_settings_status') return { status: 'current', backups: [], recovery: [] };
+          if (args.command === 'load_config') return { channels: [], connection_guide_version: 1 };
+          if (args.command === 'discover_unity_projects') return [];
+          if (args.command === 'get_onboarding_status') return { runtime: { ready: true }, project: null, clients: [] };
+          if (args.command === 'latest_sdk_requirements') return { version: '4.0.45' };
+        }
         if (command === 'project_inventory') return { projects: [], editors: [], errors: [], unityCliAvailable: false };
         if (command === 'pending_hosted_restore') return [];
         if (command === 'app_inventory') return { supported: true, apps: ['mcp', 'setup'].map(app => ({ app, installed: false, trusted: false, availableVersion: '1.0.0', updateAvailable: false, issue: null })) };
@@ -89,7 +100,7 @@ async function load(page, { required = true, failPrepare = false, holdPrepare = 
         return null;
       } },
     };
-  }, { required, failPrepare, holdPrepare, retirementReady, pauseRetirement, reviewKey, streamlined, failPhase, nativeCancel, holdMove, uncertain, invalidComplete, initialRecovery, settingsImportAvailable, keepCurrentAvailable, cancelKeepCurrent, holdKeepCurrent, missingPreviousServer });
+  }, { required, failPrepare, holdPrepare, retirementReady, pauseRetirement, reviewKey, streamlined, failPhase, nativeCancel, holdMove, uncertain, invalidComplete, initialRecovery, settingsImportAvailable, keepCurrentAvailable, cancelKeepCurrent, holdKeepCurrent, missingPreviousServer, initialReport });
   await page.goto('http://127.0.0.1:4188');
 }
 
@@ -480,14 +491,39 @@ for (const initialRecovery of [{ unexpected: true }, 'x'.repeat(16385)]) test(`i
   await expect(page.locator('#convergence-dialog')).not.toBeVisible();
 });
 
-test('native cancellation and Not now do not start migration phases', async ({ page }) => {
+test('native Not now defers the same review without a second dismissal or migration writes', async ({ page }) => {
   await load(page, { streamlined: true, nativeCancel: true });
   await page.locator('#convergence-move').click();
-  await expect(page.locator('#convergence-progress')).toContainText('were not changed');
-  await expect(page.locator('#convergence-move')).toBeEnabled();
-  expect(await page.evaluate(() => window.phases)).toEqual([]);
-  await page.locator('#convergence-later').click();
   await expect(page.locator('#convergence-dialog')).not.toBeVisible();
+  expect(await page.evaluate(() => window.phases)).toEqual([]);
+  expect(await page.evaluate(() => window.calls.filter(call => /convergence|move_to_hub/.test(call.command)).map(call => call.command)))
+    .toEqual(['convergence_status', 'move_to_hub']);
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('creator-hub.convergence-reminder-v1'))))
+    .toEqual({ schemaVersion: 1, reviewKey: 'a'.repeat(64) });
+  await page.reload();
+  await expect(page.locator('#convergence-reopen')).toBeVisible();
+  await expect(page.locator('#convergence-dialog')).toBeHidden();
+  await page.locator('#convergence-reopen').click();
+  await expect(page.locator('#convergence-move')).toBeEnabled();
+  expect(await page.evaluate(() => window.calls.some(call => call.command === 'move_to_hub'))).toBe(false);
+});
+
+for (const [label, outcome, phase, changes] of [
+  ['review failure', 'stopped', 'review', {}],
+  ['late cancellation', 'cancelled', 'backup', {}],
+  ['changed review', 'cancelled', 'review', { reviewKey: 'b'.repeat(64) }],
+  ['retained evidence', 'cancelled', 'review', { backups: ['C:/fixture-only/original.bak'] }],
+  ['pending recovery', 'cancelled', 'review', { recoveryHelp: 'Needs review' }],
+]) test(`native ${label} is not a pre-write deferral`, async ({ page }) => {
+  await load(page, { streamlined: true });
+  await page.evaluate(({ outcome, phase, changes }) => {
+    window.moveOverride = { outcome, phase, report: { ...window.report, ...changes }, message: 'Not now' };
+  }, { outcome, phase, changes });
+  await page.locator('#convergence-move').click();
+  await expect(page.locator('#convergence-error')).toBeVisible();
+  await expect(page.locator('#convergence-dialog')).toBeVisible();
+  await expect(page.locator('#convergence-move')).toBeHidden();
+  expect(await page.evaluate(() => localStorage.getItem('creator-hub.convergence-reminder-v1'))).toBeNull();
   expect(await page.evaluate(() => window.calls.filter(call => call.command === 'move_to_hub').length)).toBe(1);
 });
 
@@ -530,6 +566,197 @@ for (const dismiss of ['Not now', 'Escape']) test(`integrated ${dismiss} before 
 });
 
 const stoppedRecovery = 'Retained phase record: C:/fixture-only/move-v1.json\nThe earlier connection move stopped.';
+
+test.describe('after Keep', () => {
+  const kept = (newCount, reviewConnections) => ({
+    required: false, moveAvailable: false, settingsImportAvailable: newCount > 0,
+    keptProjects: { newCount, reviewConnections },
+  });
+  const start = (page, initialReport, options) => load(page, { streamlined: true, required: false, initialReport, ...options });
+  const writes = page => page.evaluate(() => window.calls.filter(({ command }) =>
+    /^(prepare_convergence|move_to_hub|keep_current_convergence|migrate_convergence_connections|retire_convergence_apps)$/.test(command)));
+  const noMove = async page => {
+    for (const id of ['move', 'connections', 'retire', 'keep-current', 'explanation', 'import-explanation']) {
+      await expect(page.locator(`#convergence-${id}`)).toBeHidden();
+    }
+  };
+  const openMcp = async page => {
+    await page.getByRole('button', { name: 'Open MCP', exact: true }).click();
+    await expect(page.locator('#convergence-dialog')).toBeHidden();
+    await expect(page.locator('#suite-menu [data-view="mcp"]')).toHaveAttribute('aria-current', 'page');
+    await expect(page.locator('#feature-mcp')).toBeVisible();
+    await page.getByText('Existing client connections and recovery', { exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Review selected connections', exact: true })).toBeVisible();
+    await expect.poll(() => page.evaluate(() => window.calls.filter(call => call.command === 'feature_call')
+      .map(call => call.args.command))).toEqual([
+      'begin_ui_operation', 'product_settings_status', 'load_config', 'discover_unity_projects',
+      'get_onboarding_status', 'finish_ui_operation', 'latest_sdk_requirements',
+    ]);
+    expect(await page.evaluate(() => window.calls.filter(call => call.command === 'feature_select').map(call => call.args.feature).filter(Boolean))).toEqual(['mcp']);
+  };
+
+  test('previously skipped folders alone do not open a dialog or a reminder', async ({ page }) => {
+    await start(page, { keptProjects: null, moveAvailable: false });
+    await expect.poll(() => page.evaluate(() => window.calls.some(call => call.command === 'app_inventory'))).toBe(true);
+    await expect(page.locator('#convergence-dialog')).toBeHidden();
+    await expect(page.locator('#convergence-reopen')).toBeHidden();
+    expect(await writes(page)).toEqual([]);
+  });
+
+  test('connection hint alone opens MCP after startup without importing or applying', async ({ page }) => {
+    await start(page, kept(0, true));
+    await expect(page.locator('#convergence-summary')).toContainText('Review selected connections');
+    await noMove(page);
+    await expect(page.locator('#convergence-prepare')).toBeHidden();
+    await openMcp(page);
+    expect(await writes(page)).toEqual([]);
+  });
+
+  test('a connection hint returned by Keep is usable immediately without repeating the old move', async ({ page }) => {
+    await load(page, { streamlined: true, initialRecovery: stoppedRecovery, keepCurrentAvailable: true });
+    await page.evaluate(offer => {
+      window.keepCurrentOverride = { ...window.report, ...offer, recoveryHelp: null, keepCurrentAvailable: false,
+        backups: ['C:/fixture-only/current-settings.bak'], message: 'Your current setup was kept and backed up.' };
+    }, kept(0, true));
+    await page.locator('#convergence-keep-current').click();
+    await expect(page.locator('#convergence-title')).toHaveText('Current setup kept');
+    await expect(page.locator('#convergence-summary')).toContainText('Review selected connections');
+    await expect(page.locator('#convergence-prepare')).toBeHidden();
+    await noMove(page);
+    await openMcp(page);
+    expect(await writes(page)).toEqual([{ command: 'keep_current_convergence', args: {} }]);
+  });
+
+  test('new projects only can be deferred, reopened and imported once', async ({ page }) => {
+    await start(page, kept(1, false));
+    await expect(page.locator('#convergence-dialog')).toContainText(/1 new project\b/);
+    await noMove(page);
+    await expect(page.getByRole('button', { name: 'Open MCP', exact: true })).toBeHidden();
+    await page.getByRole('button', { name: 'Not now', exact: true }).click();
+    expect(await writes(page)).toEqual([]);
+    await page.reload();
+    const reopen = page.getByRole('button', { name: 'Review saved MCP settings', exact: true });
+    await expect(reopen).toBeVisible();
+    await expect(page.locator('#convergence-dialog')).toBeHidden();
+    await reopen.click();
+    await page.getByRole('button', { name: 'Import new project', exact: true }).click();
+    await expect(page.locator('#convergence-summary')).toContainText(/older list.*unchanged/i);
+    await noMove(page);
+    await page.getByRole('button', { name: 'Continue in Hub', exact: true }).click();
+    await expect(page.locator('#convergence-reopen')).toBeHidden();
+    expect(await writes(page)).toEqual([{ command: 'prepare_convergence', args: {} }]);
+  });
+
+  test('both actions stay independent before and after import', async ({ page }, testInfo) => {
+    await page.setViewportSize({ width: 390, height: 640 });
+    await start(page, kept(2, true), { holdPrepare: true });
+    const dialog = page.locator('#convergence-dialog');
+    const open = page.getByRole('button', { name: 'Open MCP', exact: true });
+    await expect(dialog).toContainText('2 new projects');
+    await expect(dialog).toContainText(/skipped/i);
+    await expect(open).toBeEnabled();
+    await noMove(page);
+    expect(await dialog.evaluate(node => node.scrollWidth > node.clientWidth)).toBe(false);
+    await page.screenshot({ path: testInfo.outputPath('kept-review.png') });
+    await page.getByRole('button', { name: 'Import new projects', exact: true }).click();
+    await expect.poll(() => page.evaluate(() => typeof window.releasePrepare)).toBe('function');
+    await expect(open).toBeDisabled();
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeVisible();
+    await page.evaluate(() => window.releasePrepare());
+    await expect(page.locator('#convergence-title')).toContainText(/imported/i);
+    await expect(page.locator('#convergence-prepare')).toBeHidden();
+    await expect(page.locator('#convergence-summary')).toContainText('Review selected connections');
+    await noMove(page);
+    await openMcp(page);
+    expect(await writes(page)).toEqual([{ command: 'prepare_convergence', args: {} }]);
+  });
+
+  test('declined import leaves connection review optional and import available from Hub', async ({ page }) => {
+    await start(page, kept(3, true));
+    await page.evaluate(() => { window.declineImport = true; });
+    await page.locator('#convergence-prepare').click();
+    await expect(page.locator('#convergence-error')).toContainText('Import cancelled');
+    await expect(page.locator('#convergence-title')).not.toContainText(/imported/i);
+    await noMove(page);
+    await openMcp(page);
+    await page.locator('#convergence-reopen').click();
+    await expect(page.locator('#convergence-prepare')).toBeEnabled();
+    await expect(page.locator('#convergence-error')).toBeHidden();
+    await page.keyboard.press('Escape');
+    expect(await writes(page)).toEqual([{ command: 'prepare_convergence', args: {} }]);
+  });
+
+  test('recheck can switch to recovery, new projects, connections, or normal move without stale approvals', async ({ page }) => {
+    await start(page, kept(2, false));
+    const prepare = page.locator('#convergence-prepare');
+    const refresh = page.locator('#convergence-refresh');
+    const open = page.getByRole('button', { name: 'Open MCP', exact: true });
+    const recheck = async changes => {
+      await page.evaluate(changes => { window.inspectionOverride = { ...window.report, ...changes }; }, changes);
+      await refresh.click();
+    };
+    await expect(refresh).toBeVisible();
+    await recheck({ keptProjects: null, settingsImportAvailable: false, recoveryHelp: stoppedRecovery });
+    await expect(page.locator('#convergence-recovery-text')).toHaveValue(stoppedRecovery);
+    await expect(page.locator('#convergence-title')).toHaveText('Finish setting up Hub');
+    await expect(prepare).toBeHidden();
+    await recheck(kept(0, true));
+    await expect(open).toBeEnabled();
+    await expect(prepare).toBeHidden();
+    await expect(page.locator('#convergence-recovery')).toBeHidden();
+    await recheck(kept(256, false));
+    await expect(page.locator('#convergence-summary')).toContainText('256 new projects');
+    await expect(prepare).toBeEnabled();
+    await expect(open).toBeHidden();
+    await recheck({ keptProjects: null, required: true, settingsImportAvailable: false, moveAvailable: true });
+    await expect(page.locator('#convergence-move')).toBeVisible();
+    await expect(prepare).toBeHidden();
+    await prepare.dispatchEvent('click');
+    expect(await writes(page)).toEqual([]);
+    await page.locator('#convergence-later').click();
+  });
+
+  test('no remaining action after recheck removes the reminder without claiming an import', async ({ page }) => {
+    await start(page, kept(2, true));
+    await page.evaluate(() => { window.inspectionOverride = { ...window.report, keptProjects: null, settingsImportAvailable: false }; });
+    await expect(page.locator('#convergence-refresh')).toBeVisible();
+    await page.locator('#convergence-refresh').click();
+    await expect(page.locator('#convergence-title')).not.toContainText(/imported|move/i);
+    await expect(page.locator('#convergence-prepare')).toBeHidden();
+    await expect(page.locator('#convergence-reopen')).toBeHidden();
+    await expect(page.getByRole('button', { name: 'Open MCP', exact: true })).toBeHidden();
+    expect(await writes(page)).toEqual([]);
+  });
+
+  for (const [label, invalid] of [
+    ['fractional count', kept(1.5, false)], ['negative count', kept(-1, true)], ['oversized count', kept(257, false)],
+    ['non-boolean hint', kept(1, 'true')], ['move allowed', { ...kept(1, true), moveAvailable: true }],
+    ['required move', { ...kept(1, true), required: true }], ['recovery', { ...kept(1, true), recoveryHelp: stoppedRecovery }],
+    ['import without projects', { ...kept(0, true), settingsImportAvailable: true }],
+  ]) test(`invalid independent offer fails closed: ${label}`, async ({ page }) => {
+    await start(page, invalid);
+    await expect(page.locator('#convergence-error')).toContainText('report could not be verified');
+    await expect(page.locator('#convergence-prepare')).toBeHidden();
+    await expect(page.getByRole('button', { name: 'Open MCP', exact: true })).toBeHidden();
+    expect(await writes(page)).toEqual([]);
+  });
+
+  test('a different import result is not success and needs a fresh review', async ({ page }) => {
+    await start(page, kept(1, true));
+    await page.evaluate(() => {
+      window.prepareOverride = { ...window.report, stage: 'backed-up', settingsImportAvailable: false,
+        keptProjects: { newCount: 2, reviewConnections: true } };
+    });
+    await page.locator('#convergence-prepare').click();
+    await expect(page.locator('#convergence-error')).toBeVisible();
+    await expect(page.locator('#convergence-title')).not.toContainText(/imported/i);
+    await page.locator('#convergence-refresh').click();
+    await expect(page.locator('#convergence-error')).toContainText('report could not be verified');
+    await page.locator('#convergence-prepare').dispatchEvent('click');
+    expect(await writes(page)).toEqual([{ command: 'prepare_convergence', args: {} }]);
+  });
+});
 
 for (const width of [1100, 390]) test(`keep current setup acknowledges only the stopped attempt at ${width}px`, async ({ page }, testInfo) => {
   await page.setViewportSize({ width, height: 844 });

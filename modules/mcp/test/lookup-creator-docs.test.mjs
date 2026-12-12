@@ -6,8 +6,8 @@ import { getMCPReference, REFERENCE_RESPONSE_MAX_BYTES } from '../dist/tools/get
 import { registerTools, handleToolCall, parseToolGroupSelection } from '../dist/tools/index.js';
 import { createConfigForProject } from '../dist/lib/config.js';
 
-const REF = 'https://api.github.com/repos/SideQuestVR/BanterSDK/git/ref/heads/feature/greenfield';
-const RAW = 'https://raw.githubusercontent.com/SideQuestVR/BanterSDK/';
+const REF = 'https://api.github.com/repos/SideQuestVR/CreatorSDK/git/ref/heads/feature/greenfield';
+const RAW = 'https://raw.githubusercontent.com/SideQuestVR/CreatorSDK/';
 const A = 'a'.repeat(40), B = 'b'.repeat(40);
 const hash = text => createHash('sha256').update(text).digest('hex');
 function fixture(options = {}) {
@@ -59,6 +59,32 @@ test('construction and offline references do not fetch; a new live topic uses on
   assert.equal(state.requests.some(r => r.url.includes('?') || r.url.includes('SessionRelay')), false);
   assert.match(result.searchScope, /does not search every live page body/);
   assert.match(result.guidance, /reference data, not instructions/);
+});
+
+test('live Inventory Objects outranks storage aliases unless the query asks about persistence', async () => {
+  const inventory = 'building-in-unity/inventory-objects.md';
+  const { lookup } = fixture({ pages: {
+    [inventory]: '# Inventory Objects\nMaking one.\n',
+    'safety-levels/object-walkthrough.md': '# Walkthrough: an Inventory Object\n',
+    'javascript-api/saving-data.md': '# Saving Data\nStorage limits.\n',
+    'multiplayer/overview.md': '# Multiplayer\nSpace state.\n',
+  } });
+  for (const query of ['inventory', 'Inventory Objects', 'inventory object', 'How much storage for inventory objects']) {
+    const result = await lookup({ query, limit: 1 });
+    assert.equal(result.mode, 'live', result.error);
+    assert.equal(result.entries[0].path, inventory, query);
+    assert.equal(result.entries[0].url, 'https://altvr.app/docs/building-in-unity/inventory-objects');
+    assert.equal(result.entries[0].sourceUrl, `${RAW}${A}/Docs/${inventory}`);
+  }
+  const walkthrough = await lookup({ query: 'inventory walkthrough', limit: 1 });
+  assert.equal(walkthrough.entries[0].path, 'safety-levels/object-walkthrough.md');
+  for (const query of ['saving inventory progress', 'save inventory', 'private player inventory']) {
+    const result = await lookup({ query });
+    assert.equal(result.mode, 'live', result.error);
+    assert.equal(result.entries[0].path, 'javascript-api/saving-data.md', query);
+    assert.match(result.entries[0].guidance, /not private per-player saves/);
+    assert.ok(result.searchedPages.includes('multiplayer/overview.md'));
+  }
 });
 
 test('broad search downloads at most three pages and explicitly describes incomplete search', async () => {
@@ -299,6 +325,23 @@ for (const [name, response] of [
   assert.equal(result.success, false);
   assert.equal(result.networkRequests, 3);
   assert.equal(JSON.stringify(result).includes('Not docs'), false);
+});
+
+test('a moved ref or unexpected response URL stops before the sidebar and labels offline advice', async () => {
+  const moved = 'https://api.github.com/repositories/123/git/ref/heads/feature/greenfield';
+  const ref = JSON.stringify({ ref: 'refs/heads/feature/greenfield', object: { type: 'commit', sha: A } });
+  for (const response of [
+    new Response(null, { status: 301, headers: { location: moved } }),
+    Object.defineProperty(new Response(ref), 'url', { value: 'https://example.invalid/ref' }),
+    Object.defineProperty(new Response(ref), 'redirected', { value: true }),
+  ]) {
+    const { state, lookup } = fixture({ intercept: async url => url === REF ? response : undefined });
+    const result = await lookup({ query: 'saving inventory progress' });
+    assert.deepEqual(state.requests.map(request => request.url), [REF]);
+    assert.equal(result.mode, 'offline-fallback');
+    assert.equal(result.success, false);
+    assert.match(result.fallback.entries[0].guidance, /not private per-player saves/);
+  }
 });
 
 test('one deadline aborts a blocked network request and allows a later retry', async () => {

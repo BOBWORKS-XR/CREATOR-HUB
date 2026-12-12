@@ -113,6 +113,7 @@ test("a newer failed compilation retains its errors and tool-call boundary forwa
 
 test("a pending refresh returns its original command and time boundary without resubmitting", async () => {
   await fixture(async (config) => {
+    await mkdir(config.assetsPath);
     const startedAt = Date.now();
     const result = JSON.parse((await handleToolCall("refresh_unity_assets", {}, config)).content[0].text);
     assert.equal(result.pending, true);

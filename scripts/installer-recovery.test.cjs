@@ -11,19 +11,60 @@ const hook = path.join(root, 'src-tauri/windows/installer-hooks.nsh');
 test('Retry repeats the unchanged preflight; silent cancellation remains fail-closed', () => {
   const source = fs.readFileSync(hook, 'utf8');
   const macro = source.slice(source.indexOf('!macro CheckIfAppIsRunning'), source.indexOf('!macroend', source.indexOf('!macro CheckIfAppIsRunning')));
-  assert.match(macro, /\$\{Do\}[\s\S]+--installer-preflight-wait[\s\S]+--installer-preflight/);
-  assert.match(macro, /MB_ICONSTOP\|MB_RETRYCANCEL[\s\S]+\/SD IDCANCEL IDRETRY \+3\s+SetErrorLevel 10\s+Abort\s+\$\{EndIf\}\s+\$\{LoopUntil\} \$0 == "0"/);
+  assert.match(macro, /\$\{Do\}[\s\S]+!insertmacro CreatorHubExtractPreflight[\s\S]+\$\{GetOptions\} \$2 "\/UPDATE" \$3/);
+  const command = 'nsExec::ExecToStack /TIMEOUT=12000 `"$PLUGINSDIR\\creator-hub-preflight.exe" --installer-preflight';
+  const probe = macro.slice(macro.indexOf('${GetOptions}'), macro.indexOf('Pop $0'));
+  assert.deepEqual(probe.trim().split(/\r?\n/).map(line => line.trim()), [
+    '${GetOptions} $2 "/UPDATE" $3', '${IfNot} ${Errors}', command + '-wait`',
+    '${Else}', command + '`', '${EndIf}',
+  ]);
+  assert.match(macro, /MB_ICONEXCLAMATION\|MB_RETRYCANCEL "\$1" \/SD IDCANCEL IDRETRY \+3\s+SetErrorLevel 10\s+Abort\s+\$\{EndIf\}\s+\$\{LoopUntil\} \$0 == "0"/);
   assert.doesNotMatch(source, /taskkill|Stop-Process|ExecShell|RMDir|DeleteReg|SetRegView/i);
-  for (const entry of ['Function CreatorHubEarlyPreflight', '!macro NSIS_HOOK_PREINSTALL', '!macro NSIS_HOOK_PREUNINSTALL']) {
-    const block = source.slice(source.indexOf(entry));
-    assert.match(block, /!insertmacro CheckIfAppIsRunning "creator-hub.exe" "Creator Hub"/);
+});
+
+test('Tauri keeps the early GUI guard and only one check at each file boundary', () => {
+  const source = fs.readFileSync(hook, 'utf8');
+  assert.match(source, /!define MUI_CUSTOMFUNCTION_GUIINIT CreatorHubEarlyPreflight\s+Function CreatorHubEarlyPreflight\s+Push \$0\s+Push \$1\s+!insertmacro CheckIfAppIsRunning "creator-hub.exe" "Creator Hub"\s+Pop \$1\s+Pop \$0\s+FunctionEnd/);
+  assert.doesNotMatch(source, /!macro\s+NSIS_HOOK_PRE(?:UN)?INSTALL\b/i);
+  const fixture = fs.readFileSync(path.join(__dirname, 'installer-guard-fixture.nsi'), 'utf8');
+  assert.match(fixture, /Section\s+!insertmacro CheckIfAppIsRunning "creator-hub.exe" "Creator Hub"\s+FileOpen \$0 "\$EXEDIR\\install-section\.reached"/);
+});
+
+test('Tauri Windows template calls the override immediately before copy and delete', { skip: process.platform !== 'win32' }, () => {
+  // Inspect the installed CLI resource without loading native code or building Hub.
+  const cli = fs.readFileSync(require.resolve('@tauri-apps/cli-win32-' + process.arch + '-msvc'));
+  const start = cli.indexOf('!include "{{installer_hooks}}"');
+  const end = cli.indexOf('Function un.SkipIfPassive', start);
+  assert.ok(start >= 0 && end > start, 'Review the Tauri NSIS template before changing the guard');
+  const lines = cli.toString('utf8', start, end).split(/\r?\n/).map(line => line.trim())
+    .filter(line => line && !line.startsWith(';'));
+  const guard = '!insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"';
+  assert.equal(lines.filter(line => line.startsWith('!insertmacro CheckIfAppIsRunning')).length, 2);
+  for (const [section, fileAction] of [
+    ['Install', 'File "${MAINBINARYSRCPATH}"'],
+    ['Uninstall', 'Delete "$INSTDIR\\${MAINBINARYNAME}.exe"'],
+  ]) {
+    const pre = 'NSIS_HOOK_PRE' + section.toUpperCase();
+    const index = lines.indexOf('Section ' + section);
+    assert.ok(index >= 0);
+    assert.deepEqual(lines.slice(index + 1, lines.indexOf(fileAction, index) + 1), [
+      ...(section === 'Install' ? ['SetOutPath $INSTDIR'] : []),
+      '!ifmacrodef ' + pre, '!insertmacro ' + pre, '!endif', guard, fileAction,
+    ]);
   }
 });
 
 test('a refused visible install exposes its owner before the warning, but silent installs do not', () => {
   const source = fs.readFileSync(hook, 'utf8');
-  assert.match(source, /\$\{If\} \$0 != "0"\s+;[^\r\n]+\s+\$\{IfNot\} \$\{Silent\}\s+SendMessage \$HWNDPARENT \$\{WM_SETTEXT\} 0 "STR:\$\{productName\}"\s+ShowWindow \$HWNDPARENT \$\{SW_SHOW\}\s+BringToFront\s+\$\{EndIf\}\s+;[^\r\n]+\s+MessageBox MB_ICONSTOP\|MB_RETRYCANCEL/);
+  assert.match(source, /\$\{If\} \$0 != "0"\s+;[^\r\n]+\s+\$\{IfNot\} \$\{Silent\}\s+SendMessage \$HWNDPARENT \$\{WM_SETTEXT\} 0 "STR:\$\{productName\}"\s+ShowWindow \$HWNDPARENT \$\{SW_SHOW\}\s+BringToFront\s+\$\{EndIf\}\s+\$\{If\} \$0 == "10"/);
+  assert.equal(source.match(/^\s*BringToFront\s*$/gm)?.length, 2);
   assert.match(source, /\/SD IDCANCEL IDRETRY \+3\s+SetErrorLevel 10\s+Abort/);
+});
+
+test('only an active Hub prompts for closure; failed checks do not assume an installed app', () => {
+  const source = fs.readFileSync(hook, 'utf8');
+  assert.match(source, /\$\{If\} \$0 == "10"\s+StrCpy \$1 "Creator Hub is still running\.[^"]+Retry[^"]+Cancel[^"]*"\s+\$\{Else\}\s+StrCpy \$1 "Setup could not verify that Creator Hub is closed\.[^"]+Retry[^"]+Cancel[^"]*"\s+\$\{EndIf\}/);
+  assert.doesNotMatch(source, /reopen your installed Hub|try the update again|MB_ICONSTOP/i);
 });
 
 const nsis = path.join(process.env.LOCALAPPDATA || '', 'tauri/NSIS/makensis.exe');
@@ -54,16 +95,21 @@ test('an OS-locked preflight payload cannot be executed or bypassed in silent in
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-installer-file-lock-'));
   const file = path.join(folder, 'locked-guard-fixture.exe');
   const reached = path.join(folder, 'install-section.reached');
+  const temp = path.join(folder, 'temp');
   try {
+    fs.mkdirSync(temp);
     const compiled = spawnSync(nsis, ['/V2', '/DLOCK_PREFLIGHT_FIXTURE', `/DGUARD_FILE=${hook}`,
       `/DCREATOR_HUB_PREFLIGHT_EXE=${process.execPath}`, `/DFIXTURE_EXE=${file}`,
       path.join(__dirname, 'installer-guard-fixture.nsi')],
     { windowsHide: true, timeout: 30000, encoding: 'utf8' });
     assert.equal(compiled.status, 0, compiled.stderr || compiled.error?.message || compiled.stdout);
-    const child = spawnSync(file, ['/S'], { cwd: folder, windowsHide: true, timeout: 30000 });
+    const child = spawnSync(file, ['/S'], { cwd: folder, windowsHide: true, timeout: 30000,
+      env: { ...process.env, TEMP: temp, TMP: temp } });
     assert.equal(child.status, 11, child.error?.message || 'Expected preflight extraction failure, not guard refusal');
     assert.equal(fs.existsSync(reached), false, 'Nothing can reach installation after extraction fails');
+    assert.deepEqual(fs.readdirSync(temp), [], 'The locked helper must not survive fixture exit');
   } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
     if (fs.existsSync(reached)) fs.unlinkSync(reached);
     if (fs.existsSync(file)) fs.unlinkSync(file);
     fs.rmdirSync(folder);

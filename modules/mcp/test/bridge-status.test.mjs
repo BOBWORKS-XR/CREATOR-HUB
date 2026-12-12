@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -80,6 +82,41 @@ test("get_bridge_status explains how to recover from an unconfigured project", (
   assert.match(result.nextSteps?.[0] ?? "", /restart the MCP client/i);
 });
 
+test("a relative project cannot report a ready bridge", () => {
+  const result = getBridgeStatus(createConfig("relative-project"));
+  assert.equal(result.success, false);
+  assert.match(result.error, /absolute/i);
+});
+
+test("inaccessible bridge paths return a structured non-ready status", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "creator-bridge-access-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const config = createConfig(root);
+  for (const dir of [config.assetsPath, config.mcpStatePath, config.mcpCommandsPath]) await mkdir(dir, { recursive: true });
+  let denied;
+  for (const name of ["lstatSync", "statSync"]) {
+    const original = fs[name];
+    t.mock.method(fs, name, (file, ...args) => {
+      if (file === denied) throw Object.assign(new Error("EACCES fixture"), { code: "EACCES" });
+      return original(file, ...args);
+    });
+  }
+  syncBuiltinESMExports();
+  try {
+    for (denied of [config.assetsPath, config.mcpCommandsPath, config.mcpStatePath, path.join(config.mcpStatePath, "editor-state.json")]) {
+      const status = getBridgeStatus(config);
+      assert.equal(status.success, false);
+      assert.equal(status.ready, false);
+      assert.match(status.error, /EACCES|access/i);
+      assert.equal(status.mcpServerVersion, MCP_VERSION);
+      assert.ok(status.nextSteps?.length);
+    }
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
 test("copied snapshots cannot stand in for an Editor heartbeat or a file command channel", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "creator-heartbeat-"));
   const config = createConfig(root);
@@ -117,19 +154,21 @@ test("get_bridge_status rejects an incompatible live bridge protocol", async () 
     await mkdir(config.mcpStatePath, { recursive: true });
     await mkdir(config.mcpCommandsPath, { recursive: true });
     await writeFile(path.join(config.assetsPath, "Editor", "BanterMCPBridge.cs"), "// test bridge");
-    await writeFile(path.join(config.mcpStatePath, "project-instance.json"), JSON.stringify({
-      bridgeVersion: "future",
-      protocolVersion: 99,
-      minimumProtocolVersion: 99,
-      capabilities: ["named_pipe_commands"],
-      pipeName: "bantworks-unity-123-future",
-      updatedAt: Date.now(),
-    }));
-
-    const result = getBridgeStatus(config);
-    assert.equal(result.ready, false);
-    assert.equal(result.bridge?.protocol.compatible, false);
-    assert.match(result.nextSteps?.[0] ?? "", /update the Unity bridge/i);
+    for (const versions of [
+      { protocolVersion: 99, minimumProtocolVersion: 99 },
+      { protocolVersion: 99, minimumProtocolVersion: 1 },
+      { protocolVersion: 1, minimumProtocolVersion: 99 },
+      { minimumProtocolVersion: 99 },
+    ]) {
+      await writeFile(path.join(config.mcpStatePath, "project-instance.json"), JSON.stringify({
+        bridgeVersion: "future", ...versions, capabilities: ["named_pipe_commands"],
+        pipeName: "bantworks-unity-123-future", updatedAt: Date.now(),
+      }));
+      const result = getBridgeStatus(config);
+      assert.equal(result.ready, false);
+      assert.equal(result.bridge?.protocol.compatible, false);
+      assert.match(result.nextSteps?.[0] ?? "", /update the Unity bridge/i);
+    }
   } finally {
     await rm(projectPath, { recursive: true, force: true });
   }

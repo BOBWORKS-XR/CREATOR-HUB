@@ -37,8 +37,8 @@
         ShowWindow $HWNDPARENT ${SW_SHOW}
         BringToFront
       ${EndIf}
-      MessageBox MB_ICONSTOP|MB_RETRYCANCEL \
-        "Setup could not prepare its temporary safety check.$\r$\n$\r$\nWait a moment and choose Retry, or choose Cancel and try the update again later. Setup will not continue without the check." /SD IDCANCEL IDRETRY +3
+      MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL \
+        "Setup could not prepare the safety check required to continue.$\r$\n$\r$\nWait a moment and choose Retry, or choose Cancel to stop setup." /SD IDCANCEL IDRETRY +3
       SetErrorLevel 11
       Abort
       StrCpy $4 0
@@ -48,6 +48,8 @@
   Pop $4
 !macroend
 
+; Tauri calls this override directly before copying or deleting Hub. Adding
+; PREINSTALL or PREUNINSTALL hooks would repeat it at the same file boundary.
 !macroundef CheckIfAppIsRunning
 !macro CheckIfAppIsRunning executableName productName
   ; Tauri launches /UPDATE immediately before exiting. Allow that exit to
@@ -75,9 +77,13 @@
       ShowWindow $HWNDPARENT ${SW_SHOW}
       BringToFront
     ${EndIf}
+    ${If} $0 == "10"
+      StrCpy $1 "Creator Hub is still running.$\r$\n$\r$\nSave your work and close all Creator Hub windows, including previews, then choose Retry. Other apps can stay open.$\r$\n$\r$\nChoose Cancel to stop setup."
+    ${Else}
+      StrCpy $1 "Setup could not verify that Creator Hub is closed.$\r$\n$\r$\nWait a moment and choose Retry, or choose Cancel to stop setup. Setup cannot continue without this check."
+    ${EndIf}
     ; Retry skips only the cancel exit below and repeats the exact safety check.
-    MessageBox MB_ICONSTOP|MB_RETRYCANCEL \
-      "Creator Hub could not continue the installation.$\r$\n$\r$\nSave your work and close Creator Hub, including preview windows, then choose Retry. Your other apps can stay open.$\r$\n$\r$\nIf Hub is already closed, choose Cancel and reopen your installed Hub. No app data is removed by this check." /SD IDCANCEL IDRETRY +3
+    MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "$1" /SD IDCANCEL IDRETRY +3
     SetErrorLevel 10
     Abort
   ${EndIf}
@@ -96,10 +102,3 @@ Function CreatorHubEarlyPreflight
   Pop $1
   Pop $0
 FunctionEnd
-
-!macro NSIS_HOOK_PREINSTALL
-  !insertmacro CheckIfAppIsRunning "creator-hub.exe" "Creator Hub"
-!macroend
-!macro NSIS_HOOK_PREUNINSTALL
-  !insertmacro CheckIfAppIsRunning "creator-hub.exe" "Creator Hub"
-!macroend

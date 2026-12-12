@@ -1,6 +1,6 @@
 import { controller, node, lines, text, confirm } from './common.js';
 import { capabilityView } from './capability-profiles.js';
-import { recalledProductReview, rememberProductReview } from './product-review.js';
+import { productReviewFingerprint, recalledProductReview, rememberProductReview } from './product-review.js';
 import { bundledServerPath, sameSettingsExceptServer } from './runtime-repair.js';
 import { connectionStep, liveCheck, projectPathWarning } from './connection-assistance.js';
 
@@ -92,6 +92,7 @@ export function mount(root, api) {
   let productReport = null;
   let productIssue = false;
   let productReviewed = false;
+  let declinedReviewFingerprint = null;
   let feedbackProject = null;
   let feedbackRequest = 0;
   let connectionRequest = 0;
@@ -123,13 +124,58 @@ export function mount(root, api) {
   const scopedClaude = p => ['present', 'unreadable'].includes(p?.claudeProjectEntry);
   const selectedClients = () => clients.filter(([id]) => clientUi.get(id).checkbox.checked && !(id === 'claude' && scopedClaude(onboarding?.project)));
   const checkedClient = state => !!state && !state.issue && state.supported === true && typeof state.configured === 'boolean';
-  const run = async (action, label) => { const result = await page.run(action, label); controls(); return result; };
+  let savedReview = null;
+  async function checkSavedReview() {
+    if (!savedReview || disposed) return;
+    const { before, after } = savedReview;
+    try {
+      const current = await page.call('product_settings_status');
+      const proof = productReviewFingerprint(after);
+      if (productReviewed && before === productReport && proof
+        && proof === productReviewFingerprint(current) && recalledProductReview(before, localStorage)
+        && after.status === 'conflict' && after.currentPath === before.currentPath
+        && after.legacyPath === before.legacyPath && after.backups.at(-1) === before.backups.at(-1)) {
+        rememberProductReview(current, localStorage);
+      }
+      if (renderProductSettings(current)) $('status').textContent = 'Review saved settings';
+    } catch (reason) {
+      productError(reason);
+      throw reason;
+    }
+  }
+  const run = async (action, label) => {
+    const result = await page.run(async () => {
+      savedReview = null;
+      await action();
+    }, label, checkSavedReview);
+    controls(); return result;
+  };
   function requireReload(reason) {
     invalidateConnection(); page.lock(true); $('retry').hidden = false;
     throw new Error(`${text(reason)} Earlier steps may remain. Check connection again to reload saved settings before another change.`);
   }
   async function saveConfig(next) {
-    try { await page.call('save_config', { config: next }); }
+    const before = productReport;
+    const fields = { config: next };
+    if (productReviewed) {
+      try {
+        if (recalledProductReview(before, localStorage)) {
+          fields.reviewedBackups = before.backups;
+          // The optional review must fit within the existing native argument limit.
+          if (new TextEncoder().encode(JSON.stringify(fields)).length > 60_000) delete fields.reviewedBackups;
+        }
+      } catch {
+        // A missing or unreadable receipt means a fresh review on the next visit.
+        delete fields.reviewedBackups;
+      }
+    }
+    try {
+      const after = await page.call('save_config', fields);
+      if (productReviewed && ['legacy-only', 'conflict'].includes(before?.status)) {
+        savedReview = { before, after: fields.reviewedBackups ? after : null };
+        $('product-status').textContent = 'Changes saved. Check your saved setup if this step is interrupted.';
+      }
+    }
     catch (reason) { requireReload(reason); }
     config = next;
   }
@@ -270,7 +316,7 @@ export function mount(root, api) {
       const projectEntry = id === 'claude' ? p?.claudeProjectEntry : null;
       const scopeStatus = id === 'claude'
         ? (state?.configured ? 'Configured for your user' : projectEntry === 'present'
-          ? (['shared', 'direct'].includes(p.claudeProjectRoute) ? 'No second setup needed' : 'Check in Claude Code') : 'No user-level setup found')
+          ? (p.claudeProjectRoute === 'direct' ? 'No second setup needed' : 'Check in Claude Code') : 'No user-level setup found')
         : (state?.configured ? 'Configured' : 'Not configured');
       const projectNote = projectEntry === 'present'
         ? (p.claudeProjectRoute === 'shared' ? "Project uses Hub's shared connection"
@@ -648,12 +694,43 @@ export function mount(root, api) {
   page.on($('assist-action'), 'click', () => assist(false));
   page.on($('assist-relink'), 'click', () => assist(true));
   page.on($('retry'), 'click', () => { if (!page.busy()) void api.retry('mcp'); });
-  page.on($('product-check'), 'click', () => run(inspectProductSettings, 'Inspecting saved settings'));
+  page.on($('product-check'), 'click', async () => {
+    if (page.busy()) return;
+    const locked = $('controls').disabled;
+    let report;
+    let reloaded = false;
+    const checked = await run(async () => {
+      if (!locked) return inspectProductSettings();
+      // A declined repeat review can only restore the exact previously approved setup.
+      report = await page.call('product_settings_status');
+      if (!declinedReviewFingerprint || productReviewFingerprint(report) !== declinedReviewFingerprint
+        || !recalledProductReview(report, localStorage)) return;
+      $('product-status').textContent = 'Reloading your saved setup...';
+      await reload();
+      page.lock(true); // Keep the form locked through native workflow release.
+      report = await page.call('product_settings_status');
+      reloaded = productReviewFingerprint(report) === declinedReviewFingerprint;
+    }, 'Inspecting saved settings');
+    if (!checked) return productError(page.errorMessage());
+    if (locked) {
+      try {
+        productReviewed = false;
+        if (!renderProductSettings(report, reloaded)) {
+          if (!reloaded) throw new Error('Review your saved settings before continuing.');
+          declinedReviewFingerprint = null;
+          page.lock(false);
+        }
+      } catch (reason) { productError(reason); }
+    }
+    if ($('controls').disabled) $('status').textContent = 'Review saved settings';
+  });
   page.on($('product-later'), 'click', () => { if (!page.busy()) api.openHome(); });
   async function reviewProductSettings() {
     if (page.busy()) return;
     const wasReady = page.initialized && !$('controls').disabled && !productIssue;
     const wasReviewed = productReviewed;
+    const previousReview = wasReady && wasReviewed ? productReviewFingerprint(productReport) : null;
+    declinedReviewFingerprint = null;
     let keepReady = false;
     productReviewed = false;
     page.lock(true);
@@ -674,6 +751,10 @@ export function mount(root, api) {
       await reload();
     }, 'Reviewing saved settings');
     if (!reviewed) productError(page.errorMessage());
+    if (reviewed && productReport?.approved === false && !keepReady) {
+      if (previousReview && previousReview === productReviewFingerprint(productReport)) declinedReviewFingerprint = previousReview;
+      $('status').textContent = 'Review saved settings';
+    }
     if (reviewed && keepReady) {
       productReviewed = wasReviewed; productIssue = false; productVisibility(); page.lock(false);
     }
@@ -692,9 +773,7 @@ export function mount(root, api) {
   }
   page.on($('product-review'), 'click', reviewProductSettings);
   page.on($('product-review-advanced'), 'click', reviewProductSettings);
-  page.on($('repair-runtime'), 'click', async () => {
-    let changed = false;
-    const repaired = await run(async () => {
+  page.on($('repair-runtime'), 'click', () => run(async () => {
       const server = bundledServerPath(onboarding);
       if (!server || !config) throw new Error('Hub could not verify its bundled runtime. Your saved setup was kept.');
       if (!await confirm(page, { title: 'Use Hub MCP runtime?', detail: 'Only the saved MCP server location will change. Hub keeps a backup, your projects and preferences stay the same, and the older settings copy is not changed. AI-client connections and Unity files are not changed.', accept: 'Use Hub runtime' })) return;
@@ -715,12 +794,9 @@ export function mount(root, api) {
         requireReload('The saved runtime location could not be confirmed.');
       }
       config = after;
-      changed = true;
       await reload();
       $('setup-result').textContent = "Hub's MCP choice is saved. Your AI apps still use their existing connections.";
-    }, 'Updating MCP runtime location');
-    if (repaired && changed && !page.needsRestart() && ['legacy-only', 'conflict'].includes(productReport?.status)) await reviewProductSettings();
-  });
+  }, 'Updating MCP runtime location'));
   page.on($('discovered'), 'change', () => { if ($('discovered').value) { $('project').value = $('discovered').value; void run(check, 'Checking project'); } });
   page.on($('browse'), 'click', () => run(async () => { const path = await page.call('pick_project_folder'); if (path) { $('project').value = path; await check(); } }, 'Choosing project'));
   page.on($('add'), 'click', () => run(async () => {
@@ -768,7 +844,14 @@ export function mount(root, api) {
       configureOpencode: clientUi.get('opencode').checkbox.checked, toolGroups: config.tool_groups || 'core', enableCustomScripts: config.enable_custom_scripts === true,
       configureUnityCli: cliTouched || config.unity_cli_enabled === true ? $('cli').checked : null,
       unityCliConsent: $('cli').checked ? cliConsent : null,
-    }); } catch (reason) { requireReload(reason); }
+    }); } catch (reason) {
+      // Only this exact native rejection precedes route activation and setup dispatch.
+      if (reason === 'Managed MCP routing was declined. Existing connections were not changed.') {
+        $('setup-result').textContent = 'Setup did not start because managed routing was declined. Your existing connections were kept.';
+        return;
+      }
+      requireReload(reason);
+    }
     if (typeof result?.channel?.unity_project_path !== 'string' || !result.channel.unity_project_path.trim()) requireReload('Setup returned no confirmed project path.');
     $('project').value = result.channel.unity_project_path;
     cliTouched = false; await reload();
@@ -869,8 +952,16 @@ export function mount(root, api) {
   page.on($('guide-help'), 'click', () => { $('guide-dialog').close(); document.querySelector('#context-help-dialog').showModal(); });
   page.on($('guide-skip'), 'click', async () => {
     $('guide-error').hidden = true;
-    const remembered = config?.connection_guide_version === 1 && !$('controls').disabled;
-    const saved = remembered || await run(async () => { const next = { ...config, connection_guide_version: 1 }; await page.call('save_config', { config: next }); config = next; }, 'Saving guide preference');
+    const recheck = $('controls').disabled;
+    const remembered = config?.connection_guide_version === 1 && !recheck;
+    const saved = remembered || await run(async () => {
+      if (recheck) {
+        if (await inspectProductSettings()) throw new Error('Review your saved setup before continuing.');
+        await reload();
+        if (config.connection_guide_version === 1) return;
+      }
+      await saveConfig({ ...config, connection_guide_version: 1 });
+    }, 'Saving guide preference');
     if (saved) { $('guide-dialog').close(); $('connection-heading').focus(); }
     else localError('guide-error', page.needsRestart()
       ? 'Close and reopen Hub before continuing. Earlier completed changes are kept.'

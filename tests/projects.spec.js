@@ -76,7 +76,8 @@ for (const width of [320, 940]) test(`missing Unity offers only the fixed Hub la
   await page.getByRole('button', { name: 'Open Creator Forest', exact: true }).click();
   const hub = page.getByRole('button', { name: 'Open Unity Hub', exact: true });
   await expect(hub).toBeVisible();
-  await expect(page.locator('#project-status')).toContainText('Unity 6000.3.21f1 is needed');
+  await expect(page.locator('#project-status')).toContainText('could not find Unity 6000.3.21f1');
+  await expect(page.locator('#project-status')).not.toContainText('Install this version');
   expect(await page.evaluate(() => calls.filter(c => c.command === 'feature_call'))).toEqual([]);
   await expect(page.locator('#project-status-detail')).toBeHidden();
   await page.locator('#project-details summary').click();
@@ -92,7 +93,7 @@ for (const width of [320, 940]) test(`missing Unity offers only the fixed Hub la
   ]);
   await page.evaluate(() => window.finishHub());
   await expect(hub).toBeEnabled();
-  await expect(page.locator('#project-status')).toContainText('Install Unity 6000.3.21f1');
+  await expect(page.locator('#project-status')).toContainText('Check Installs for Unity 6000.3.21f1');
   expect(await page.evaluate(() => calls.filter(c => c.command === 'open_unity_project').length)).toBe(1);
   expect(await page.evaluate(() => calls.some(c => /install|create_project|run_existing_project/.test(c.command)))).toBe(false);
 });
@@ -115,9 +116,14 @@ test('unrelated open failures do not offer Hub launch and launch errors preserve
   expect(await page.evaluate(() => window.injected)).toBeUndefined();
 });
 
-test('a changed registry response offers manual Unity Hub opening without an install or upgrade', async ({ page }) => {
+for (const failure of [
+  'Unity registry returned invalid JSON.',
+  'Helper download failed: connection could not be established',
+  'Unity CLI download failed integrity verification. Nothing was executed.',
+  'An existing Unity helper could not be verified. It was not replaced or executed.',
+]) test(`Editor lookup failure offers manual Hub opening only: ${failure}`, async ({ page }) => {
   await load(page, { integrated: true });
-  await page.evaluate(() => { window.failure = 'Unity registry returned invalid JSON.'; });
+  await page.evaluate(failure => { window.failure = failure; }, failure);
   await page.getByRole('button', { name: 'Open Creator Forest', exact: true }).click();
   await expect(page.locator('#project-status')).toHaveText('Could not find the Editor for this project. Try opening the project in Unity Hub.');
   expect(await page.evaluate(() => calls.filter(c => c.command === 'feature_call'))).toEqual([]);

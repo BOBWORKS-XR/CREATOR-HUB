@@ -5,13 +5,12 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { blobHash, sha256 } from './sync-creator-docs.mjs';
 
-const repository = 'SideQuestVR/BanterSDK';
+const repository = 'SideQuestVR/CreatorSDK';
 const reviewedLicenseSha256 = '13a77431376172fc19640b667dd2b1c689e5a013ebf5fa8fa93f58f9c5b66504';
 const portMethods = new Set(['ControlInput', 'ControlOutput', 'ValueInput', 'ValueOutput']);
-const unityRoots = {
-  Unit: ['Unity.VisualScripting.Unit'],
-  EventUnit: ['Unity.VisualScripting.EventUnit'],
+const unityEventChains = {
   TriggerEventUnit: ['Unity.VisualScripting.TriggerEventUnit', 'Unity.VisualScripting.GameObjectEventUnit<Collider>', 'Unity.VisualScripting.EventUnit<Collider>', 'Unity.VisualScripting.Unit'],
+  'GameObjectEventUnit<BSPointerHit>': ['Unity.VisualScripting.GameObjectEventUnit<BSPointerHit>', 'Unity.VisualScripting.EventUnit<BSPointerHit>', 'Unity.VisualScripting.Unit'],
 };
 const rootTypeReference = 'https://docs.unity3d.com/Packages/com.unity.visualscripting@1.9/api/Unity.VisualScripting.TriggerEventUnit.html';
 
@@ -214,11 +213,11 @@ export function extractCreatorUnits(inputs) {
     const parent = byName.get(base.includes('.') ? base : `${item.fullType.slice(0, item.fullType.lastIndexOf('.'))}.${base}`);
     const chain = parent && ancestry(parent, seen);
     if (parent) return chain ? [parent.fullType, ...chain] : undefined;
+    if (!base.startsWith('Unity.VisualScripting.') && (!item.unityUsing || item.aliases.includes(base))) return undefined;
     const root = base.replace(/^Unity\.VisualScripting\./, '');
-    if (Object.hasOwn(unityRoots, root) && (base.startsWith('Unity.VisualScripting.') || (item.unityUsing && !item.aliases.includes(root)))) {
-      return root === 'TriggerEventUnit' ? unityRoots[root] : [item.baseType, 'Unity.VisualScripting.Unit'];
-    }
-    return undefined;
+    if (root === 'Unit' || root === 'EventUnit') return [item.baseType, 'Unity.VisualScripting.Unit'];
+    const eventType = item.baseType.replace(/^Unity\.VisualScripting\./, '');
+    return Object.hasOwn(unityEventChains, eventType) ? unityEventChains[eventType] : undefined;
   };
   const nodes = [], excludedClasses = [];
   for (const item of classes) {

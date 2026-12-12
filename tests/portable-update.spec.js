@@ -51,6 +51,7 @@ async function load(page, { recovery = false, preview = false, previewSupported,
     localStorage.setItem('creator-usage-terms.hub', JSON.stringify({ policyVersion: '2026-09-28-v1', acceptedAt: '2026-09-28T00:00:00.000Z' }));
     if (localStorage.getItem('creator-hub.preview') === null) localStorage.setItem('creator-hub.preview', String(preview));
     Object.defineProperty(navigator, 'platform', { value: platform });
+    Object.defineProperty(navigator, 'userAgentData', { value: { platform } });
     window.__CREATOR_HUB_FEATURE_PROTOCOL__ = 1;
     window.__CREATOR_HUB_PREFERENCES_PROTOCOL__ = 1;
     if (recovery) {

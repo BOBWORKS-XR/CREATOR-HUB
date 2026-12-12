@@ -143,6 +143,9 @@ fn backup_path(path: &Path, bytes: &[u8]) -> PathBuf {
         ))
 }
 fn transactions(paths: &Paths) -> Result<Vec<recovery::Report>, String> {
+    // Match the bounded client recovery scan. Only unfinished transactions
+    // consume the review budget; every completed record is still verified.
+    const MAX_PENDING: usize = 32;
     storage::reject_links(&paths.journal)?;
     let entries = match fs::read_dir(&paths.journal) {
         Ok(entries) => entries,
@@ -150,6 +153,7 @@ fn transactions(paths: &Paths) -> Result<Vec<recovery::Report>, String> {
         Err(_) => return Err("Cannot inspect product settings recovery evidence.".into()),
     };
     let mut result = Vec::new();
+    let mut pending = 0;
     for entry in entries {
         let path = entry
             .map_err(|_| "Cannot inspect product settings receipt.")?
@@ -157,14 +161,21 @@ fn transactions(paths: &Paths) -> Result<Vec<recovery::Report>, String> {
         if path.file_name().is_some_and(|name| name == "hub.lock") {
             continue;
         }
-        if result.len() >= 32 {
-            return Err("Too many product settings journals; inspect manually.".into());
+        if result.len() >= recovery::MAX_PRODUCT_HISTORY {
+            return Err("Hub cannot check all saved settings records. Keep the backups for review.".into());
         }
         // A journal cannot select destinations: both established stores are independently derived.
-        result.push(recovery::Transaction::inspect_retained_allowlisted(
+        let report = recovery::Transaction::inspect_retained_allowlisted(
             &path,
             &[paths.current.clone(), paths.legacy.clone()],
-        )?);
+        )?;
+        if !report.historical_completed {
+            pending += 1;
+            if pending > MAX_PENDING {
+                return Err("Too many unfinished settings changes. Keep the backups for review.".into());
+            }
+        }
+        result.push(report);
     }
     Ok(result)
 }
@@ -278,7 +289,7 @@ fn finish_server_review(
         });
     }
     preserve(paths, before)?;
-    let transaction = recovery::Transaction::prepare(
+    let transaction = recovery::Transaction::prepare_with_history_limit(
         &paths.journal,
         review
             .writes
@@ -292,6 +303,7 @@ fn finish_server_review(
                 )
             })
             .collect(),
+        Some(recovery::MAX_PRODUCT_HISTORY),
     )?;
     if !transaction.resume(|_| true)?.completed {
         return Err("Server-path migration needs recovery review. Old apps were kept.".into());
@@ -830,7 +842,7 @@ pub(crate) fn commit_document(
         return crate::atomic_write(path, after);
     }
     require_writable()?;
-    commit_document_at(label, path, before, after.as_bytes())
+    commit_document_at(label, path, before, after.as_bytes(), None)
 }
 
 fn commit_document_at(
@@ -838,6 +850,7 @@ fn commit_document_at(
     path: &Path,
     before: Option<&[u8]>,
     after: &[u8],
+    history_limit: Option<usize>,
 ) -> Result<(), String> {
     if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
         return Err("Settings publication requires an absolute, unambiguous path.".into());
@@ -853,9 +866,10 @@ fn commit_document_at(
     }
     let parent = path.parent().ok_or("Settings have no parent folder.")?;
     if let Some(before) = before {
-        let transaction = recovery::Transaction::prepare(
+        let transaction = recovery::Transaction::prepare_with_history_limit(
             &parent.join(".creator-hub-product-settings"),
             vec![recovery::ReviewedWrite::new(label, path, before, after)],
+            history_limit,
         )?;
         let report = transaction.resume(|_| true)?;
         if !report.completed {
@@ -895,7 +909,7 @@ pub(crate) fn commit_document_fixture(
     before: Option<&[u8]>,
     after: &str,
 ) -> Result<(), String> {
-    commit_document_at(label, path, before, after.as_bytes())
+    commit_document_at(label, path, before, after.as_bytes(), None)
 }
 
 fn save_snapshot(paths: &Paths, loaded: &Snapshot, after: &[u8]) -> Result<Snapshot, String> {
@@ -935,6 +949,7 @@ fn save_snapshot(paths: &Paths, loaded: &Snapshot, after: &[u8]) -> Result<Snaps
         &paths.current,
         loaded.current.as_deref(),
         after,
+        Some(recovery::MAX_PRODUCT_HISTORY),
     )?;
     let fresh = snapshot(paths)?;
     if fresh.current.as_deref() != Some(after) {
@@ -942,9 +957,54 @@ fn save_snapshot(paths: &Paths, loaded: &Snapshot, after: &[u8]) -> Result<Snaps
     }
     Ok(fresh)
 }
-pub(super) fn save(config: crate::LauncherConfig) -> Result<(), String> {
+
+// Only carry a completed review across this exact form save. Caller-supplied paths
+// are comparisons only: reads and writes always use the known product stores.
+fn review_after_save(
+    paths: &Paths,
+    before: &Snapshot,
+    after: &[u8],
+    approved: &[PathBuf],
+) -> Result<Report, String> {
+    let saved = inventory(paths)?;
+    let legacy = saved.legacy.as_deref().ok_or("No older settings.")?;
+    let mut previous = Vec::new();
+    if let Some(current) = &before.current {
+        let backup = backup_path(&paths.current, current);
+        if storage::read_bytes(&backup)?.as_deref() != Some(current.as_slice()) {
+            return Err("Previous settings backup changed.".into());
+        }
+        previous.push(backup);
+    } else if before.legacy.as_deref() != Some(legacy) {
+        return Err("Older settings changed.".into());
+    }
+    let legacy_backup = backup_path(&paths.legacy, legacy);
+    previous.push(legacy_backup.clone());
+    if approved != previous || saved.current.as_deref() != Some(after)
+        || transactions(paths)?.iter().any(|entry| !entry.historical_completed)
+    {
+        return Err("Saved setup needs review.".into());
+    }
+    if storage::read_bytes(&legacy_backup)?.as_deref() != Some(legacy) {
+        return Err("Older settings backup changed.".into());
+    }
+    let current_backup = storage::retain_image(&paths.current, after)?;
+    let report = inspect_paths(paths)?;
+    if report.status != Status::Conflict
+        || report.backups != [current_backup, legacy_backup]
+        || report.recovery.iter().any(|entry| !entry.historical_completed)
+    {
+        return Err("Saved setup needs review.".into());
+    }
+    Ok(report)
+}
+
+pub(super) fn save(
+    config: crate::LauncherConfig,
+    reviewed_backups: Option<&[PathBuf]>,
+) -> Result<Option<Report>, String> {
     if !crate::integration_context::protected_writers() {
-        return crate::save_config(config);
+        return crate::save_config(config).map(|_| None);
     }
     require_writable()?;
     let after = encoded_config(config)?;
@@ -956,8 +1016,14 @@ pub(super) fn save(config: crate::LauncherConfig) -> Result<(), String> {
     let before = loaded
         .as_ref()
         .ok_or("Load MCP settings before saving; no unreviewed overwrite is allowed.")?;
-    *loaded = Some(save_snapshot(&paths, before, &after)?);
-    crate::managed_settings_path::refresh_existing(&paths.current)
+    let saved = save_snapshot(&paths, before, &after)?;
+    let previous = loaded.replace(saved);
+    crate::managed_settings_path::refresh_existing(&paths.current)?;
+    // Saving succeeded even when proof is unavailable. Leave the normal review
+    // in place instead of implying a retry is necessary for the preference.
+    Ok(reviewed_backups.zip(previous).and_then(|(backups, before)| {
+        review_after_save(&paths, &before, &after, backups).ok()
+    }))
 }
 
 pub(super) fn native_review(app: &tauri::AppHandle, base: &Path) -> Result<Report, String> {
@@ -1024,6 +1090,9 @@ fn review_with_refresh(
             any_declined |= !approved;
             approved
         })?;
+        if any_declined {
+            break;
+        }
     }
     if reviewed_recovery {
         if any_approved && !any_declined {

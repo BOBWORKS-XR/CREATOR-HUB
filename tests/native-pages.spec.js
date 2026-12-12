@@ -7,6 +7,7 @@ async function open(page, options = {}) {
   await page.addInitScript(options => {
     localStorage.setItem('creator-usage-terms.hub', JSON.stringify({ policyVersion: '2026-09-28-v1', acceptedAt: '2026-09-28T00:00:00Z' }));
     window.__CREATOR_HUB_FEATURE_PROTOCOL__ = 1;
+    if (options.slowWindowsCheck || options.holdWindowsDownload) Object.defineProperty(navigator, 'userAgentData', { value: { platform: 'Windows' } });
     window.__actualShellTest = options.shell === true;
     window.calls = []; window.events = {}; window.pending = {}; window.pendingReject = {};
     window.failNext = options.fail || null;
@@ -52,6 +53,22 @@ async function open(page, options = {}) {
         }
         if (command === 'feature_select') return;
         if (command === 'app_inventory') return { supported: true, apps: ['mcp', 'setup'].map(app => ({ app, builtIn: true, installed: true, trusted: true, hostedCompatible: true, hostedPreview: 'writable', installedVersion: app === 'mcp' ? '2.7.7' : '0.3.7' })) };
+        if (options.slowWindowsCheck && command === 'hub_update_status' && args.online && !window.finishCheck) {
+          return new Promise((resolve, reject) => { window.finishCheck = error => error ? reject(error) : resolve({
+            currentVersion: '0.1.14', availableVersion: '0.1.15', downloaded: false,
+          }); });
+        }
+        if (options.holdWindowsDownload) {
+          if (command === 'open_unity_project') return new Promise(resolve => {
+            window.finishProjectOpen = () => resolve('Opened project');
+          });
+          if (command === 'hub_update_status' && window.offerDownload) return { currentVersion: '0.1.14', availableVersion: '0.1.15', downloaded: false };
+          if (command === 'download_hub_update') return new Promise((_resolve, reject) => {
+            window.stopDownload = () => reject('Download cancelled.');
+            window.events['app-progress']({ payload: { message: 'Downloading Creator Hub', received: 10, total: 25, cancellable: true } });
+          });
+          if (command === 'cancel_download') return window.stopDownload();
+        }
         if (command === 'hub_update_status') return { currentVersion: '0.1.14', availableVersion: null, downloaded: false };
         if (command === 'get_launch_request') return { view: 'hub', revision: 0 };
         if (command === 'project_inventory') return { projects: options.homeProjects ? window.savedConfig.channels.map(channel => ({
@@ -269,6 +286,71 @@ test('Home waits for an in-flight MCP selection to finish before refreshing its 
   await page.evaluate(() => { window.hold = null; pending.save_config(); });
   await expect(page.locator('.project-row[data-mcp-selected="true"]')).toContainText('Second project');
   expect(await page.evaluate(() => calls.filter(call => call.command === 'project_inventory').length)).toBe(2);
+});
+
+for (const feature of ['mcp', 'setup']) test(`Windows opens ${feature} during slow release discovery without starting an update over it`, async ({ page }) => {
+  await open(page, { shell: true, slowWindowsCheck: true });
+  await page.waitForFunction(() => typeof window.finishCheck === 'function');
+  await selectSuiteView(page, feature);
+  const control = field(page, feature, feature === 'setup' ? 'create' : 'setup');
+  await expect(control).toBeEnabled();
+  await expect(page.locator('#hub-update-button')).toBeDisabled();
+  await page.evaluate(() => window.finishCheck());
+  await expect(page.locator('#hub-update-status')).toContainText('0.1.15');
+  await expect(control).toBeEnabled();
+  expect(await page.evaluate(() => calls.filter(({ command }) =>
+    ['download_hub_update', 'install_hub_update', 'install_app'].includes(command)))).toEqual([]);
+});
+
+for (const feature of ['setup', 'mcp']) test(`Windows update download pauses previously opened ${feature} and project actions until Cancel`, async ({ page }) => {
+  await open(page, { shell: true, homeProjects: true, holdWindowsDownload: true });
+  const check = page.locator('#check-updates');
+  await expect(check).toBeEnabled();
+  await selectSuiteView(page, feature);
+  const entry = field(page, feature, feature === 'setup' ? 'name' : 'project');
+  const value = feature === 'setup' ? 'Unsaved name' : '/projects/Unsaved';
+  await entry.fill(value);
+  await selectSuiteView(page, 'hub');
+  await page.evaluate(() => { window.offerDownload = true; });
+  await check.click();
+  const cancel = page.locator('#cancel-download');
+  await expect(cancel).toBeVisible();
+  await expect(page.locator('.project-open')).toBeDisabled({ timeout: 1500 });
+  await expect(page.locator('#add-project')).toBeDisabled();
+  await page.locator('#project-search').fill('creator');
+  await expect(page.locator('.project-open')).toBeDisabled();
+  await selectSuiteView(page, feature);
+  await expect(entry).not.toBeVisible();
+  await expect(page.locator('#update-tool-wait')).toContainText('cancel');
+  await expect(cancel).toBeInViewport();
+  await cancel.click();
+  await expect(page.locator('#update-tool-wait')).toBeHidden();
+  await expect(entry).toBeEditable();
+  await expect(entry).toHaveValue(value);
+  await selectSuiteView(page, 'hub');
+  await expect(page.locator('.project-open')).toBeEnabled();
+  await expect(page.locator('#add-project')).toBeEnabled();
+  expect(await page.evaluate(() => calls.filter(({ command, args }) =>
+    ['open_unity_project', 'install_hub_update'].includes(command) || ['one_click_setup', 'save_config', 'create_project'].includes(args?.command)))).toEqual([]);
+});
+
+test('Windows defers a delayed release check behind project work and allows one manual recheck', async ({ page }) => {
+  await open(page, { shell: true, homeProjects: true, slowWindowsCheck: true, holdWindowsDownload: true });
+  await page.waitForFunction(() => window.finishCheck);
+  await page.locator('.project-open').click();
+  await page.waitForFunction(() => window.finishProjectOpen);
+  await page.evaluate(() => window.finishCheck('Another Hub operation is already running.'));
+  await expect(page.locator('#hub-update-status')).toContainText('paused', { timeout: 1500 });
+  await expect(page.locator('#hub-update-warning')).toBeHidden();
+  await expect(page.locator('#check-updates')).toBeDisabled();
+  await expect(page.locator('#hub-update-button')).toBeDisabled();
+  await page.evaluate(() => window.finishProjectOpen());
+  await expect(page.locator('#check-updates')).toBeEnabled();
+  await page.locator('#check-updates').click();
+  await expect(page.locator('#hub-update-status')).toContainText('No newer update');
+  await expect(page.locator('#project-status')).toContainText('Opened project');
+  expect(await page.evaluate(() => calls.filter(({ command }) =>
+    ['download_hub_update', 'install_hub_update', 'open_unity_project'].includes(command)).map(c => c.command))).toEqual(['open_unity_project']);
 });
 
 test('actual Root navigation opens Setup and MCP as pages without hosted startup or frame authority', async ({ page }) => {

@@ -57,8 +57,7 @@ mod settings_profiles {
             plan.stores[index] = stores::Snapshot::inspect(kind, base).unwrap();
         }
         plan.report.stage = "review";
-        plan.report.settings_import_available =
-            settings_import_available(&plan.stores, plan.report.stage, plan.retry_allowed);
+        plan.report.settings_import_available = settings_import_available(plan);
     }
 
     fn files_at(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -121,8 +120,7 @@ mod settings_profiles {
         fresh.report.stage = "review";
         fresh.report.required = false;
         fresh.report.review_key = Some("a".repeat(64));
-        fresh.report.settings_import_available =
-            settings_import_available(&fresh.stores, "review", true);
+        fresh.report.settings_import_available = settings_import_available(&fresh);
         restore_settings_import_recovery(&mut fresh, base).unwrap();
         fresh
     }
@@ -294,7 +292,7 @@ mod settings_profiles {
             .unwrap();
         assert!(
             body.find("SettingsImportRecovery::Unconfirmed").unwrap()
-                < body.find("Transaction::prepare(").unwrap()
+                < body.find("Transaction::prepare_with_history_limit(").unwrap()
         );
         assert!(source.contains("restore_settings_import_recovery(&mut plan, &base)?;"));
         assert!(source.contains(
@@ -512,7 +510,7 @@ mod settings_profiles {
                 (
                     settings_conflict(&plan),
                     settings_need_review(&plan.stores),
-                    settings_import_available(&plan.stores, "review", true),
+                    settings_import_available(&plan),
                     settings_use_verified_runtime(&plan.stores, &server),
                 ),
                 (false, false, false, true)
@@ -547,7 +545,7 @@ mod settings_profiles {
             let before = files_at(temp.path());
             assert!(settings_conflict(&plan));
             assert!(settings_need_review(&plan.stores));
-            assert!(settings_import_available(&plan.stores, "review", true));
+            assert!(settings_import_available(&plan));
             assert_eq!(files_at(temp.path()), before);
         }
         for invalid in [
@@ -622,7 +620,7 @@ mod settings_profiles {
         fresh.stores[2] =
             stores::Snapshot::inspect(stores::Store::McpHostedOutcomes, &base).unwrap();
         assert!(settings_need_review(&fresh.stores));
-        assert!(!settings_import_available(&fresh.stores, "review", true));
+        assert!(!settings_import_available(&fresh));
     }
 
     #[test]
@@ -654,8 +652,8 @@ mod settings_profiles {
                             .into_bytes()
                         })
                         .collect();
-                    install_profiles(&base, &mut plan, [Some(&profiles[0]), Some(&profiles[1])]);
                     plan.report.required = false;
+                    install_profiles(&base, &mut plan, [Some(&profiles[0]), Some(&profiles[1])]);
                     assert!(plan.report.settings_import_available);
                     let before = files_at(temp.path());
                     match merge_project_settings(&profiles[0], &profiles[1]) {
@@ -729,37 +727,221 @@ mod settings_profiles {
     }
 
     #[test]
-    fn settings_only_availability_is_independent_of_completed_migration_and_never_grants_cleanup() {
-        let (_temp, base, mut plan) = conflicting_plan();
+    fn completed_review_does_not_offer_an_empty_import_after_current_settings_change() {
+        let (temp, base, mut plan) = fixture_plan();
+        let mut original = config_with(vec![
+            project("first", &base.local_data.join("first")),
+            project("second", &base.local_data.join("second")),
+        ]);
+        original["active_channel_id"] = json!("first");
+        let legacy = serde_json::to_vec(&original).unwrap();
+        install_profiles(&base, &mut plan, [Some(&legacy), Some(&legacy)]);
+        retain_fixture(&mut plan);
         let review = base.config.join("review.json");
         save_review_at(&review, &plan.stores).unwrap();
+
+        for field in ["auto_start", "active_channel_id", "channels"] {
+            let mut current = original.clone();
+            match field {
+                "auto_start" => current[field] = json!(true),
+                "active_channel_id" => current[field] = json!("second"),
+                _ => current[field].as_array_mut().unwrap().push(project(
+                    "extra",
+                    &base.local_data.join("extra"),
+                )),
+            }
+            let bytes = serde_json::to_vec_pretty(&current).unwrap();
+            fs::write(stores::Store::McpCurrent.path(&base).unwrap(), &bytes).unwrap();
+            let before = files_at(temp.path());
+            let fresh = restarted_profile(&base);
+            let reviewed = reviewed_snapshots_at(&review, &fresh.stores).unwrap();
+            assert!(!migration_required(0, 2, reviewed, false));
+            assert!(settings_conflict(&fresh));
+            assert!(can_retain(&fresh).is_err());
+            assert_eq!(merge_project_settings(&bytes, &legacy).unwrap().added, 0);
+            assert!(!fresh.report.settings_import_available, "{field}");
+            assert_eq!(files_at(temp.path()), before);
+            assert!(!journal(&base).exists());
+        }
+    }
+
+    #[test]
+    fn kept_projects_import_only_new_folders_without_resuming_the_move() {
+        let (temp, base, mut plan, batch, receipt, record) = interrupted_fixture();
+        let skipped = base.local_data.join("Skipped");
+        let existing = project("selected", &base.local_data.join("Selected"));
+        let removed = project("removed", &base.local_data.join("Removed"));
+        let original = serde_json::to_vec(&config_with(vec![existing.clone(), removed.clone()])).unwrap();
+        let earlier = serde_json::to_vec(&config_with(vec![project("old", &skipped)])).unwrap();
+        install_profiles(&base, &mut plan, [Some(&original), Some(&earlier)]);
+        retain_current_setup(&plan, &batch, &record, &receipt, || Ok(())).unwrap();
+        let decision = fs::read(&receipt).unwrap();
+        let mut current = config_with(vec![existing.clone()]);
+        current["active_channel_id"] = json!("selected");
+        current["futurePreference"] = json!({"unchanged": 7});
+        let before = serde_json::to_vec(&current).unwrap();
+        let late = project("selected", &base.local_data.join("New"));
+        let mut old = config_with(vec![project("other-id", &skipped.join(".")), removed]);
+        let skipped_only = serde_json::to_vec(&old).unwrap();
+        install_profiles(&base, &mut plan, [Some(&before), Some(&skipped_only)]);
+        review_kept_projects(&mut plan, &base, &receipt, true).unwrap();
+        assert!(!plan.report.required && !plan.report.move_available && !plan.report.settings_import_available);
+        assert_eq!(serde_json::to_value(&plan.report).unwrap()["keptProjects"],
+            json!({"newCount":0, "reviewConnections":true}));
+        old["channels"].as_array_mut().unwrap().extend([late.clone(), late.clone()]);
+        let mixed = serde_json::to_vec(&old).unwrap();
+        install_profiles(&base, &mut plan, [Some(&before), Some(&mixed)]);
+        let untouched = files_at(temp.path());
+        for update in [false, true] {
+            plan.report.required = update;
+            review_kept_projects(&mut plan, &base, &receipt, update).unwrap();
+            assert!(!plan.report.move_available && !plan.report.required);
+            assert!(plan.report.settings_import_available);
+            assert_eq!(serde_json::to_value(&plan.report).unwrap()["keptProjects"],
+                json!({"newCount":1, "reviewConnections":update}));
+            assert_eq!(files_at(temp.path()), untouched);
+        }
+        let proposal = reviewed_import(&plan).unwrap();
+        assert_eq!(proposal.added, 1);
+        let (_, _, message) = prepare_confirmation(true, Some(&proposal));
+        assert!(message.contains("older list stays unchanged"));
+        assert!(!message.contains("both active settings files"));
+        retain_fixture(&mut plan);
+        let bulk = merge_project_settings(&before, &mixed).unwrap();
+        assert!(import_reviewed_projects(&mut plan, &base, &bulk).is_err());
+        assert_eq!(import_reviewed_projects(&mut plan, &base, &proposal).unwrap(), 1);
+        let mut actual: Value = serde_json::from_slice(plan.stores[0].bytes().unwrap()).unwrap();
+        let added = actual["channels"].as_array_mut().unwrap().pop().unwrap();
+        assert_ne!(added["id"], "selected");
+        assert_eq!(added["unity_project_path"], late["unity_project_path"]);
+        assert_eq!(added["futureChannelOption"], late["futureChannelOption"]);
+        assert_eq!(actual, current);
+        assert_eq!(fs::read(stores::Store::McpLegacy.path(&base).unwrap()).unwrap(), mixed);
+        for (backup, bytes) in plan.retained_images.iter().zip([before, mixed]) {
+            assert_eq!(fs::read(backup.path()).unwrap(), bytes);
+        }
+        assert_eq!(fs::read(&batch).unwrap(), record);
+        assert_eq!(fs::read(&receipt).unwrap(), decision);
+        assert!(kept_setup_at(&receipt, &batch, &base).unwrap());
+        let mut restarted = restarted_profile(&base);
+        review_kept_projects(&mut restarted, &base, &receipt, false).unwrap();
+        assert!(!restarted.report.settings_import_available && restarted.report.kept_projects.is_none());
+        assert!(!restarted.report.required);
+    }
+
+    #[test]
+    fn kept_projects_recheck_binds_the_original_decision_and_recovery() {
+        let (_temp, base, plan, batch, receipt, record) = interrupted_fixture();
+        retain_current_setup(&plan, &batch, &record, &receipt, || Ok(())).unwrap();
+        let legacy = stores::Store::McpLegacy.path(&base).unwrap();
+        let late = project("late", &base.local_data.join("Late"));
+        fs::write(&legacy, serde_json::to_vec(&config_with(vec![late])).unwrap()).unwrap();
+        let mut reviewed = restarted_profile(&base);
+        review_kept_projects(&mut reviewed, &base, &receipt, false).unwrap();
+        let mut fresh = restarted_profile(&base);
+        assert!(fresh.report.settings_import_available);
+        assert!(recheck_import_decision(&fresh, &reviewed).is_err());
+        review_kept_projects(&mut fresh, &base, &receipt, false).unwrap();
+        recheck_import_decision(&reviewed, &fresh).unwrap();
+        mark_settings_import_recovery(&mut fresh, SettingsImportRecovery::Unconfirmed(journal(&base)));
+        assert!(fresh.report.kept_projects.is_none());
+        assert!(recheck_import_decision(&reviewed, &fresh).is_err());
+        invalidate_kept_setup(&receipt).unwrap();
+        let mut changed = restarted_profile(&base);
+        assert!(review_kept_projects(&mut changed, &base, &receipt, false).is_err());
+        assert!(recheck_import_decision(&reviewed, &changed).is_err());
+        assert!(!journal(&base).exists());
+    }
+
+    #[test]
+    fn kept_projects_full_list_does_not_block_independent_connection_review() {
+        let (temp, base, plan, batch, receipt, record) = interrupted_fixture();
+        retain_current_setup(&plan, &batch, &record, &receipt, || Ok(())).unwrap();
+        let projects = (0..256).map(|id| {
+            project(&id.to_string(), &base.local_data.join(id.to_string()))
+        }).collect();
+        let late = project("late", &base.local_data.join("Late"));
+        let current = serde_json::to_vec(&config_with(projects)).unwrap();
+        let old = serde_json::to_vec(&config_with(vec![late])).unwrap();
+        let mut fresh = restarted_profile(&base);
+        install_profiles(&base, &mut fresh, [Some(&current), Some(&old)]);
+        let before = files_at(temp.path());
+        assert!(merge_project_settings(&current, &old).unwrap_err().contains("256-project"));
+        review_kept_projects(&mut fresh, &base, &receipt, true).unwrap();
+        assert!(!fresh.report.required && !fresh.report.move_available && !fresh.report.settings_import_available);
+        assert_eq!(serde_json::to_value(&fresh.report).unwrap()["keptProjects"],
+            json!({"newCount":0, "reviewConnections":true}));
+        assert!(reviewed_import(&fresh).is_err());
+        assert_eq!(files_at(temp.path()), before);
+    }
+
+    #[test]
+    fn kept_projects_reject_changed_files_during_review() {
+        let (_temp, base, mut plan, batch, receipt, record) = interrupted_fixture();
+        retain_current_setup(&plan, &batch, &record, &receipt, || Ok(())).unwrap();
+        let legacy = stores::Store::McpLegacy.path(&base).unwrap();
+        let late = project("late", &base.local_data.join("Late"));
+        fs::write(&legacy, serde_json::to_vec(&config_with(vec![late])).unwrap()).unwrap();
+        plan.stores[1] = stores::Snapshot::inspect(stores::Store::McpLegacy, &base).unwrap();
+        review_kept_projects(&mut plan, &base, &receipt, false).unwrap();
+        let import = reviewed_import(&plan).unwrap();
+        retain_fixture(&mut plan);
+        let current = fs::read(stores::Store::McpCurrent.path(&base).unwrap()).unwrap();
+        fs::write(&legacy, br#"{"channels":[],"auto_start":true}"#).unwrap();
+        assert!(import_reviewed_projects(&mut plan, &base, &import).is_err());
+        assert_eq!(fs::read(stores::Store::McpCurrent.path(&base).unwrap()).unwrap(), current);
+        assert!(!journal(&base).exists());
+        assert!(kept_setup_at(&receipt, &batch, &base).unwrap());
+    }
+
+    #[test]
+    fn completed_review_with_a_missing_project_still_offers_import_but_never_cleanup() {
+        let (_temp, base, mut plan) = fixture_plan();
+        let legacy = serde_json::to_vec(&config_with(vec![project(
+            "old",
+            &base.local_data.join("missing"),
+        )]))
+        .unwrap();
+        install_profiles(&base, &mut plan, [Some(&legacy), Some(&legacy)]);
+        let review = base.config.join("review.json");
+        save_review_at(&review, &plan.stores).unwrap();
+        let current = serde_json::to_vec(&config_with(vec![])).unwrap();
+        install_profiles(&base, &mut plan, [Some(&current), Some(&legacy)]);
         let reviewed = reviewed_snapshots_at(&review, &plan.stores).unwrap();
         plan.report.required = migration_required(0, 2, reviewed, false);
         plan.report.stage = "review";
-        plan.report.settings_import_available =
-            settings_import_available(&plan.stores, "review", true);
+        plan.report.settings_import_available = settings_import_available(&plan);
         assert!(!plan.report.required);
         assert!(plan.report.settings_import_available);
         let report = serde_json::to_value(&plan.report).unwrap();
         assert_eq!(report["settingsImportAvailable"], true);
         assert_eq!(report["required"], false);
         for stage in ["backed-up", "connections-reviewed", "complete"] {
-            assert!(!settings_import_available(&plan.stores, stage, true));
+            plan.report.stage = stage;
+            assert!(!settings_import_available(&plan));
         }
-        assert!(!settings_import_available(&plan.stores, "review", false));
+        plan.report.stage = "review";
+        plan.retry_allowed = false;
+        assert!(!settings_import_available(&plan));
+        plan.retry_allowed = true;
         let proposal = merge_project_settings(
             plan.stores[0].bytes().unwrap(),
             plan.stores[1].bytes().unwrap(),
         )
         .unwrap();
+        assert_eq!(proposal.added, 1);
         retain_after_close(&mut plan, &base, Some(&proposal), || Ok(())).unwrap();
+        for (backup, original) in plan.retained_images.iter().zip([&current, &legacy]) {
+            assert_eq!(fs::read(backup.path()).unwrap(), *original);
+        }
         assert!(!plan.report.required);
         assert!(!plan.report.settings_import_available);
         assert!(!plan.report.retirement_available);
         write_outcome(&base, "accepted");
         plan.stores[2] =
             stores::Snapshot::inspect(stores::Store::McpHostedOutcomes, &base).unwrap();
-        assert!(!settings_import_available(&plan.stores, "review", true));
+        plan.report.stage = "review";
+        assert!(!settings_import_available(&plan));
     }
 
     #[test]
@@ -815,7 +997,7 @@ mod settings_profiles {
         for (backup, original) in plan.retained_images.iter().zip([&current, &legacy]) {
             assert_eq!(fs::read(backup.path()).unwrap(), *original);
         }
-        assert!(check_settings_recovery(&base).is_ok());
+        assert!(check_settings_recovery(&base, &plan).is_ok());
     }
 
     #[test]
