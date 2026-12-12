@@ -85,6 +85,12 @@ is planned; it is not advertised as deployed.
 
 - **Windows x64** is the release target. Native macOS/Linux Unity workflows are
   not covered by Windows acceptance results.
+- **Linux x64** is supported without managed installs. Install Creator Works
+  MCP yourself from its GitHub releases (AppImage, DEB or RPM), then choose
+  **Use existing app** and approve that copy. Hub opens exactly the file you
+  approved, in its own window, and asks again if it changes. Hub doesn't
+  download, install, update or host apps on Linux, and Project Setup is not
+  offered there: install Unity from your preferred source.
 - Windows files are **not Authenticode-signed**. Signed download metadata is
   separate from Windows publisher signing.
 - Historical MSI/BANTWORKS installations, custom paths and duplicate copies can

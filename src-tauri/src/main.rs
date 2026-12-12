@@ -205,14 +205,37 @@ async fn use_existing_app(
     path: Option<std::path::PathBuf>,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        // Linux builds have no signed release entry, so the user vouches for the copy.
+        let approve_unverified = |path: &std::path::Path| {
+            !platform::user_approved_apps_supported()
+                || handle
+                    .dialog()
+                    .message(format!(
+                        "Use this copy of {}?\n\n{}\n\nHub can't verify Linux builds against its signed release catalogue. Only continue if you got this app from its official GitHub releases page or your own build. Hub will open exactly this file and will ask again if it changes.",
+                        app.name(),
+                        path.display()
+                    ))
+                    .title("Approve app")
+                    .kind(MessageDialogKind::Warning)
+                    .buttons(MessageDialogButtons::OkCancelCustom(
+                        "Use this copy".into(),
+                        "Cancel".into(),
+                    ))
+                    .blocking_show()
+        };
         if let Some(path) = path {
+            if !approve_unverified(&path) {
+                return Ok("No app selected. Nothing changed.".into());
+            }
             handle
                 .state::<manager::Manager>()
                 .select_detected(app, path)?;
-            return Ok(
+            return Ok(if platform::user_approved_apps_supported() {
+                "Existing app approved. Its settings and installation are unchanged.".into()
+            } else {
                 "Existing app selected and verified. Its settings and installation are unchanged."
-                    .into(),
-            );
+                    .into()
+            });
         }
         #[allow(unused_mut)]
         let mut file_picker = handle.dialog().file();
@@ -224,8 +247,15 @@ async fn use_existing_app(
             return Ok("No app selected.".into());
         };
         let path = path.into_path().map_err(|_| "Choose a local executable.")?;
+        if !approve_unverified(&path) {
+            return Ok("No app selected. Nothing changed.".into());
+        }
         handle.state::<manager::Manager>().adopt(app, path)?;
-        Ok("Existing app verified and added. No second copy was installed.".into())
+        Ok(if platform::user_approved_apps_supported() {
+            "Existing app approved and added. No second copy was installed.".into()
+        } else {
+            "Existing app verified and added. No second copy was installed.".into()
+        })
     })
     .await
     .map_err(|_| "App selection worker failed.")?

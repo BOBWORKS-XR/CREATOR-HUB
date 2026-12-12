@@ -18,6 +18,32 @@ pub fn managed_installs_supported() -> bool {
     cfg!(all(windows, target_arch = "x86_64"))
 }
 
+/// Linux has no signed release descriptors or managed installer route. Users
+/// install an app themselves (AppImage, DEB or RPM) and explicitly approve the
+/// exact executable that Hub may open. Hub never installs, updates or hosts it.
+pub fn user_approved_apps_supported() -> bool {
+    cfg!(all(target_os = "linux", target_arch = "x86_64"))
+}
+
+/// Apps offered through the user-approved route. Project Setup stays out of
+/// scope on Linux: users install Unity from their preferred source.
+pub fn user_approved_app(app: AppId) -> bool {
+    user_approved_apps_supported() && app == AppId::Mcp
+}
+
+/// Locations where Linux packages install an app. These are only offered as
+/// suggestions; the user still has to approve the copy before Hub opens it.
+pub fn user_approved_candidates(app: AppId) -> Vec<PathBuf> {
+    if !user_approved_app(app) {
+        return Vec::new();
+    }
+    ["/usr/bin", "/usr/local/bin", "/opt/creator-works-mcp"]
+        .iter()
+        .map(|dir| Path::new(dir).join(app.exe()))
+        .filter(|path| path.is_file())
+        .collect()
+}
+
 pub fn default_exe(app: AppId) -> Result<PathBuf, String> {
     Ok(dirs::data_local_dir()
         .ok_or("Local app data is unavailable.")?
@@ -490,6 +516,15 @@ pub fn window_action(pids: &[u32], executable: &Path, close: bool) -> Result<(),
 #[cfg(test)]
 mod legacy_name_tests {
     use super::*;
+    #[test]
+    fn only_linux_mcp_uses_the_user_approved_route() {
+        let linux = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+        assert_eq!(user_approved_apps_supported(), linux);
+        assert_eq!(user_approved_app(AppId::Mcp), linux);
+        assert!(!user_approved_app(AppId::Setup));
+        assert!(user_approved_candidates(AppId::Setup).is_empty());
+        assert!(!(user_approved_apps_supported() && managed_installs_supported()));
+    }
     #[test]
     fn managed_installs_require_the_windows_installer_contract() {
         assert_eq!(
