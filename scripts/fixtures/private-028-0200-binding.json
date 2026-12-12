@@ -1,0 +1,197 @@
+{
+  "schemaVersion": 1,
+  "enabled": true,
+  "kind": "direct-outgoing-028-0200",
+  "privateOnly": true,
+  "baseline": {
+    "source": {
+      "commit": "989bccc6d6e204dc581b662d59b2a0f3471b35b1",
+      "tree": "834540a1cb1cde1d415d11b0ffdb423c63debb43"
+    },
+    "version": "0.1.28",
+    "asset": "Creator.Hub_0.1.28_x64-setup.exe",
+    "manifest": {
+      "schemaVersion": 1,
+      "platform": "windows",
+      "arch": "x86_64",
+      "modules": {
+        "mcp": {
+          "executable": "mcp/creator-works-mcp-launcher.exe",
+          "version": "2.7.11",
+          "files": {
+            "mcp/creator-works-mcp-launcher.exe": "7c8d15c44b2ddb73ad6a1eec29cc81f933dd976c0bdae94f77bfad121d669bdf",
+            "mcp/server/creator-works-mcp.mjs": "546c600b242a3d60dd084889bdd9c9a5756eb0312bc410fd661cb5150259cf52",
+            "mcp/server/runtime/node.exe": "c6335d08331c23d68b9f2b18adb102002d76ef150b47248e954c507e0d033664",
+            "mcp/server/runtime/LICENSE": "8efdacdc1cfa3460aeb7fe98e3c54337b971d5da70e6eee292b73b981acb220c",
+            "mcp/server/runtime/VERSION": "98182b41c9ce3357797985cf12dc3b0124490ef88bc918a905373e7688e6aec9",
+            "mcp/server/unity-extension/Editor/BanterMCPBridge.cs": "c9768042cb2d1b34f5cbf78297b1fcd771b59ca8808693d5362b8084c633bcec",
+            "mcp/server/unity-extension/Editor/CreatorWorksMCPLogo.png": "f3f68baa0d887de92e6cf7aba8beae7ff8ea5c44b13444f018413041ade19ea7",
+            "mcp/server/LICENSE": "b1cfe8ff7191d3e9c6c6b0f832adcd2ebece8e6070ef72d2f7afc1c082fb757f",
+            "mcp/server/THIRD_PARTY_NOTICES.md": "3596f4ad9f49cd460fa4da49ce3f1b92ad2f67113270b96d361e7e27ae0460af"
+          }
+        },
+        "setup": {
+          "executable": "setup/creator-project-setup.exe",
+          "version": "0.3.7",
+          "files": {
+            "setup/creator-project-setup.exe": "a95315eb9759e9e177e3daac44bd3f53b722b34cbe396919cfc022454b3c4924"
+          }
+        }
+      },
+      "managedRouting": {
+        "protocol": 1,
+        "files": {
+          "routing/creator-hub-mcp-router.exe": "230af0a95cc7ca5d4ee421d192be084a0a1cfaea56788b0fefeffae9eb98721c",
+          "routing/router.json": "cdddc5932a85a294940d488ebbbc7373d4943798b0f436de98b246087783b845",
+          "routing/router.minisig": "c10e03a2444e82b5591c0bef3c1b4dcdc28b091da097c87f7219249ea9dae4c0",
+          "routing/runtime.json": "0d0365bf506d297290dfa801ddec544a5b04c30bcd21cb7f444e0618312f8659",
+          "routing/runtime.minisig": "74536ef4f0fe248dad2b5e2fe9dd914196fdf321ebc9faf66f340eabd319286f"
+        }
+      }
+    },
+    "generation": "6c1f40b5e940562342fb9035c7e39330b436b5d6d06dc2973a8d99bbb6851c6c",
+    "installer": {
+      "bytes": 38833740,
+      "sha256": "1cb612c8cff49950004d0c429cf4b4ddb9adf2e2821ab72e31e8351490cad1b1"
+    },
+    "executable": {
+      "bytes": 20132864,
+      "sha256": "0d0dac1967c65c1f0ba1373949122596825751e87a9a2c27030794d89a6856f8"
+    },
+    "sourceUnchanged": true,
+    "buildExitCode": 0,
+    "verificationReceiptSha256": "84ef51ace83dfe9c679a361d8dabdbee2b6820e2fd7388b12ba9209f3981be42",
+    "descriptor": {
+      "bytes": 505,
+      "sha256": "64263fc22c0127689f63f0a497152c3be2952eca30fb64ce332c78ad0787925e"
+    },
+    "descriptorSignature": {
+      "bytes": 316,
+      "sha256": "19b15b0e98199491f603239410a034e84f27e9d323a93892929062aa0145f293"
+    },
+    "latest": {
+      "bytes": 706,
+      "sha256": "67e3ce13d85604cd53fa5d2efbf3517bbc6366e307298f4a5f16bc0b9df434c4"
+    },
+    "releaseId": 459784740,
+    "assetId": 797228771
+  },
+  "target": {
+    "source": {
+      "commit": "dbc077bdfdb129d989bc872c25bb9ce66c0c0f2d",
+      "tree": "9af0614ccc78707c31677230494c9af442712e51"
+    },
+    "version": "0.2.0",
+    "asset": "Creator.Hub_0.2.0_x64-setup.exe",
+    "manifest": {
+      "schemaVersion": 1,
+      "platform": "windows",
+      "arch": "x86_64",
+      "modules": {
+        "mcp": {
+          "executable": "mcp/creator-works-mcp-launcher.exe",
+          "version": "2.7.12",
+          "files": {
+            "mcp/creator-works-mcp-launcher.exe": "1bec27e7c95bceeeee40a537671b62e463b16b02864d6aabdbd3bc9a3551a128",
+            "mcp/server/creator-works-mcp.mjs": "0c196c0982b76eefc1a2f9526287f3f5194d774b6f12a6c2b0a7a25115705158",
+            "mcp/server/runtime/node.exe": "c6335d08331c23d68b9f2b18adb102002d76ef150b47248e954c507e0d033664",
+            "mcp/server/runtime/LICENSE": "8efdacdc1cfa3460aeb7fe98e3c54337b971d5da70e6eee292b73b981acb220c",
+            "mcp/server/runtime/VERSION": "98182b41c9ce3357797985cf12dc3b0124490ef88bc918a905373e7688e6aec9",
+            "mcp/server/unity-extension/Editor/BanterMCPBridge.cs": "4b946d41a673f42f28f4344dcd965630bcb00b9fcb63308af97202cc769dbe90",
+            "mcp/server/unity-extension/Editor/CreatorWorksMCPLogo.png": "f3f68baa0d887de92e6cf7aba8beae7ff8ea5c44b13444f018413041ade19ea7",
+            "mcp/server/LICENSE": "b1cfe8ff7191d3e9c6c6b0f832adcd2ebece8e6070ef72d2f7afc1c082fb757f",
+            "mcp/server/THIRD_PARTY_NOTICES.md": "d784cb1383f50d5687a384924df86809b5dfad57e2a3fa21b2f25811aed1abf4"
+          }
+        },
+        "setup": {
+          "executable": "setup/creator-project-setup.exe",
+          "version": "0.3.7",
+          "files": {
+            "setup/creator-project-setup.exe": "db906eaaad4836c4039fa06feef4719a436c09a1ca0a28f1e444404af6dfd24c"
+          }
+        }
+      },
+      "managedRouting": {
+        "protocol": 1,
+        "files": {
+          "routing/creator-hub-mcp-router.exe": "98c48fefc592d1045ac6832ad6fb56bb64f89fc09a984686715a70affaaa7f85",
+          "routing/router.json": "92919761cdb9254f0d016e1ff9f2c3d5e9d2bf21aef48804447fd2b517b8cc5b",
+          "routing/router.minisig": "3334549088cdb01e035597210fa515d2874b4dbd3a3967f0b6409d275bd92c27",
+          "routing/runtime.json": "9eb0760ba55e1356481c5239d108831838b0e176fd1d1e6a966deb246dbd71c7",
+          "routing/runtime.minisig": "6598cb296f30e66733e6e3daf96645239371c937cc8593761ab9dcad299d85ec"
+        }
+      }
+    },
+    "installer": {
+      "bytes": 39046007,
+      "sha256": "dab72818964ca84abb71d83785058d2da3ef1fc1913cc926e006cd8c0aada285"
+    },
+    "descriptor": {
+      "bytes": 503,
+      "sha256": "a42ba243a79054003206ff4b31cea60666d1a08c89a4cc5880ad3b9eaeb7956f"
+    },
+    "descriptorSignature": {
+      "bytes": 316,
+      "sha256": "dc28f3206562fd0e84092893f7a14c4f3c4000e3cf9bd8d2cd4d09fffe91dbdb"
+    },
+    "latest": {
+      "bytes": 673,
+      "sha256": "e8f4794d77594c393661624fb7157a66d2e8adea0c45ac91dce505fcab2118f6"
+    },
+    "executable": {
+      "bytes": 20163584,
+      "sha256": "09a8397d11e86cdcb858249773a4bf71f2d9ee7814da2e221c55ed1fc965ea63"
+    },
+    "generation": "d24fe9f79f8755502b3921a9315be6eb61bbeed5f4b980c34672861d2ccedba8",
+    "buildExitCode": 0,
+    "sourceUnchanged": true,
+    "verificationReceiptSha256": "fc18a9fbca3d3932ae660f5cd50e7fe17bd7688fb3e43f6ed6d771fb827431c7",
+    "privateRelease": {
+      "id": 479780207,
+      "tag": "lab-windows-0200-dbc077b",
+      "source": "dbc077bdfdb129d989bc872c25bb9ce66c0c0f2d",
+      "assets": {
+        "creator-hub-windows-x86_64.json": {
+          "id": 871532212,
+          "bytes": 503,
+          "sha256": "a42ba243a79054003206ff4b31cea60666d1a08c89a4cc5880ad3b9eaeb7956f"
+        },
+        "creator-hub-windows-x86_64.json.minisig": {
+          "id": 871532382,
+          "bytes": 316,
+          "sha256": "dc28f3206562fd0e84092893f7a14c4f3c4000e3cf9bd8d2cd4d09fffe91dbdb"
+        },
+        "Creator.Hub_0.2.0_x64-setup.exe": {
+          "id": 871531816,
+          "bytes": 39046007,
+          "sha256": "dab72818964ca84abb71d83785058d2da3ef1fc1913cc926e006cd8c0aada285"
+        },
+        "latest.json": {
+          "id": 871532554,
+          "bytes": 673,
+          "sha256": "e8f4794d77594c393661624fb7157a66d2e8adea0c45ac91dce505fcab2118f6"
+        }
+      }
+    }
+  },
+  "fixtureQualification": {
+    "sha256": "fc18a9fbca3d3932ae660f5cd50e7fe17bd7688fb3e43f6ed6d771fb827431c7",
+    "kind": "windows-0200-signed-project-scope",
+    "source": {
+      "commit": "dbc077bdfdb129d989bc872c25bb9ce66c0c0f2d",
+      "tree": "9af0614ccc78707c31677230494c9af442712e51"
+    },
+    "sourceUnchanged": true,
+    "sourceReceiptSha256": "ff7150ca4a2e4431597a81792fc98a7d42e329aa9813790e90b3f17a4e051112",
+    "buildReportSha256": "dd31d8cb1db7e36b9e49ebc6a9debbdfef556f6f08b417eb916039f386b25a38",
+    "buildExitCode": 0,
+    "inputCount": 1551,
+    "payloadFiles": 15,
+    "fixtureUsableForOutgoingTest": true,
+    "productionSourceGuardException": false,
+    "productionApproval": false,
+    "outgoingNativeAccepted": false,
+    "published": false,
+    "releaseReady": false
+  }
+}

@@ -21,7 +21,7 @@ async function acquire() {
   target.assertHost();
   const base = path.resolve('artifacts/outgoing-019');
   assert.equal(fs.existsSync(base), false, 'Refusing to reuse input directory');
-  const baseline = { id: binding.baseline.releaseId, tag: 'v0.1.27', source: binding.baseline.source.commit,
+  const baseline = { id: binding.baseline.releaseId, tag: 'v0.1.28', source: binding.baseline.source.commit,
     assets: { [target.BASELINE_ASSET]: { id: binding.baseline.assetId, ...binding.baseline.installer } } };
   const successor = binding.target.privateRelease;
   const headers = { Authorization: `Bearer ${process.env.GH_TOKEN}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2026-03-10' };
@@ -64,15 +64,15 @@ function checkMigrationReceipt(report) {
     if(key==='selected'||key==='old')assert.ok(capture(clients.afterUpdateCancel[key],file,name+'-update-cancel.json').equals(before));
   }
   assert.equal(report.clientReview,undefined);assert.equal(report.clientConnectionsUnchanged,true);
-  const old=target.managedLocations(profile.local,'0.1.27',profile.home),next=target.managedLocations(profile.local,'0.1.28',profile.home);
+  const old=target.managedLocations(profile.local,'0.1.28',profile.home),next=target.managedLocations(profile.local,'0.2.0',profile.home);
   assert.equal(old.command,next.command);assert.equal(old.active,next.active);assert.notEqual(old.payload,next.payload);
-  target.assertActiveResources(profile.local,'0.1.27',report.beforeRoute,false,profile.home);
-  target.assertActiveResources(profile.local,'0.1.28',report.afterRoute,true,profile.home);
-  target.assertInstalledResources(path.join(profile.local,'Creator Hub'),'0.1.28');
+  target.assertActiveResources(profile.local,'0.1.28',report.beforeRoute,false,profile.home);
+  target.assertActiveResources(profile.local,'0.2.0',report.afterRoute,true,profile.home);
+  target.assertInstalledResources(path.join(profile.local,'Creator Hub'),'0.2.0');
   target.assertFreshConnection(report.heldProcessesBefore,report.reconnectedProcesses,profile);
   target.assertFreshConnection(report.heldProcessesBefore,report.freshOldProcesses,profile);
   assert.equal(new Set([...report.heldProcessesBefore,...report.freshOldProcesses,...report.reconnectedProcesses].map(p=>p.pid)).size,6);
-  assert.equal(report.freshOldServerVersion.version,'2.7.11'); assert.equal(report.udonLookup,true);
+  assert.equal(report.freshOldServerVersion.version,binding.target.manifest.modules.mcp.version); assert.equal(report.udonLookup,true);
   assert.deepEqual(report.sdkMetadata,{checked:[{version:'4.0.25',mismatch:true,profile:'creator',tested:true,filesUnchanged:true},{version:'4.0.27',mismatch:false,profile:'creator',tested:false,filesUnchanged:true}],lookupNonBlocking:true,afterNormalRestartLookupNonBlocking:true});
   assert.equal(report.sdkLookups?.length,2);
   for(const [i,e] of report.sdkLookups.entries()) {
@@ -101,7 +101,7 @@ function checkReceipt(report, rows, config, env = process.env) {
     'targetMcpRuntimeVerified', 'installedResourcesVerifiedBeforeAndAfter', 'heldGenerationRetained',
     'activeRouteUnchangedAfterCancel', 'normalRestartPreserved', 'fixtureEvidencePreservedAfterCleanup']) assert.equal(report[key], true, key);
   for (const key of ['publicDiscovery', 'liveAiAcceptance', 'releaseReady']) assert.equal(report[key], false, key);
-  assert.deepEqual(report.beforePeVersion, [0, 1, 27, 0]); assert.deepEqual(report.afterPeVersion, [0, 1, 28, 0]);
+  assert.deepEqual(report.beforePeVersion, [0, 1, 28, 0]); assert.deepEqual(report.afterPeVersion, [0, 2, 0, 0]);
   assert.notEqual(report.beforeRoot.pid, report.afterRoot.pid);
   const roots=[report.beforeRoot,report.afterRoot,report.normalRestartRoot];
   assert.equal(new Set(roots.map(r=>r.pid)).size,3);
@@ -116,7 +116,7 @@ function checkReceipt(report, rows, config, env = process.env) {
   assert.equal(report.beforeRoute.generation, binding.baseline.generation); assert.equal(report.afterRoute.generation, binding.target.generation);
   const finals = rows.filter(row => row.kind === 'lab-lifecycle-result'); assert.equal(finals.length, 1);
   const last = finals[0]; assert.equal(last.scenario, target.KIND);
-  assert.equal(last.actualScope, 'exact-direct24-to-qualified25-acceptance-fixture-lab-only');
+  assert.equal(last.actualScope, 'exact-direct028-to-qualified0200-acceptance-fixture-lab-only');
   for (const key of ['lifecycleSucceeded', 'cleanupVerified', 'systemTlsVerified', 'labDiscovery']) assert.equal(last[key], true, key);
   for (const key of ['publicDiscovery', 'productAcceptance', 'releaseReady']) assert.equal(last[key], false, key);
   assert.equal(last.driverExitCode, 0); assert.equal(last.servedRouteCount, 5); require('./sdk-registry-denial-023.cjs').verifySdkRegistryDenial(last, report);

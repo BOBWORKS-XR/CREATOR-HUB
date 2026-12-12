@@ -2,6 +2,19 @@ param([ValidateSet('fresh','upgrade','self-test')][string]$Case)
 
 $ErrorActionPreference = 'Stop'
 
+function AssertClearDialog([string[]]$Labels) {
+    foreach ($s in $Labels) {
+        if ($s -match 'Error opening file for writing|temporary safety check|could not continue the installation|could not prepare the safety check|Creator Hub is still running|could not verify that Creator Hub is closed') {
+            throw 'Unexpected blocking wizard dialog.'
+        }
+    }
+}
+
+function MayAdvance([bool]$Upgrading, [bool]$WelcomeDone, [bool]$HasBack, [bool]$HasRemove, [bool]$HasKeep, [bool]$Confirmed) {
+    if ($HasRemove -or $HasKeep) { return ($Upgrading -and $HasRemove -and $HasKeep -and $Confirmed) }
+    return (-not $WelcomeDone -and -not $HasBack)
+}
+
 function WizardAction([string[]]$Labels, [bool]$DestinationAccepted) {
     if ($Labels -ccontains 'Finish') {
         if (-not $DestinationAccepted) { throw 'Finish appeared before the destination was accepted.' }
@@ -19,6 +32,18 @@ function WizardAction([string[]]$Labels, [bool]$DestinationAccepted) {
 }
 
 if ($Case -ceq 'self-test') {
+    foreach ($text in @('Creator Hub is still running.', 'Setup could not verify that Creator Hub is closed.', 'Setup could not prepare the safety check required to continue.')) {
+        $blocked = $false
+        try { AssertClearDialog @('Cancel', $text) } catch { $blocked = $_.Exception.Message -ceq 'Unexpected blocking wizard dialog.' }
+        if (-not $blocked) { throw 'Missed a blocker.' }
+    }
+    AssertClearDialog @('Next >','Do not uninstall')
+    if ((MayAdvance $true $true $true $true $false $false) -or
+        (MayAdvance $true $true $true $false $false $true) -or
+        (MayAdvance $true $true $true $true $true $false) -or
+        (MayAdvance $true $false $true $false $false $false) -or
+        -not (MayAdvance $true $false $false $false $false $false) -or
+        -not (MayAdvance $true $true $true $true $true $true)) { throw 'Unsafe upgrade selection.' }
     foreach ($label in @('Install', 'Next >', 'Next')) {
         if ((WizardAction @('Destination Folder', $label) $false) -cne 'destination') { throw 'Did not identify the destination confirmation.' }
     }
@@ -105,7 +130,7 @@ public static class FieldInstallerWindows {
     }
 }
 '@
-$binding = Get-Content -Raw -LiteralPath 'scripts/fixtures/windows-outgoing-019-binding.json' | ConvertFrom-Json
+$binding = Get-Content -Raw -LiteralPath 'scripts/fixtures/private-028-0200-binding.json' | ConvertFrom-Json
 $inputFolder = (Resolve-Path -LiteralPath 'artifacts/outgoing-019/data').ProviderPath
 $dest = Join-Path $env:LOCALAPPDATA 'Creator Hub/creator-hub.exe'
 $reg = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Creator Hub'
@@ -120,8 +145,8 @@ function Pin([string]$File, [string]$Hash) {
 }
 function ConfirmInstalled {
     Pin $dest $binding.target.executable.sha256
-    if ((Get-Item -LiteralPath $dest).VersionInfo.ProductVersion -cne '0.1.28' -or
-        (Get-ItemPropertyValue -LiteralPath $reg -Name DisplayVersion) -cne '0.1.28') { throw 'Wrong installed version.' }
+    if ((Get-Item -LiteralPath $dest).VersionInfo.ProductVersion -cne '0.2.0' -or
+        (Get-ItemPropertyValue -LiteralPath $reg -Name DisplayVersion) -cne '0.2.0') { throw 'Wrong installed version.' }
     if ($Case -ceq 'upgrade') {
         foreach ($file in $sentinels.Keys) {
             if ([IO.File]::ReadAllText($file) -cne $sentinels[$file]) { throw 'Saved fixture data changed.' }
@@ -155,7 +180,7 @@ if ($Case -ceq 'upgrade') {
         $previous.Dispose()
     }
     Pin $dest $binding.baseline.executable.sha256
-    if ((Get-ItemPropertyValue -LiteralPath $reg -Name DisplayVersion) -cne '0.1.27') { throw 'Wrong registered baseline.' }
+    if ((Get-ItemPropertyValue -LiteralPath $reg -Name DisplayVersion) -cne '0.1.28') { throw 'Wrong registered baseline.' }
     foreach ($file in $sentinels.Keys) {
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
         $s=[IO.File]::Open($file, 'CreateNew', 'Write')
@@ -175,13 +200,11 @@ try {
                 $labels = @($controls | Where-Object { $_.Kind -eq 'Button' } | ForEach-Object { $_.Caption }) -join ' | '
                 $seen = $phase + ': ' + [FieldInstallerWindows]::Text($handle) + ': ' + $labels
                 if (-not $observed.Contains($seen) -and $observed.Count -lt 20) { $observed.Add($seen) }
-                if (@($controls | Where-Object { $_.Caption -match 'Error opening file for writing|temporary safety check|could not continue the installation' }).Count) {
-                    throw 'Unexpected blocking wizard dialog.'
-                }
+                AssertClearDialog @($controls | ForEach-Object { $_.Caption })
+                $remove = ControlByName $controls 'Uninstall before installing'
                 $select = ControlByName $controls 'Do not uninstall'
-                if ($select -and -not $trace.Contains('keep-existing-install')) {
-                    $remove = ControlByName $controls 'Uninstall before installing'
-                    if (-not $remove -or -not [FieldInstallerWindows]::SetChecked($remove.Handle, $false) -or
+                if ($select -and $remove -and $Case -ceq 'upgrade' -and -not $trace.Contains('keep-existing-install')) {
+                    if (-not [FieldInstallerWindows]::SetChecked($remove.Handle, $false) -or
                         -not [FieldInstallerWindows]::SetChecked($select.Handle, $true)) { throw 'Could not confirm in-place upgrade selection.' }
                     $trace.Add('keep-existing-install')
                 }
@@ -204,11 +227,18 @@ try {
                 } elseif ($phase -in @('installing', 'reviewed') -and $action -eq 'finish' -and $finish) {
                     ConfirmInstalled
                     $trace.Add('Exact install verified at Finish')
+                    $launch = ControlByName $controls 'Run Creator Hub'
+                    if (-not $launch -or -not [FieldInstallerWindows]::SetChecked($launch.Handle, $false)) { throw 'Could not verify launch option.' }
+                    $trace.Add('Run Creator Hub unchecked')
                     Click $finish
                     $trace.Add('Finish clicked')
                     $phase = 'finished'
                     break
                 } elseif ($action -eq 'next' -and $advance -and $trace.Count -lt 9) {
+                    $back = @($controls | Where-Object { $_.Caption -ceq '< Back' }).Count -gt 0
+                    if (-not (MayAdvance ($Case -ceq 'upgrade') ($trace.Count -gt 0) $back ([bool]$remove) ([bool]$select) $trace.Contains('keep-existing-install'))) { continue }
+                    if ($select -and $trace.Contains('upgrade-choice-accepted')) { continue }
+                    if ($select) { $trace.Add('upgrade-choice-accepted') }
                     Click $advance
                     $trace.Add('Next clicked')
                     break
@@ -219,7 +249,7 @@ try {
     ConfirmInstalled
     [pscustomobject]@{ case=$Case; source=$binding.target.source.commit; manualWizard=$true; steps=$trace.ToArray();
         installerSha256=$binding.target.installer.sha256; installedSha256=$binding.target.executable.sha256;
-        installedVersion='0.1.28'; fixtureSettingsPreserved=($Case -ceq 'upgrade') } |
+        installedVersion='0.2.0'; fixtureSettingsPreserved=($Case -ceq 'upgrade') } |
         ConvertTo-Json -Depth 6 | Set-Content -LiteralPath 'artifacts/outgoing-019/manual-wizard.json' -Encoding UTF8
 } finally {
     [pscustomobject]@{ case=$Case; phase=$phase; steps=$trace.ToArray(); windows=$observed.ToArray(); exited=$run.HasExited } |
