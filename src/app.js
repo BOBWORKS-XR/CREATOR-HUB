@@ -172,6 +172,8 @@
   window.addEventListener('creator-host-closed', () => show(current, true));
 
   function appState() { return inventory?.apps?.find(app => app.app === current); }
+  // Linux: Hub can't install, update or verify apps; users approve their own copy.
+  const managed = () => inventory?.managedInstalls !== false;
   function canDisconnectForUpdate(state) {
     return state?.app === 'mcp' && state.installed && state.trusted && !state.issue && state.updateAvailable
       && !state.installBlocked && !state.requiredHubVersion && state.updateBlockers?.length > 0
@@ -189,6 +191,11 @@
   }
   function appStatus(state) {
     if (!state) return 'Status unavailable';
+    if (!managed()) {
+      if (!state.userApproved) return `Not available on ${platformLabel()}`;
+      if (state.issue) return 'Needs attention';
+      return state.installed && state.trusted ? 'Installed · approved by you' : 'Not installed';
+    }
     if (state.installed && !state.trusted && state.issue?.startsWith("Hub couldn't verify this app.")) return 'Installed · not in Hub catalogue';
     if (state.issue) return 'Needs attention';
     if (state.updateAvailable) return state.downloaded ? 'Update ready' : 'Update available';
@@ -232,7 +239,7 @@
       byId(`menu-status-${id}`).textContent = inventory?.supported === false ? 'Not supported'
         : inventoryError ? 'Check failed' : !inventory && busy ? 'Checking' : appStatus(state);
       const menuDownload = byId(`menu-download-${id}`);
-      const canDownload = Boolean(inventory?.supported && !inventoryError && state
+      const canDownload = Boolean(inventory?.supported && managed() && !inventoryError && state
         && (!state.installed || state.updateAvailable) && !state.downloaded && !state.issue && !state.installBlocked);
       menuDownload.classList.toggle('hidden', !canDownload);
       menuDownload.disabled = busy;
@@ -281,15 +288,15 @@
     byId('release-button').disabled = needsRelease ? busy || Boolean(inventoryError) : blocked || (!opening && blockers.length > 0 && !canDisconnectForUpdate(state));
     byId('release-button').classList.toggle('hidden', Boolean(opening && canHost));
     byId('download-button').disabled = busy || Boolean(inventoryError) || !inventory?.supported || !state || state.downloaded || Boolean(state.installBlocked);
-    byId('adopt-button').disabled = busy || Boolean(inventoryError) || !inventory?.supported;
+    byId('adopt-button').disabled = busy || Boolean(inventoryError) || !inventory?.supported || (!managed() && !state?.userApproved);
     byId('open-button').disabled = blocked || !state?.trusted;
     byId('open-button').classList.toggle('hidden', !state?.installed || (!state.updateAvailable && !canHost));
     byId('open-button').textContent = canHost ? 'Open separately' : 'Open app';
-    byId('primary-label').textContent = !state ? busy ? 'Checking' : 'Unavailable' : opening ? 'Open app' : state.requiredHubVersion ? 'Update Hub first' : needsRelease ? 'Check for an update' : canDisconnectForUpdate(state) ? 'Disconnect and update' : state.updateAvailable ? 'Update app' : 'Install app';
-    byId('install-options').classList.toggle('hidden', Boolean(opening || needsRelease) || !state || !inventory?.supported);
-    byId('download-button').classList.toggle('hidden', Boolean(opening || needsRelease));
+    byId('primary-label').textContent = !state ? busy ? 'Checking' : 'Unavailable' : !managed() ? (opening ? 'Open app' : 'Get from GitHub') : opening ? 'Open app' : state.requiredHubVersion ? 'Update Hub first' : needsRelease ? 'Check for an update' : canDisconnectForUpdate(state) ? 'Disconnect and update' : state.updateAvailable ? 'Update app' : 'Install app';
+    byId('install-options').classList.toggle('hidden', Boolean(opening || needsRelease) || !state || !inventory?.supported || !managed());
+    byId('download-button').classList.toggle('hidden', Boolean(opening || needsRelease) || !managed());
     if (state) {
-      const lines = [`Available version: ${state.availableVersion}`, state.installed ? `Your version: ${state.installedVersion || 'not verified'}` : state.issue ? 'App needs attention' : 'Not installed',
+      const lines = [state.availableVersion ? `Available version: ${state.availableVersion}` : '', state.installed ? `Your version: ${state.installedVersion || (managed() ? 'not verified' : 'approved by you')}` : state.issue ? 'App needs attention' : 'Not installed',
         state.installedPath ? `Location: ${state.installedPath}` : '',
         state.downloaded ? 'Download ready' : '', state.running ? 'Currently in use' : '',
         state.installerInteractive && !opening && !needsRelease ? 'This release uses its normal installer window. Keep the default folder.' : '', state.issue, state.checkWarning, state.installBlocked].filter(Boolean);
@@ -313,9 +320,14 @@
       return row;
     }));
     const unlistedBuild = state?.installed && !state.trusted && state.issue?.startsWith("Hub couldn't verify this app.");
-    byId('compatibility-status').textContent = inventoryError ? 'App discovery needs attention' : !state ? 'Checking compatibility' : hostedMismatch ? 'Update needed for Hub' : canHost ? 'Ready to open in Hub' : state?.trusted ? 'Your app is ready' : unlistedBuild ? 'Installed outside Hub catalogue' : state?.detectedCopies?.length ? 'Choose your app' : state?.issue ? 'Check your app' : 'Get started';
+    byId('compatibility-status').textContent = inventoryError ? 'App discovery needs attention' : !state ? 'Checking compatibility'
+      : !managed() ? (!state.userApproved ? `Not available on ${platformLabel()}` : state.trusted && !state.issue ? 'Your app is ready' : state.issue ? 'Check your app' : state.detectedCopies?.length ? 'Choose your app' : 'Get started') : hostedMismatch ? 'Update needed for Hub' : canHost ? 'Ready to open in Hub' : state?.trusted ? 'Your app is ready' : unlistedBuild ? 'Installed outside Hub catalogue' : state?.detectedCopies?.length ? 'Choose your app' : state?.issue ? 'Check your app' : 'Get started';
     byId('compatibility-detail').textContent = inventoryError || !state
       ? 'Hub needs a completed app check to show installation, update and Open in Hub options.'
+      : !managed()
+      ? (!state.userApproved
+        ? (state.app === 'setup' ? `Project setup isn't handled by Hub on ${platformLabel()}. Install Unity from your preferred source and add the Creator SDK yourself.` : `Hub can't manage this app on ${platformLabel()}.`)
+        : `Install ${tools[state.app].title} yourself from its GitHub releases (AppImage, DEB or RPM), then choose Use existing app. Hub opens the exact copy you approve in its own window. It can't install, update or verify ${platformLabel()} builds.`)
       : hostedMismatch
       ? `${state.requiredHubVersion ? 'Update Hub first, then check this app for updates.' : state.updateAvailable ? 'Update this app to open it inside Hub.' : 'Check for updates to get matching versions of Hub and this app.'} You can still use Open app for a separate window.`
       : unlistedBuild
@@ -330,13 +342,13 @@
       row.className = 'detected-copy';
       const detail = document.createElement('div');
       const label = document.createElement('strong');
-      label.textContent = copy.verified ? `Version ${copy.version}` : 'Copy not recognised';
+      label.textContent = copy.verified ? `Version ${copy.version}` : managed() ? 'Copy not recognised' : 'Found on this computer';
       const location = document.createElement('p');
       location.textContent = copy.path;
       detail.append(label, location);
       const choose = document.createElement('button');
       choose.type = 'button'; choose.className = 'text-button'; choose.textContent = 'Use this copy';
-      choose.disabled = busy || Boolean(inventoryError) || !copy.verified;
+      choose.disabled = busy || Boolean(inventoryError) || (!copy.verified && managed());
       choose.addEventListener('click', () => action('use_existing_app', current, undefined, { path: copy.path }));
       row.append(detail, choose); copies.append(row);
     }
@@ -365,6 +377,7 @@
       const result = await invoke('app_inventory', { check, preview: byId('preview-channel').checked });
       acceptInventory(result);
       byId('catalog-status').textContent = !inventory.supported ? `App management is not supported on ${platformLabel()} in this build.`
+        : !managed() ? `Installed apps checked. On ${platformLabel()}, install apps yourself; Hub opens the copy you approve.`
         : inventory.apps.some(app => app.checkWarning) ? 'Some update checks failed. Last verified releases remain available.'
         : check ? 'Update check complete. Installation always needs your approval.' : 'Installed apps checked.';
       succeeded = true;
@@ -503,6 +516,7 @@
       return refresh(true);
     }
     if (state?.installBlocked && !(state.installed && state.trusted && !state.updateAvailable)) return refresh(true);
+    if (state && !managed() && !(state.installed && state.trusted)) return open(`${current}-releases`);
     if (state) action(state.installed && state.trusted && !state.updateAvailable ? 'open_app' : 'install_app');
   });
   byId('download-button').addEventListener('click', () => action('download_app'));

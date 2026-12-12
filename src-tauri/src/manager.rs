@@ -67,6 +67,8 @@ pub struct AppState {
     pub detected_copies: Vec<DetectedCopy>,
     pub hosted_preview: Option<&'static str>,
     pub hosted_compatible: Option<bool>,
+    /// Linux: the user installs this app and approves the exact copy Hub opens.
+    pub user_approved: bool,
 }
 
 #[derive(Serialize)]
@@ -97,12 +99,114 @@ fn detected_copies(app: AppId) -> Vec<DetectedCopy> {
 #[derive(Serialize)]
 pub struct Snapshot {
     pub supported: bool,
+    /// False where Hub cannot install or update apps itself (Linux).
+    #[serde(rename = "managedInstalls")]
+    pub managed_installs: bool,
     pub apps: Vec<AppState>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Adoption {
     path: PathBuf,
+    /// Linux only: the SHA-256 of the executable the user approved. Hub opens
+    /// that exact file and asks again if it changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approved_sha256: Option<String>,
+}
+
+fn approved_adoption(app: AppId) -> Result<Option<Adoption>, String> {
+    let record = root()?.join(format!("{}.json", app.id()));
+    if !record.exists() {
+        return Ok(None);
+    }
+    let adoption: Adoption = serde_json::from_slice(&bounded_read(&record, 4096)?)
+        .map_err(|_| "The saved app location is invalid. Choose the app again.")?;
+    Ok(adoption
+        .approved_sha256
+        .as_deref()
+        .is_some_and(catalog::hash_valid)
+        .then_some(adoption))
+}
+
+/// Checks a user-approved copy and returns its path, or the reason it can't be opened.
+fn approved_copy(app: AppId) -> Result<Option<PathBuf>, String> {
+    let Some(adoption) = approved_adoption(app)? else {
+        return Ok(None);
+    };
+    if !adoption.path.is_file() {
+        return Err(format!(
+            "The {} copy you chose is missing. Choose it again with Use existing app.",
+            app.name()
+        ));
+    }
+    platform::reject_links(&adoption.path)?;
+    if adoption.approved_sha256.as_deref() != Some(file_hash(&adoption.path)?.as_str()) {
+        return Err(format!("The {} copy you chose has changed since you approved it, for example after an update. Choose it again with Use existing app to approve this version.", app.name()));
+    }
+    Ok(Some(adoption.path))
+}
+
+fn user_approved_state(app: AppId) -> AppState {
+    let mut state = AppState {
+        app,
+        installed_version: None,
+        available_version: String::new(),
+        installed: false,
+        trusted: false,
+        running: false,
+        update_blockers: Vec::new(),
+        update_available: false,
+        downloaded: false,
+        issue: None,
+        check_warning: None,
+        installer_interactive: false,
+        install_blocked: None,
+        required_hub_version: None,
+        installed_path: None,
+        detected_copies: Vec::new(),
+        hosted_preview: None,
+        hosted_compatible: None,
+        user_approved: platform::user_approved_app(app),
+    };
+    if !state.user_approved {
+        state.issue = Some(format!(
+            "{} isn't available through Hub on this platform.",
+            app.name()
+        ));
+        return state;
+    }
+    match approved_copy(app) {
+        Ok(Some(path)) => {
+            state.installed = true;
+            state.trusted = true;
+            // No updates are offered here, so running copies are status only, not
+            // blockers. An AppImage runs from a temporary mount, so it is reported
+            // as another copy of the approved file.
+            if let Ok(running) = platform::running(app, &path) {
+                state.running = !running.gui.is_empty() || running.server || running.other_copy;
+            }
+            state.installed_path = Some(path);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            state.installed = approved_adoption(app)
+                .ok()
+                .flatten()
+                .is_some_and(|a| a.path.is_file());
+            state.issue = Some(error);
+        }
+    }
+    if !state.trusted {
+        state.detected_copies = platform::user_approved_candidates(app)
+            .into_iter()
+            .map(|path| DetectedCopy {
+                path,
+                version: None,
+                verified: false,
+            })
+            .collect();
+    }
+    state
 }
 
 fn root() -> Result<PathBuf, String> {
@@ -344,8 +448,17 @@ impl Manager {
 
     pub fn snapshot(&self, check: bool, preview: bool) -> Result<Snapshot, String> {
         if !platform::managed_installs_supported() {
+            if platform::user_approved_apps_supported() {
+                let _operation = self.begin()?;
+                return Ok(Snapshot {
+                    supported: true,
+                    managed_installs: false,
+                    apps: AppId::ALL.into_iter().map(user_approved_state).collect(),
+                });
+            }
             return Ok(Snapshot {
                 supported: false,
+                managed_installs: false,
                 apps: Vec::new(),
             });
         }
@@ -402,6 +515,7 @@ impl Manager {
                 detected_copies: Vec::new(),
                 hosted_preview: crate::hosted::preview_mode(app),
                 hosted_compatible: None,
+                user_approved: false,
             };
             match installed(app) {
                 Ok(Some((path, known))) => {
@@ -449,6 +563,7 @@ impl Manager {
             .map_err(|_| "Release state is unavailable.")? = selected;
         Ok(Snapshot {
             supported: true,
+            managed_installs: true,
             apps: states,
         })
     }
@@ -521,6 +636,9 @@ impl Manager {
         progress: impl Fn(Progress),
     ) -> Result<String, String> {
         let _operation = self.begin()?;
+        if !platform::managed_installs_supported() {
+            return Err("Hub can't download apps on this platform. Get the app from its GitHub releases page.".into());
+        }
         let release = self.selected(app, &version)?;
         if let Some(reason) = release.install_block_reason(app) {
             return Err(reason);
@@ -554,7 +672,7 @@ impl Manager {
     ) -> Result<String, String> {
         let _operation = self.begin()?;
         if !platform::managed_installs_supported() {
-            return Err("App installation is available on Windows x64 only in this build.".into());
+            return Err("Hub can't install apps on this platform. Install the app yourself, then choose Use existing app.".into());
         }
         let release = self.selected(app, &version)?;
         if let Some(reason) = release.install_block_reason(app) {
@@ -656,6 +774,7 @@ impl Manager {
             &root()?.join(format!("{}.json", app.id())),
             &serde_json::to_vec(&Adoption {
                 path: target.clone(),
+                approved_sha256: None,
             })
             .unwrap(),
         )?;
@@ -674,6 +793,9 @@ impl Manager {
         &self,
         app: AppId,
     ) -> Result<Option<(PathBuf, catalog::Release)>, String> {
+        if platform::user_approved_apps_supported() {
+            return Err("Opening this app inside Hub isn't available on this platform yet. Use Open app instead.".into());
+        }
         match installed(app)? {
             Some((path, Some(release))) => Ok(Some((path, release))),
             Some((_, None)) => Err(
@@ -686,6 +808,18 @@ impl Manager {
 
     pub fn open(&self, app: AppId) -> Result<String, String> {
         let _operation = self.begin()?;
+        if platform::user_approved_apps_supported() {
+            if !platform::user_approved_app(app) {
+                return Err(format!(
+                    "{} isn't available through Hub on this platform.",
+                    app.name()
+                ));
+            }
+            let path = approved_copy(app)?
+                .ok_or("Choose your installed copy with Use existing app first.")?;
+            open_approved(app, &path)?;
+            return Ok(format!("Opened {}.", app.name()));
+        }
         let (path, known) = installed(app)?.ok_or("This app is not installed.")?;
         if known.is_none() {
             return Err(
@@ -701,6 +835,9 @@ impl Manager {
         if !path.is_absolute() || !path.is_file() {
             return Err("Choose an existing app executable.".into());
         }
+        if platform::user_approved_apps_supported() {
+            return approve_copy(app, path);
+        }
         let hash = file_hash(&path)?;
         if known_executable(app, &hash)?.is_none() {
             return Err(
@@ -713,11 +850,27 @@ impl Manager {
         }
         atomic_write(
             &root()?.join(format!("{}.json", app.id())),
-            &serde_json::to_vec(&Adoption { path }).unwrap(),
+            &serde_json::to_vec(&Adoption {
+                path,
+                approved_sha256: None,
+            })
+            .unwrap(),
         )
     }
 
     pub fn select_detected(&self, app: AppId, path: PathBuf) -> Result<(), String> {
+        if platform::user_approved_apps_supported() {
+            if !platform::user_approved_candidates(app)
+                .iter()
+                .any(|known| platform::same_path(known, &path))
+            {
+                return Err(
+                    "That app is no longer in the detected locations. Refresh and select it again."
+                        .into(),
+                );
+            }
+            return self.adopt(app, path);
+        }
         if !paths(app)?
             .iter()
             .any(|known| platform::same_path(known, &path))
@@ -729,6 +882,56 @@ impl Manager {
         }
         self.adopt(app, path)
     }
+}
+
+/// Records the exact executable the user chose. Callers must have the user's
+/// explicit approval, because Linux builds have no signed release entry.
+fn approve_copy(app: AppId, path: PathBuf) -> Result<(), String> {
+    if !platform::user_approved_app(app) {
+        return Err(format!(
+            "{} isn't available through Hub on this platform.",
+            app.name()
+        ));
+    }
+    platform::reject_links(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&path)
+            .map_err(|_| "The selected app could not be inspected.")?
+            .permissions()
+            .mode();
+        if mode & 0o111 == 0 {
+            return Err("The selected file isn't executable. For an AppImage, allow it to run as a program (chmod +x) and choose it again.".into());
+        }
+    }
+    let approved_sha256 = Some(file_hash(&path)?);
+    atomic_write(
+        &root()?.join(format!("{}.json", app.id())),
+        &serde_json::to_vec(&Adoption {
+            path,
+            approved_sha256,
+        })
+        .unwrap(),
+    )
+}
+
+fn open_approved(app: AppId, path: &Path) -> Result<(), String> {
+    let running = platform::running(app, path)?;
+    if running.other_copy || !running.gui.is_empty() {
+        return Err(format!(
+            "{} is already open. Switch to its window instead of opening a duplicate.",
+            app.name()
+        ));
+    }
+    let mut child = platform::command(path)
+        .spawn()
+        .map_err(|_| "The app could not be opened.")?;
+    // Reap the app when it exits so a defunct entry can't block later checks.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 fn open_verified(app: AppId, path: &Path) -> Result<(), String> {

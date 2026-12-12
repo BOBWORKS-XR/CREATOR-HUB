@@ -12,6 +12,9 @@ async function load(page, launchView = 'hub', options = {}) {
     window.inventory = { supported: true, apps: ['mcp', 'setup'].map(app => ({ app, installed: false, trusted: false, availableVersion: app === 'mcp' ? '2.6.0' : '0.2.2', downloaded: false, issue: null, installerInteractive: true })) };
     if (options.updateAvailable) Object.assign(window.inventory.apps[0], { installed: true, trusted: true, installedVersion: '2.5.0', updateAvailable: true });
     if (options.blockers) window.inventory.apps[0].updateBlockers = options.blockers;
+    if (options.linux) window.inventory = { supported: true, managedInstalls: false, apps: [
+      { app: 'mcp', installed: false, trusted: false, availableVersion: '', downloaded: false, issue: null, userApproved: true, detectedCopies: [{ path: '/usr/bin/creator-works-mcp-launcher', version: null, verified: false }] },
+      { app: 'setup', installed: false, trusted: false, availableVersion: '', downloaded: false, issue: "Creator Project Setup isn't available through Hub on this platform.", userApproved: false, detectedCopies: [] }] };
     window.__TAURI__ = { event: { listen: async (name, handler) => { window.events[name] = handler; return () => {}; } }, core: { invoke: async (command, args) => {
       window.calls.push({ command, args });
       if (command === 'get_launch_request') return { view: launchView, revision: 0 };
@@ -42,7 +45,7 @@ async function load(page, launchView = 'hub', options = {}) {
   await page.goto('http://127.0.0.1:4188');
   if (options.freshTerms) return;
   await expect.poll(() => page.evaluate(() => window.calls.some(c => c.command === 'app_inventory' && c.args.check))).toBe(true);
-  await expect(page.locator('#catalog-status')).toHaveText(/^(Update check complete\. Installation always needs your approval\.|Installed apps checked\.)$/);
+  await expect(page.locator('#catalog-status')).toHaveText(/^(Update check complete\. Installation always needs your approval\.|Installed apps checked\.|Installed apps checked\. On .+, install apps yourself; Hub opens the copy you approve\.)$/);
   if (launchView === 'hub') await page.locator('#hub-pages [data-view="hub"]').click();
 }
 
@@ -771,3 +774,35 @@ for (const width of [940, 560, 390]) {
     expect(await page.evaluate(() => window.calls.some(c => c.command === 'install_app'))).toBe(false);
   });
 }
+
+test('Linux offers user-approved MCP without downloads, installs or project setup', async ({ page }) => {
+  await load(page, 'mcp', { linux: true });
+  await expect(page.locator('#status-mcp')).toHaveText('Not installed');
+  await expect(page.locator('#status-setup')).toHaveText(/^Not available on /);
+  await expect(page.locator('#menu-download-mcp')).toBeHidden();
+  await expect(page.locator('#download-button')).toBeHidden();
+  await expect(page.locator('#install-options')).toBeHidden();
+  await expect(page.locator('#primary-label')).toHaveText('Get from GitHub');
+  await expect(page.locator('#adopt-button')).toBeEnabled();
+  const copy = page.locator('#detected-copies .detected-copy');
+  await expect(copy).toContainText('Found on this computer');
+  await expect(copy.locator('button')).toBeEnabled();
+  await page.evaluate(() => { window.calls = []; });
+  await page.locator('#release-button').click();
+  await expect.poll(() => page.evaluate(() => window.calls.map(c => c.command))).toEqual(['open_resource']);
+  expect(await page.evaluate(() => window.calls[0].args)).toEqual({ resource: 'mcp-releases' });
+  await page.evaluate(() => { window.calls = []; Object.assign(window.inventory.apps[0], { installed: true, trusted: true, installedPath: '/home/me/Apps/Creator-Works-MCP.AppImage', detectedCopies: [] }); });
+  await copy.locator('button').click();
+  await expect(page.locator('#status-mcp')).toHaveText('Installed · approved by you');
+  await expect(page.locator('#primary-label')).toHaveText('Open app');
+  await expect(page.locator('#host-mcp-button')).toBeHidden();
+  await page.evaluate(() => { window.calls = []; });
+  await page.locator('#release-button').click();
+  await expect.poll(() => page.evaluate(() => window.calls.map(c => c.command)[0])).toBe('open_app');
+  expect(await page.evaluate(() => window.calls.some(c => ['download_app', 'install_app', 'start_hosted_app'].includes(c.command)))).toBe(false);
+  await page.locator('#suite-trigger').click();
+  await page.locator('#suite-menu [data-view="setup"]').click();
+  await expect(page.locator('#compatibility-detail')).toContainText('Install Unity from your preferred source');
+  await expect(page.locator('#release-button')).toBeDisabled();
+  await expect(page.locator('#adopt-button')).toBeDisabled();
+});
