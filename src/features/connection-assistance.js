@@ -8,7 +8,7 @@ export function projectPathWarning(project) {
 }
 
 // Describe the next local step, not whether a separate AI process is connected.
-export function connectionStep({ status, project, activePath, client, label, canApply, differentRuntime }) {
+export function connectionStep({ status, project, activePath, client, label, canApply, reviewRuntime }) {
   if (!project.trim()) return ['browse', 'Choose the Unity project you want to connect.', 'Choose project'];
   if (!status) return ['check', 'Check this folder before changing its connection.', 'Check this project'];
   if (!status.project?.valid) return ['browse', 'This is not a Unity project folder. Choose the folder that contains Assets, Packages and ProjectSettings.', 'Choose project'];
@@ -38,7 +38,7 @@ export function connectionStep({ status, project, activePath, client, label, can
   if (client.id === 'claude' && p.claudeProjectEntry === 'unreadable') return ['prompt', 'Hub could not check this project\'s Claude settings. Open Claude Code in the project and check there first. Hub has not changed the file.', 'Copy connection check'];
   if (client.issue || client.supported !== true || typeof client.configured !== 'boolean') return ['client-status', "Hub could not verify this app's saved connection. Look at its status before changing it.", 'Show app status'];
   if (client.configured) return ['prompt', `Hub found saved settings for ${label}. Before changing them, ask ${label} to check that it reaches this project.`, 'Copy connection check'];
-  if (differentRuntime) return ['runtime', 'Your saved setup uses a different copy of MCP. Keep it if intentional, or review switching to the copy included with Hub before connecting this app.', 'Review MCP choice'];
+  if (reviewRuntime) return ['runtime', 'Review which copy of MCP to use before connecting this app.', 'Review MCP choice'];
   if (activePath !== project || !canApply) return ['setup', 'Hub could not confirm a connection for this app. Review your project and selected apps before connecting.', 'Go to setup'];
   const message = client.id === 'claude'
     ? 'Claude Code may already connect through this project. Try the read-only check first. If it works, leave your settings as they are.'

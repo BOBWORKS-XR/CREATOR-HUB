@@ -30,7 +30,11 @@ export function mount(root, api) {
     </section>
     <div data-field="notice" class="feature-banner"><p>Your AI provider may charge for use. Back up your project and check changes your AI suggests.</p><label class="feature-check"><input data-field="notice-remember" type="checkbox">Don't show again</label><button data-field="notice-close" class="icon-button" type="button" title="Dismiss AI usage notice" aria-label="Dismiss AI usage notice">&#215;</button></div>
     <fieldset data-field="controls" disabled aria-label="MCP controls">
-      <section data-field="runtime-repair" class="feature-section" hidden><h3>Your setup points to a different copy of MCP</h3><p>Keep it if you chose it yourself. To use the copy updated with Hub, switch below. This changes Hub's saved choice, not your Unity projects or AI app settings.</p><button data-field="repair-runtime" class="primary-button" type="button">Use MCP included with Hub</button></section>
+      <section data-field="runtime-repair" class="feature-section" hidden>
+        <h3 data-field="runtime-heading"></h3>
+        <p><span data-field="runtime-advice"></span> This only changes Hub's saved choice, not your projects or AI app settings.</p>
+        <button data-field="repair-runtime" class="primary-button" type="button">Use MCP included with Hub</button>
+      </section>
       <div class="feature-actions feature-section"><button data-field="guide" class="text-button" type="button">Connection guide</button><button data-field="check" class="icon-button" type="button" title="Check Unity connection" aria-label="Check Unity connection"><span class="icon icon-refresh" aria-hidden="true"></span></button></div>
       <div class="feature-grid">
         <section aria-label="Unity connection">
@@ -108,7 +112,7 @@ export function mount(root, api) {
     const id = $('assist-client').value;
     return connectionStep({ status: onboarding, project: $('project').value, activePath: active()?.unity_project_path,
       client: onboarding?.clients?.find(item => item.id === id), label: clients.find(([key]) => key === id)?.[1],
-      canApply: clientUi.get(id)?.apply.disabled === false, differentRuntime: !$('runtime-repair').hidden });
+      canApply: clientUi.get(id)?.apply.disabled === false, reviewRuntime: !$('runtime-repair').hidden });
   }
   function canRelink(step) {
     const id = $('assist-client').value;
@@ -247,7 +251,15 @@ export function mount(root, api) {
     $('capability-status').textContent = profileDirty ? 'Capabilities changed. Save options before applying them.' : capabilities.status;
     const selected = active();
     const server = bundledServerPath(onboarding);
-    $('runtime-repair').hidden = !server || !config || config.mcp_server_path?.replaceAll('\\', '/') === server;
+    const savedServer = config?.mcp_server_path?.replaceAll('\\', '/');
+    $('runtime-repair').hidden = !server || !config || savedServer === server;
+    if (!$('runtime-repair').hidden) {
+      const custom = !!savedServer?.trim();
+      $('runtime-heading').textContent = custom ? 'A different MCP location is saved' : 'No MCP choice saved';
+      $('runtime-advice').textContent = custom
+        ? 'Keep it if you chose it yourself, or switch to the copy included with Hub.'
+        : 'Already connected to the right project? No change needed. To use Apply, first choose the copy included with Hub.';
+    }
     $('selection').textContent = selected ? `Selected for MCP: ${selected.name} (${selected.unity_project_path}).` : 'No saved project selected for MCP.';
     if ($('project').value && $('project').value !== selected?.unity_project_path) $('selection').textContent += ` Setup draft: ${$('project').value} (not selected for MCP).`;
     $('setup').disabled = !ready || !selectedClients().length || profileDirty || !capabilities.ready;
@@ -262,7 +274,8 @@ export function mount(root, api) {
         : onboarding.project.claudeProjectRoute === 'oldProjectRouter' ? 'Update this project connection' : 'Check project connection';
       ui.apply.textContent = action;
       ui.apply.setAttribute('aria-label', projectOnly ? action : `Apply to ${clients.find(([key]) => key === id)[1]}`);
-      ui.apply.disabled = projectOnly ? !onboarding.project.valid : !ready || !active() || !checkedClient(state) || active().unity_project_path !== $('project').value || profileDirty || !capabilities.ready;
+      ui.apply.disabled = projectOnly ? !onboarding.project.valid
+        : !savedServer?.trim() || !ready || !active() || !checkedClient(state) || active().unity_project_path !== $('project').value || profileDirty || !capabilities.ready;
       ui.disconnect.disabled = projectOnly || !checkedClient(state) || !state.configured;
       ui.disconnect.hidden = projectOnly;
     }

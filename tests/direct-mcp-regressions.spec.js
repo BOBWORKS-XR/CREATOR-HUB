@@ -11,6 +11,7 @@ async function open(page, options = {}) {
     window.savedConfig = { channels, active_channel_id: '0', mcp_server_path: '/private/server.mjs', tool_groups: 'core',
       auto_start: true, enable_custom_scripts: false, allow_all_tests: true, connection_guide_version: 1,
       unrelated: { retain: ['exact', 'values'] }, ...options.config };
+    if (options.omitServerPath) delete window.savedConfig.mcp_server_path;
     window.bridgeStatuses = { '/projects/Creator': { installed: true, current: true }, '/projects/Other': { installed: true, current: false } };
     window.checkedBridge = options.checkedBridge || {};
     window.assistClients = options.assistClients || {};
@@ -853,6 +854,70 @@ test('explicit review repairs a malformed remembered receipt after rechecking ba
   await controlsLocked(page, false);
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem('creator-hub.mcp-product-review.v1')).version)).toBe(1);
   expect(await commands(page, 'save_config')).toEqual([]);
+});
+
+for (const [kind, path, managedRouting] of [
+  ['empty', '', true], ['absent', undefined, false], ['whitespace', '  ', false],
+]) test(`runtime choice: ${kind} path never implies another MCP is selected`, async ({ page }) => {
+  await open(page, { config: { mcp_server_path: path }, omitServerPath: kind === 'absent', managedRouting, claudeUserConfigured: false,
+    runtime: { bundled: true, command: 'C:/Hub/mcp/server/runtime/node.exe' } });
+  const before = await page.evaluate(() => structuredClone(savedConfig));
+  expect(Object.hasOwn(before, 'mcp_server_path')).toBe(kind !== 'absent');
+  expect(before.mcp_server_path).toBe(path);
+  const banner = field(page, 'runtime-repair');
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText('No MCP choice saved');
+  await expect(banner).not.toContainText('different copy');
+  await field(page, 'assist-client').selectOption('codex');
+  await expect(field(page, 'assist-action')).toHaveText('Copy connection check');
+  await field(page, 'assist-client').selectOption('claude');
+  await expect(field(page, 'assist-message')).not.toContainText('different copy');
+  await expect(field(page, 'assist-action')).toHaveText('Review MCP choice');
+  await field(page, 'assist-action').click();
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click(); await idle(page);
+  expect(await page.evaluate(() => savedConfig)).toEqual(before);
+  expect(await mutationCalls(page)).toEqual([]);
+});
+
+test('runtime choice: an explicit custom location is still identified', async ({ page }) => {
+  await open(page, { runtime: { bundled: true, command: 'C:/Hub/mcp/server/runtime/node.exe' } });
+  await expect(field(page, 'runtime-repair')).toContainText('different MCP location');
+  await expect(field(page, 'runtime-repair')).not.toContainText('No MCP choice saved');
+  expect(await mutationCalls(page)).toEqual([]);
+});
+
+test('runtime choice: a matching Windows path needs no repair', async ({ page }) => {
+  await open(page, { config: { mcp_server_path: 'C:\\Hub\\mcp\\server\\creator-works-mcp.mjs' },
+    runtime: { bundled: true, command: 'C:/Hub/mcp/server/runtime/node.exe' } });
+  await expect(field(page, 'runtime-repair')).toBeHidden();
+  expect(await mutationCalls(page)).toEqual([]);
+});
+
+test('runtime choice: Apply only becomes available after a missing location is saved', async ({ page }) => {
+  await open(page, { config: { mcp_server_path: '' },
+    runtime: { bundled: true, command: 'C:/Hub/mcp/server/runtime/node.exe' } });
+  const apply = page.getByRole('button', { name: 'Apply to Codex', exact: true });
+  await apply.dispatchEvent('click'); await idle(page);
+  expect(await commands(page, 'update_codex_mcp_config')).toEqual([]);
+  await expect(apply).toBeDisabled();
+  await expect(field(page, 'setup')).toBeEnabled();
+  await field(page, 'repair-runtime').click();
+  await page.getByRole('button', { name: 'Use Hub runtime', exact: true }).click(); await idle(page);
+  await expect(apply).toBeEnabled();
+  await expect(field(page, 'runtime-repair')).toBeHidden();
+  expect((await mutationCalls(page)).map(call => call.args.command)).toEqual(['save_config']);
+  await apply.click(); await idle(page);
+  const writes = await commands(page, 'update_codex_mcp_config');
+  expect(writes).toHaveLength(1);
+  expect(writes[0].args.args.mcpServerPath).toBe('C:/Hub/mcp/server/creator-works-mcp.mjs');
+});
+
+test('runtime choice: a missing location does not block a project-specific Claude review', async ({ page }) => {
+  await open(page, { config: { mcp_server_path: '' }, checkedBridge: { claudeProjectEntry: 'present', claudeProjectRoute: 'oldProjectRouter' },
+    projectOutcome: 'cancelled', runtime: { bundled: true, command: 'C:/Hub/mcp/server/runtime/node.exe' } });
+  await field(page, 'clients').getByRole('button', { name: 'Update this project connection' }).click(); await idle(page);
+  expect((await mutationCalls(page)).map(call => call.args.command)).toEqual(['review_claude_project_connection']);
+  await expect(field(page, 'assist-result')).toHaveText('No changes made.');
 });
 
 test('runtime repair does not ask a second time after a verified save', async ({ page }) => {
