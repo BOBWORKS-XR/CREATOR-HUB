@@ -77,12 +77,44 @@ async function continueMcpGuide(page) {
   }
 }
 async function checkSdkLookup(page,report,phase) {
-  const snapshot=()=>page.evaluate(()=>{
+  const snapshot=(captureChoice=false)=>page.evaluate(includeChoice=>{
     const root=document.querySelector('#feature-mcp'),field=name=>root?.querySelector('[data-field="'+name+'"]');
     return {text:field('sdk-latest')?.textContent,status:field('status')?.textContent,
       controlsDisabled:field('controls')?.disabled,buttonDisabled:field('sdk-check')?.disabled,
-      busy:root?.getAttribute('aria-busy'),errorVisible:field('error')?.hidden===false};
-  });
+      busy:root?.getAttribute('aria-busy'),errorVisible:field('error')?.hidden===false,
+      ...(includeChoice ? {mcpChoice: (function readMcpChoice(root) {
+        function one(scope, selector) {
+          const matches = scope.querySelectorAll(selector);
+          if (matches.length !== 1) throw Error('Expected exactly one MCP ' + selector);
+          return matches[0];
+        }
+        function shown(el) {
+          const box = el.getBoundingClientRect();
+          return el.hidden === false && box.width > 0 && box.height > 0 && getComputedStyle(el).visibility === 'visible';
+        }
+        const field = (name, scope = root) => one(scope, '[data-field="' + name + '"]');
+        const panel = field('runtime-repair');
+        const heading = field('runtime-heading', panel);
+        const advice = field('runtime-advice', panel);
+        const repair = field('repair-runtime', panel);
+        const direct = button => button.textContent.trim() === 'Apply' || /^Apply to\b/i.test(button.getAttribute('aria-label'));
+        return {
+          visible: [root, field('status'), panel, heading, advice, repair].every(shown),
+          formReady: field('controls').tagName === 'FIELDSET' && field('controls').disabled === false && field('error').hidden === true,
+          emptyServer: field('server').value === '', emptyProject: field('project').value === '',
+          selection: field('selection').textContent,
+          heading: heading.textContent, advice: advice.textContent,
+          conflictingMessage: /different (?:copy|MCP location)/i.test(panel.textContent),
+          repair: repair.textContent, repairEnabled: repair.tagName === 'BUTTON' && repair.disabled === false,
+          directCount: [...root.querySelectorAll('button')].filter(direct).length,
+          apply: [...field('clients').querySelectorAll('button')].filter(direct).map(button => ({
+            client: one(button.closest('.feature-client'), 'input[data-client]').dataset.client,
+            label: button.getAttribute('aria-label'), text: button.textContent,
+            visible: shown(button), disabled: button.disabled,
+          })),
+        };
+      })(root)} : {})};
+  },captureChoice);
   const evidence={phase,before:await snapshot(),manualRetry:false};
   (report.sdkLookups ||= []).push(evidence);
   try {
@@ -102,7 +134,44 @@ async function checkSdkLookup(page,report,phase) {
       assert.match(state.text,/^Latest Creator SDK: (0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/);
       evidence.mode='live';evidence.version=state.text.slice('Latest Creator SDK: '.length);
     }
-  } finally { evidence.after=await snapshot(); }
+  } finally { evidence.after=await snapshot(!!evidence.mode); }
+}
+function assertMcpChoice(report, count = 2) {
+  const phases = ['after-automatic-update', 'after-normal-restart'];
+  assert.ok(count === 1 || count === 2);
+  assert.equal(report.sdkLookups.length, count, 'MCP restart evidence count');
+  for (const [i, entry] of report.sdkLookups.entries()) {
+    const phase = phases[i];
+    assert.equal(entry.phase, phase);
+    const state = entry.after;
+    const choice = state.mcpChoice;
+    assert.ok(choice, phase + ': missing MCP snapshot');
+    assert.equal(state.status, 'Ready', phase);
+    assert.equal(state.busy, 'false', phase);
+    assert.equal(state.controlsDisabled, false, phase);
+    assert.equal(state.buttonDisabled, false, phase);
+    assert.equal(state.errorVisible, false, phase);
+    for (const key of ['visible', 'formReady', 'emptyServer', 'emptyProject', 'repairEnabled']) {
+      assert.equal(choice[key], true, phase + ': ' + key);
+    }
+    assert.equal(choice.selection, 'No saved project selected for MCP.', phase);
+    assert.equal(choice.heading, 'No MCP choice saved', phase);
+    assert.equal(choice.advice, 'Already connected to the right project? No change needed. To use Apply, first choose the copy included with Hub.', phase);
+    assert.equal(choice.conflictingMessage, false, phase);
+    assert.equal(choice.repair, 'Use MCP included with Hub', phase);
+    const clients = [['codex','Codex'], ['claude','Claude Code'], ['claudeDesktop','Claude Desktop'],
+      ['antigravity','Antigravity'], ['opencode','OpenCode']];
+    assert.equal(choice.directCount, clients.length, phase);
+    assert.equal(choice.apply.length, clients.length, phase);
+    for (const [index, [client, label]] of clients.entries()) {
+      const button = choice.apply[index];
+      assert.equal(button.client, client, phase);
+      assert.equal(button.label, 'Apply to ' + label, phase);
+      assert.equal(button.text, 'Apply', phase);
+      assert.equal(button.visible, true, phase + ': missing Apply to ' + label);
+      assert.equal(button.disabled, true, phase + ': enabled Apply to ' + label);
+    }
+  }
 }
 async function checkSdkMetadata(page,out,report,target,direct,show) {
   const checked=[];
@@ -126,6 +195,7 @@ async function checkSdkMetadata(page,out,report,target,direct,show) {
   report.sdkMetadata={checked};
   await show('mcp');await continueMcpGuide(page);
   await checkSdkLookup(page,report,'after-automatic-update');
+  assertMcpChoice(report, 1);
   report.sdkMetadata.lookupNonBlocking=true;await direct.showHome(page);
 }
 async function main() {
@@ -501,6 +571,7 @@ async function main() {
     verifyClients();
     await show('mcp'); await continueMcpGuide(page);
     await checkSdkLookup(page,report,'after-normal-restart');
+    assertMcpChoice(report, 2);
     report.sdkMetadata.afterNormalRestartLookupNonBlocking=true; await direct.showHome(page);
     report.normalRestartPreserved = true;
     report.manualCapabilityRetention = require('./sdk-retention-023.cjs').verify(
