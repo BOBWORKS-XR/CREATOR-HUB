@@ -26,7 +26,7 @@ async function load(page, { required = true, failPrepare = false, holdPrepare = 
         if (command === 'convergence_status') return window.report;
         if (command === 'keep_current_convergence') {
           if (holdKeepCurrent) await new Promise(resolve => { window.releaseKeepCurrent = resolve; });
-          if (cancelKeepCurrent) throw Error('Keep current setup cancelled. Retained records were not changed.');
+          if (cancelKeepCurrent) throw 'Nothing was changed. Your current setup was kept.';
           if (window.keepCurrentOverride) return window.keepCurrentOverride;
           window.report = { ...window.report, required: false, stage: 'review', recoveryHelp: null,
             keepCurrentAvailable: false, moveAvailable: false,
@@ -65,7 +65,7 @@ async function load(page, { required = true, failPrepare = false, holdPrepare = 
         if (command === 'prepare_convergence') {
           if (holdPrepare) await new Promise(resolve => { window.releasePrepare = resolve; });
           if (failPrepare) throw Error('Settings changed; original retained.');
-          if (window.declineImport) throw Error('Import cancelled. Existing settings were kept.');
+          if (window.declineImport) throw Error('Migration was cancelled. Existing apps and settings were kept.');
           if (window.prepareOverride) return window.prepareOverride;
           window.report = { ...window.report, stage: 'backed-up', settingsImportAvailable: false, backups: ['C:/fixture-only/exact-before-image.bak'], message: 'Backups verified. Review existing AI connections.' };
           return window.report;
@@ -676,15 +676,40 @@ test.describe('after Keep', () => {
     await start(page, kept(3, true));
     await page.evaluate(() => { window.declineImport = true; });
     await page.locator('#convergence-prepare').click();
-    await expect(page.locator('#convergence-error')).toContainText('Import cancelled');
+    await expect(page.locator('#convergence-error')).toBeHidden();
+    await expect(page.locator('#convergence-progress')).toBeVisible();
+    await expect(page.locator('#convergence-progress')).toContainText('Nothing changed');
+    await expect(page.locator('#convergence-prepare')).toBeEnabled();
     await expect(page.locator('#convergence-title')).not.toContainText(/imported/i);
     await noMove(page);
     await openMcp(page);
     await page.locator('#convergence-reopen').click();
     await expect(page.locator('#convergence-prepare')).toBeEnabled();
     await expect(page.locator('#convergence-error')).toBeHidden();
+    await expect(page.locator('#convergence-progress')).toBeHidden();
     await page.keyboard.press('Escape');
     expect(await writes(page)).toEqual([{ command: 'prepare_convergence', args: {} }]);
+  });
+
+  test('retry after declining an import still reports unexpected failures and allows a later approval', async ({ page }) => {
+    await start(page, kept(1, false));
+    const prepare = page.locator('#convergence-prepare');
+    await page.evaluate(() => { window.declineImport = true; });
+    await prepare.click();
+    await expect(page.locator('#convergence-progress')).toContainText('Nothing changed');
+    await page.evaluate(() => {
+      window.declineImport = false;
+      window.prepareOverride = { ...window.report, stage: 'complete' };
+    });
+    await prepare.click();
+    await expect(page.locator('#convergence-progress')).toBeHidden();
+    await expect(page.locator('#convergence-error')).toContainText('Import was not confirmed');
+    await page.evaluate(() => { delete window.prepareOverride; });
+    await prepare.click();
+    await expect(page.locator('#convergence-title')).toHaveText('New MCP projects imported');
+    await expect(page.locator('#convergence-error')).toBeHidden();
+    await expect(page.locator('#convergence-progress')).toBeHidden();
+    expect(await writes(page)).toHaveLength(3);
   });
 
   test('recheck can switch to recovery, new projects, connections, or normal move without stale approvals', async ({ page }) => {
@@ -805,9 +830,9 @@ test('invalid native availability fails closed', async ({ page }) => {
 test('keep current cancellation preserves the recovery view without another native action', async ({ page }) => {
   await load(page, { streamlined: true, initialRecovery: stoppedRecovery, keepCurrentAvailable: true, cancelKeepCurrent: true });
   await page.locator('#convergence-keep-current').click();
-  await expect(page.locator('#convergence-error')).toContainText('Your current setup was not confirmed');
-  await expect(page.locator('#convergence-error')).toContainText('cancelled');
-  await expect(page.locator('#convergence-error')).toContainText('No automatic retry');
+  await expect(page.locator('#convergence-error')).toBeHidden();
+  await expect(page.locator('#convergence-progress')).toBeVisible();
+  await expect(page.locator('#convergence-progress')).toContainText('Nothing changed');
   await expect(page.locator('#convergence-title')).toHaveText('Finish setting up Hub');
   await expect(page.locator('#convergence-recovery-text')).toHaveValue(stoppedRecovery);
   await expect(page.locator('#convergence-reopen')).toBeVisible();

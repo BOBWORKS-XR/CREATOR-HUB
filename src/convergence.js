@@ -137,7 +137,7 @@
         diagnostic.append(heading, detail); error.replaceChildren(message, diagnostic);
         error.hidden = false;
       }
-      function render() {
+      function render(declined = false) {
         const stage = current?.stage || 'review';
         const kept = current?.keptProjects;
         const settingsOnly = current?.required === false && (current.settingsImportAvailable || imported || kept);
@@ -250,6 +250,11 @@
           if (recovery) recovery.hidden = true;
           later.textContent = 'Continue in Hub';
         }
+        if (declined) {
+          const notice = progress || summary;
+          notice.textContent = 'Nothing changed. You can come back to this later.';
+          notice.hidden = false;
+        }
       }
       function release() {
         dialog.removeEventListener('cancel', cancel);
@@ -319,6 +324,7 @@
         if (window.CreatorHubNative !== native || native.convergencePersistence !== true) {
           showError('Native migration support changed. Existing apps are kept.'); return;
         }
+        let declined = false;
         busy = true; error.hidden = true; error.textContent = ''; render();
         try {
           const next = report(await native.invoke(command));
@@ -331,9 +337,12 @@
           imported = settingsOnly && next.stage === 'backed-up';
           current = next;
         } catch (reason) {
-          showError(reason, kept ? 'Import was not confirmed. Check again or choose Not now.' : undefined);
+          // Only the native pre-write decline is a choice, not a failed or uncertain import.
+          declined = command === 'prepare_convergence'
+            && (reason instanceof Error ? reason.message : reason) === 'Migration was cancelled. Existing apps and settings were kept.';
+          if (!declined) showError(reason, kept ? 'Import was not confirmed. Check again or choose Not now.' : undefined);
         }
-        finally { busy = false; render(); }
+        finally { busy = false; render(declined); }
       }
       function prepareClick(event) {
         event.preventDefault();
@@ -429,6 +438,7 @@
         if (window.CreatorHubNative !== native || native.convergencePersistence !== true) {
           showError('Native migration support changed. Existing data are kept.'); return;
         }
+        let declined = false;
         busy = true; phase = 'review'; error.hidden = true; error.textContent = ''; render();
         try {
           const value = await native.invoke('keep_current_convergence');
@@ -439,8 +449,9 @@
           }
           current = next; currentKept = true;
         } catch (reason) {
-          showError(reason, 'Your current setup was not confirmed. Keep the saved files and recovery records. Check again, or choose Not now to return to Hub. No automatic retry was started.');
-        } finally { busy = false; render(); }
+          declined = (reason instanceof Error ? reason.message : reason) === 'Nothing was changed. Your current setup was kept.';
+          if (!declined) showError(reason, 'Your current setup was not confirmed. Keep the saved files and recovery records. Check again, or choose Not now to return to Hub. No automatic retry was started.');
+        } finally { busy = false; render(declined); }
       }
       async function copyRecoveryClick(event) {
         event.preventDefault();
