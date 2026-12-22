@@ -1,9 +1,12 @@
 import { CREATOR_VS_NODES_SNAPSHOT } from './creator-vs-nodes-snapshot.js';
 
+export const SIDEQUEST_NODE_RESPONSE_MAX_BYTES = 32 * 1024;
+
 export const CREATOR_VS_NODE_GUIDANCE =
   'Creator SDK Unit classes from a pinned upstream source revision, not the selected installed package. ' +
   'Run get_banter_sdk_info and compare the actual package/source before authoring. Matching version numbers alone do not prove matching source. ' +
   'Ports are source-declared Definition calls, not a complete runtime inventory: inherited, conditional, helper-created and dynamic ports need Unity inspection. ' +
+  'unresolvedPorts lists unparsed keys only. metadataCoverage counts node-wide gaps before inference. Inferred hints are not verified types or defaults. ' +
   'Unknown types, keys and defaults must not be guessed. Source existence does not establish hosted runtime allowance or authorize graph changes.';
 
 export const CREATOR_VS_NODE_INDEX = {
@@ -41,6 +44,44 @@ export const CREATOR_VS_NODES = CREATOR_VS_NODES_SNAPSHOT.nodes.map(node => {
   return { ...node, limitation };
 });
 
+type CreatorNode = typeof CREATOR_VS_NODES[number];
+type CreatorPort = CreatorNode['ports'][number];
+
+function inferInlineInput(node: CreatorNode, port: CreatorPort) {
+  if (port.valueType !== null || port.typeStatus !== 'not-resolved' || port.default?.status !== 'unresolved') return;
+  const expression = port.default.expression;
+  if (!expression || node.defaultAssignments.some(a => a.field === port.field)) return;
+  if (node.ports.some(other => other !== port && other.kind === port.kind && other.key === port.key)) return;
+
+  if (/^-?\d+(?:\.\d+)?[fF]$/.test(expression)) {
+    const defaultValue = Number(expression.slice(0, -1));
+    const rounded = Math.fround(defaultValue);
+    if (!Number.isFinite(rounded) || (rounded === 0 && /[1-9]/.test(expression))) return;
+    return { status: 'inferred', verified: false, basis: 'inline-float-literal', valueType: 'float', defaultValue };
+  }
+  // A dotted member alone does not establish an enum. Keep this symbol tied to its source.
+  if (expression === 'XRNode.RightHand' && port.key === 'Hand' && node.fullType === 'BS.VisualScripting.SendHapticImpulse' &&
+      node.source.sha256 === 'ab8eeae4a6ac525f43f0b09512f2068ad86b887c895e436e9ddcca49e2e75f1e') {
+    return { status: 'inferred', verified: false, basis: 'inline-symbol', valueType: 'XRNode', defaultSymbol: expression };
+  }
+}
+
+// Project hints only into lookup responses, never the source used to generate or validate graphs.
+export function creatorNodeMetadata(node: CreatorNode) {
+  const metadataCoverage = { unresolvedDeclarations: node.unresolvedPorts.length, unresolvedInputTypes: 0,
+    unresolvedOutputTypes: 0, unresolvedInputDefaults: 0, inputsWithoutInlineDefault: 0 };
+  const ports = node.ports.map(port => {
+    if (port.kind === 'ValueOutput' && !port.valueType) metadataCoverage.unresolvedOutputTypes++;
+    if (port.kind !== 'ValueInput') return port;
+    if (!port.valueType) metadataCoverage.unresolvedInputTypes++;
+    if (port.default?.status === 'unresolved') metadataCoverage.unresolvedInputDefaults++;
+    if (port.default?.status === 'not-declared-inline') metadataCoverage.inputsWithoutInlineDefault++;
+    const inference = inferInlineInput(node, port);
+    return inference ? { ...port, inference } : port;
+  });
+  return { metadataCoverage, ports };
+}
+
 // Reviewed complete Definition bodies; a changed source hash falls back to warnings.
 // This qualifies declared ports only, never installed/hosted runtime compatibility.
 const COMPLETE_PORT_CONTRACTS: Record<string, string> = {
@@ -65,9 +106,15 @@ export function inspectCreatorCatalogPort(args: Record<string, unknown>): Record
   }
   const node = CREATOR_VS_NODES.find(node => node.fullType === args.fullType);
   if (!node) return { success: false, error: 'Type is not in the reviewed Creator Unit catalog. No port assumptions were made.' };
-  const ports = node.ports.filter(port => port.kind === args.kind && port.key === args.key);
-  if (ports.length !== 1) return { success: false, error: 'No unambiguous declared port match. It may be inherited, dynamic or absent; inspect the actual Unity graph.',
-    fullType: node.fullType, unresolvedPorts: node.unresolvedPorts, runtimeVerified: false };
-  return { success: true, source: 'creator', revision: CREATOR_VS_NODE_INDEX.revision, fullType: node.fullType, limitation: node.limitation,
-    port: ports[0], evidence: node.source, runtimeVerified: false, guidance: CREATOR_VS_NODE_GUIDANCE };
+  const { ports, metadataCoverage } = creatorNodeMetadata(node);
+  const matches = ports.filter(port => port.kind === args.kind && port.key === args.key);
+  const context = { source: 'creator', revision: CREATOR_VS_NODE_INDEX.revision, packageVersion: CREATOR_VS_NODE_INDEX.packageVersion,
+    fullType: node.fullType, unresolvedPorts: node.unresolvedPorts, metadataCoverage, runtimeVerified: false };
+  const result = matches.length === 1
+    ? { ...context, success: true, limitation: node.limitation, port: matches[0], evidence: node.source, guidance: CREATOR_VS_NODE_GUIDANCE }
+    : { ...context, success: false, error: 'No unambiguous declared port match. It may be inherited, dynamic or absent; inspect the actual Unity graph.' };
+  if (Buffer.byteLength(JSON.stringify(result)) > SIDEQUEST_NODE_RESPONSE_MAX_BYTES) {
+    return { success: false, runtimeVerified: false, error: 'Port evidence exceeds the response budget; inspect its pinned source directly.' };
+  }
+  return result;
 }

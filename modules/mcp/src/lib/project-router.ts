@@ -193,6 +193,21 @@ export class UnityProjectRouter {
     };
   }
 
+  // An inspection has no session lifetime. Don't build all routes here: that
+  // would also read unrelated Editors' state for a single-folder request.
+  inspectionConfig(projectPath: unknown): BanterMCPConfig {
+    if (typeof projectPath !== "string" || /^[\\/]{2}/.test(projectPath.trim())) {
+      throw new Error("Choose a local project folder.");
+    }
+    const root = validateSessionProject(projectPath);
+    const warnings: string[] = [];
+    const channels = readLauncherConfig(this.launcherConfigPath, warnings).channels ?? [];
+    if (warnings.length || channels.some(c => c.enabled === false && sameProjectPath(c.unity_project_path!, root))) {
+      throw new Error("Cannot verify that the project is enabled.");
+    }
+    return createConfigForProject(root, projectIdForPath(root));
+  }
+
   registerProject(projectPath: unknown): Record<string, unknown> {
     try {
       const canonical = validateSessionProject(projectPath);

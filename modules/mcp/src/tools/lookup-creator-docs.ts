@@ -19,6 +19,7 @@ interface Index { revision: string; tag?: string; checkedAt: number; pages: Page
 interface Document { text: string; hash: string; fetchedAt: number; sdkChecked?: string }
 interface Options { fetch?: typeof fetch; now?: () => number; timeoutMs?: number }
 class Refusal extends Error {}
+class IndexFormatError extends Error {}
 
 function validPath(path: unknown): path is string {
   return typeof path === "string" && path.length <= 180 &&
@@ -112,6 +113,7 @@ function createLookup(options: Options, kit: boolean) {
     const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 10000);
     const requestedAt = now();
     let networkRequests = 0;
+    const avatarSearch = kit && terms.some(term => /^avatars?$/.test(term));
 
     async function read(url: string, maxBytes: number): Promise<Uint8Array> {
       networkRequests++;
@@ -142,12 +144,21 @@ function createLookup(options: Options, kit: boolean) {
     }
     const decode = (bytes: Uint8Array) => new TextDecoder("utf-8", { fatal: true }).decode(bytes).replace(/\r\n/g, "\n");
 
+    async function readIndex(revision: string): Promise<Page[]> {
+      if (index?.revision === revision) return index.pages;
+      const bytes = await read(rawUrl(revision, kit ? "llms.txt" : "_sidebar.md"), (kit ? 128 : 64) * 1024);
+      try {
+        return (kit ? parseKitIndex : parseIndex)(decode(bytes));
+      } catch {
+        throw new IndexFormatError();
+      }
+    }
+
     async function refreshIndex(): Promise<Index> {
       const ref = JSON.parse(decode(await read(refUrl, 64 * 1024)));
       if (kit) {
         const release = stableKitTag(ref);
-        const pages = index?.revision === release.revision ? index.pages
-          : parseKitIndex(decode(await read(rawUrl(release.revision, "llms.txt"), 128 * 1024)));
+        const pages = await readIndex(release.revision);
         return { ...release, pages, checkedAt: now() };
       }
       if (ref?.ref !== "refs/heads/feature/greenfield" || ref?.object?.type !== "commit" ||
@@ -155,8 +166,7 @@ function createLookup(options: Options, kit: boolean) {
         throw new Error("The documentation source revision could not be verified.");
       }
       const revision: string = ref.object.sha;
-      const pages = index?.revision === revision ? index.pages
-        : parseIndex(decode(await read(rawUrl(revision, "_sidebar.md"), 64 * 1024)));
+      const pages = await readIndex(revision);
       return { revision, pages, checkedAt: now() };
     }
 
@@ -189,6 +199,9 @@ function createLookup(options: Options, kit: boolean) {
         selected = index.pages.filter(page => !stale || documents.has(page.path)).map(page => {
           if (kit) {
             const coverage = score(`${page.title} ${page.summary}`, terms);
+            // A world guide mentioning avatars isn't a guide to creating one.
+            // Keep multi-topic matches, e.g. a wall that stops props but not avatars.
+            if (avatarSearch && coverage <= 1 && !/(^|-)avatars?(-|$)/.test(page.title)) return { page, rank: 0 };
             return { page, rank: coverage * (terms.length + 1) + score(page.title, terms) };
           }
           const bundled = CREATOR_DOCS_SNAPSHOT.pages.find(item => item.path === page.path);
@@ -258,19 +271,23 @@ function createLookup(options: Options, kit: boolean) {
         ...(kit ? { source: "kit", tag: index.tag } : { bundledRevision: CREATOR_DOCS_SNAPSHOT.revision }),
         networkRequests, indexedPages: index.pages.length,
         searchedPages: selected.map(page => page.path), entries, guidance: GUIDANCE,
+        ...(avatarSearch && !entries.length ? { suggestedLookup: { source: "sdk", query: "custom avatars" } } : {}),
         searchScope: kit ? "Community Kit guide names and summaries at the highest stable version in the first 30 tags. Not the installed Kit. sdkChecked is the guide's stated SDK, not a compatibility guarantee."
           : "Current page titles/paths, bundled text and local topic aliases rank at most three pages. Only those pages are fetched; this does not search every live page body. Alias matches do not establish an API or authentication capability. No results do not prove the topic is absent.",
         continuation: "Read an exact indexed path from the same source with revision, contentHash and nextOffset as startOffset. Offsets count UTF-16 characters after LF normalization. refresh=true rechecks the upstream revision now; otherwise checks are cached for five minutes. Reuse unchanged excerpts during a task." });
     } catch (error) {
       // Fetch errors and JSON parse failures can contain server bytes or local proxy details.
+      const reason = controller.signal.aborted ? "timeout" : error instanceof Refusal ? "request-refused"
+        : error instanceof IndexFormatError ? "index-format" : "source-unavailable";
       const message = controller.signal.aborted ? "Documentation request timed out."
-        : error instanceof Refusal ? error.message : "The documentation source could not be reached or verified. Try again later.";
-      if (kit) return bounded({ success: false, mode: "unavailable", source: "kit", siteUrl, networkRequests,
+        : error instanceof Refusal ? error.message : error instanceof IndexFormatError ? "The guide list has an unsupported format."
+        : "The documentation source could not be reached or verified. Try again later.";
+      if (kit) return bounded({ success: false, mode: "unavailable", source: "kit", siteUrl, networkRequests, reason,
         error: message, guidance: GUIDANCE, fallback: "Use installed Kit guides or get_mcp_reference for bundled SDK guidance. They are not a live Kit result." });
       const fallbackAllowed = !(error instanceof Refusal) && offset === 0 && args.revision === undefined && args.contentHash === undefined;
       const fallback = fallbackAllowed ? getMCPReference({ source: "creator-docs", query: query || path, limit: 1 }) : undefined;
       return bounded({ success: false, mode: fallback ? "offline-fallback" : "unavailable", siteUrl: SITE,
-        error: message, networkRequests, guidance: GUIDANCE,
+        error: message, reason, networkRequests, guidance: GUIDANCE,
         ...(fallback ? { warning: "Live lookup failed. The following is the bundled offline snapshot, not checked current documentation.",
           bundledRevision: CREATOR_DOCS_SNAPSHOT.revision, fallback } : {}) });
     } finally { clearTimeout(timer); active = false; }

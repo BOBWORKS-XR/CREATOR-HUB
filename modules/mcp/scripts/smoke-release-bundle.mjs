@@ -108,7 +108,8 @@ try {
     method: "notifications/initialized",
   })}\n`);
   const tools = await request({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
-  assert.equal(tools.result?.tools?.length, 57);
+  assert.equal(tools.result?.tools?.length, 58);
+  assert.equal(tools.result.tools.find(t => t.name === "inspect_unity_project")?.annotations?.readOnlyHint, true);
   const liveDocsTool = tools.result.tools.find((tool) => tool.name === "lookup_creator_docs");
   assert.ok(liveDocsTool);
   assert.equal(liveDocsTool.annotations?.readOnlyHint, true);
@@ -148,8 +149,23 @@ try {
   assert.match(rejected.error, /indexed relative \.md path/);
   assert.equal(rejected.networkRequests, undefined, "Invalid source refused before networking");
   const call = (id, name, args) => request({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
+  const second = path.join(temporaryDirectory, "unregistered");
+  for (const dir of ["Assets", "Packages", "ProjectSettings"]) mkdirSync(path.join(second, dir), { recursive: true });
+  writeFileSync(path.join(second, "ProjectSettings", "ProjectVersion.txt"), "m_EditorVersion: 6000.3.21f1\n");
+  writeFileSync(path.join(second, "Packages", "manifest.json"), JSON.stringify({dependencies:{"com.sidequest.creator-sdk":"4.0.48"}}));
+  const preview = await call(14, "inspect_unity_project", { projectPath: second });
+  const check = JSON.parse(preview.result.content[0].text);
+  assert.equal(check.success, true);
+  assert.equal(check.packages[0].requestedVersion, "4.0.48");
+  assert.equal(check.bridge.ready, false);
+  const haptics = await call(15, "search_sidequest_vs_nodes", { projectPath: second, query: "SendHapticImpulse", source: "creator" });
+  const inspected = JSON.parse(haptics.result.content[0].text);
+  assert.deepEqual(inspected.projectEvidence, check);
+  assert.equal(inspected.nodes[0].metadataCoverage.unresolvedInputTypes, 3);
+  assert.deepEqual(readdirSync(second).sort(), ["Assets", "Packages", "ProjectSettings"]);
   const status = await call(12, "get_bridge_status", {});
   const runtime = JSON.parse(status.result.content[0].text);
+  assert.equal(runtime.project.path, project);
   assert.equal(runtime.mcpServerVersion, packageVersion);
   assert.equal(runtime.ready, false, "Reporting the responding version does not require or imply a live Editor");
   const porting = await call(13, "get_mcp_reference", { source: "udon-porting", query: "arity", limit: 1 });

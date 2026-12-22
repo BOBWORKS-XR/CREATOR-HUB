@@ -21,12 +21,19 @@ export function creatorDocsPageGuidance(path: string): string | undefined {
   return undefined;
 }
 
+function pointerReach(terms: string[]): boolean {
+  return terms.includes('bspointerrange') || (terms.includes('pointer') && terms.some(t => /^(?:reach|range|layer|raycaster)$/.test(t)));
+}
+
 function preferredPages(query: string): Map<string, number> {
   const terms = creatorDocsTerms(query);
   const has = (pattern: RegExp) => terms.some(term => pattern.test(term));
   const result = new Map<string, number>();
   const inventory = terms.includes('inventory');
-  if (inventory && has(/^(?:objects?|capacity|limits?|size)$/) && !has(/^(?:saves?|saving|progress|private|persist|localstorage)$/)) {
+  if (has(/^avatars?$/) && !has(/^(?:walkthrough|tokens?|jwt|credentials?|storage|saves?|saving)$/)) {
+    result.set('building-in-unity/custom-avatars.md', 40);
+    if (has(/^(?:scripts?|trust|trusted)$/)) result.set('safety-levels/scripts.md', 50);
+  } else if (inventory && has(/^(?:objects?|capacity|limits?|size)$/) && !has(/^(?:saves?|saving|progress|private|persist|localstorage)$/)) {
     result.set('building-in-unity/inventory-objects.md', 12);
   } else if ((inventory && terms.includes('private')) ||
       has(/^(?:auth(?:entication|enticated|orization)?|token|tokens|jwt|credentials?|signedin|signin|login|playerprefs|storage|persist(?:ence|ent|filebridge|fileset|fileget)?|durable|saves?|saving|progress)$/)) {
@@ -35,6 +42,9 @@ function preferredPages(query: string): Map<string, number> {
   } else if (inventory) {
     // Break the title tie with the inventory walkthrough without outweighing an explicit "walkthrough".
     result.set('building-in-unity/inventory-objects.md', 1);
+  }
+  if (pointerReach(terms)) {
+    result.set('components/ui-system.md', 40);
   }
   if (has(/^(?:mcp|agents?)$/)) {
     result.set('reference/ai-agents-mcp.md', 40);
@@ -55,8 +65,12 @@ export function scoreCreatorDocsSection(path: string, title: string, text: strin
   const lower = `${title}\n${text}`.toLowerCase();
   const direct = terms.filter(term => lower.includes(term)).length;
   const pageWeight = preferredPages(query).get(path) ?? 0;
-  const auth = terms.some(term => /^(?:auth|authenticated|authentication|token|tokens|jwt|credentials?|signin|login|signedin)$/.test(term));
-  const sectionHint = pageWeight && /world files|rules and limits|no built-in|localstorage/i.test(lower) ? 8 : 0;
+  const storage = path === 'javascript-api/saving-data.md' || path === 'multiplayer/overview.md';
+  const auth = storage && terms.some(term => /^(?:auth|authenticated|authentication|token|tokens|jwt|credentials?|signin|login|signedin)$/.test(term));
+  let sectionHint = storage && pageWeight && /world files|rules and limits|no built-in|localstorage/i.test(lower) ? 8 : 0;
+  if (path === 'components/ui-system.md' && pointerReach(terms) && lower.includes('bspointerrange')) sectionHint = 20;
+  if (path === 'building-in-unity/custom-avatars.md' && terms.some(t => /^(?:login|signin|tab|builder)$/.test(t)) &&
+      /sign in|signed in/.test(lower) && lower.includes('avatars')) sectionHint = 20;
   return pageWeight + direct + terms.filter(term => title.toLowerCase().includes(term)).length * 4 +
     sectionHint + (auth && /signed in|owner|no built-in/i.test(lower) ? 12 : 0);
 }

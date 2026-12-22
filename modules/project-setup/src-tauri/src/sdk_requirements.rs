@@ -229,19 +229,22 @@ struct Selection<T> {
 struct LockedVersion {
     version: String,
     source: Option<String>,
+    url: Option<String>,
 }
 
 struct SdkReference {
     version: Option<String>,
     allow_cache: bool,
+    registry_url: Option<String>,
 }
 
 impl SdkReference {
-    fn new(reference: &str, source: Option<&str>) -> Self {
+    fn new(reference: &str, source: Option<&str>, registry_url: Option<String>) -> Self {
         let version = exact_version(reference).ok();
         Self {
             allow_cache: version.is_some() && matches!(source, None | Some("registry")),
             version,
+            registry_url,
         }
     }
 }
@@ -253,7 +256,7 @@ fn manifest_reference(bytes: &[u8]) -> Result<Option<SdkReference>, String> {
     Ok(doc
         .dependencies
         .get(PACKAGE_NAME)
-        .map(|v| SdkReference::new(v, None)))
+        .map(|v| SdkReference::new(v, None, None)))
 }
 
 fn lock_reference(bytes: &[u8]) -> Result<Option<SdkReference>, String> {
@@ -263,7 +266,7 @@ fn lock_reference(bytes: &[u8]) -> Result<Option<SdkReference>, String> {
     Ok(doc
         .dependencies
         .get(PACKAGE_NAME)
-        .map(|v| SdkReference::new(&v.version, v.source.as_deref())))
+        .map(|v| SdkReference::new(&v.version, v.source.as_deref(), v.url.clone())))
 }
 
 fn plain(metadata: &Metadata) -> bool {
@@ -487,6 +490,21 @@ fn provided_manifest_path(path: &Path, byte_length: usize) -> Result<bool, Metad
     Ok(true)
 }
 
+pub(crate) fn embedded_package_name(directory: &Path) -> Result<Option<String>, String> {
+    #[derive(Deserialize)]
+    struct Identity {
+        name: String,
+    }
+
+    let path = directory.join("package.json");
+    let Some(bytes) = read(&path, MAX_METADATA_BYTES).map_err(MetadataError::message)? else {
+        return Ok(None);
+    };
+    serde_json::from_slice::<Identity>(&bytes)
+        .map(|package| Some(package.name))
+        .map_err(|_| format!("Cannot verify embedded package identity: {}", path.display()))
+}
+
 fn local_document(path: &Path, expected: &str) -> Result<Option<Requirements>, MetadataError> {
     let Some(bytes) = read(path, MAX_METADATA_BYTES)? else {
         return Ok(None);
@@ -497,7 +515,8 @@ fn local_document(path: &Path, expected: &str) -> Result<Option<Requirements>, M
     }
 }
 
-/// No network or writes. Missing, unreadable or untrusted metadata is advisory None.
+/// Offline repair requirements. A clean registry cache miss can supply scope-only
+/// dependencies; unreadable or untrusted metadata remains advisory None.
 /// Err is reserved for physical path, link, size or inspection-race safety failures.
 pub fn installed(root: &Path, expected_version: &str) -> Result<Option<Requirements>, String> {
     local_inspection_result(installed_inner(root, expected_version, None))
@@ -582,9 +601,29 @@ fn installed_inner(
     if references.iter().flatten().any(|r| !r.allow_cache) {
         return Ok(None);
     }
+    // Greenfield /com.sidequest.creator-sdk/4.0.48 declares these two packages.
+    // Only fill a clean cache miss, never override local metadata or infer Unity pins.
+    let uncached = || {
+        if expected != "4.0.48" || references[0].is_none() {
+            return None;
+        }
+        if let Some(url) = references[1].as_ref().and_then(|r| r.registry_url.as_deref()) {
+            if url.trim_end_matches('/') != crate::logic::REGISTRY_URL {
+                return None;
+            }
+        }
+        Some(Requirements {
+            version: expected.clone(),
+            unity_version: None,
+            dependencies: BTreeMap::from([
+                ("com.sidequest.flexabody".into(), "0.0.39".into()),
+                ("com.gator-dragon-games.jigglephysics".into(), "16.0.7".into()),
+            ]),
+        })
+    };
     let cache = root.join("Library/PackageCache");
     if !check_path(&cache)? {
-        return Ok(None);
+        return Ok(uncached());
     }
     if !cache.is_dir() {
         return Err(MetadataError::Unsafe(
@@ -653,7 +692,7 @@ fn installed_inner(
         }
         result = Some(parsed);
     }
-    Ok(result)
+    Ok(result.or_else(uncached))
 }
 
 fn endpoint(version: Option<&str>) -> Result<reqwest::Url, String> {

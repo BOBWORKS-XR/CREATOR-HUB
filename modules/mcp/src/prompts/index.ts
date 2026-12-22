@@ -148,6 +148,10 @@ get_banter_sdk_info to identify the selected SDK. Use get_mcp_reference with
 source manual for the exact serialization rule needed; its compatibility
 corrections override conflicting older examples. For SideQuest custom nodes,
 use search_sidequest_vs_nodes to retrieve only the relevant definitions.
+Compare its catalogue version with the project's SDK. Check metadataCoverage
+even when unresolvedPorts is empty. Inferred hints are not verified ports.
+For another folder, use inspect_unity_project if offered. It does not select
+that project. Verify the selected project and Editor before any changes.
 Continue partial reference entries when needed and reuse unchanged excerpts
 already available in this task. Complete catalogs are for explicitly requested
 exhaustive audits. Use the smallest graph possible. Run validate_vs_graph

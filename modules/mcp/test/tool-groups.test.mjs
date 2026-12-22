@@ -20,7 +20,7 @@ test("tool groups cover every registered tool", () => {
     for (const name of TOOL_GROUP_MEMBERSHIP[group]) covered.add(name);
   }
 
-  assert.equal(allTools.length, 57);
+  assert.equal(allTools.length, 58);
   assert.deepEqual([...covered].sort(), [...allTools].sort());
 });
 
@@ -75,6 +75,12 @@ test("limited selections retain project routing and expose only selected capabil
   assert.deepEqual(minimalNames.sort(), [...ALWAYS_AVAILABLE_TOOLS].sort());
 
   const coreNames = new Set(registerTools(parseToolGroupSelection("core")).map((tool) => tool.name));
+  assert.ok(!coreNames.has("inspect_unity_project"));
+  for (const group of ["read", "creator", "banter", "author"]) {
+    const inspect = registerTools(parseToolGroupSelection(group)).find(tool => tool.name === "inspect_unity_project");
+    assert.equal(inspect?.annotations.readOnlyHint, true);
+    assert.deepEqual(inspect.inputSchema.required, ["projectPath"]);
+  }
   assert.ok(coreNames.has("query_project_state"));
   assert.ok(coreNames.has("create_gameobject"));
   assert.ok(coreNames.has("set_asset_reference"));

@@ -1,11 +1,13 @@
 import { BANTER_CUSTOM_VS_NODES, type BanterCustomVSNode } from '../resources/banter-custom-vs-nodes.js';
-import { CREATOR_VS_NODES, CREATOR_VS_NODE_GUIDANCE, CREATOR_VS_NODE_INDEX } from '../resources/creator-vs-nodes.js';
+import { CREATOR_VS_NODES, CREATOR_VS_NODE_GUIDANCE, CREATOR_VS_NODE_INDEX, creatorNodeMetadata,
+  SIDEQUEST_NODE_RESPONSE_MAX_BYTES } from '../resources/creator-vs-nodes.js';
 
-export const SIDEQUEST_NODE_RESPONSE_MAX_BYTES = 32 * 1024;
+export { SIDEQUEST_NODE_RESPONSE_MAX_BYTES };
 export const SEARCH_SIDEQUEST_VS_NODES_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
+    projectPath: { type: 'string', minLength: 1, maxLength: 4096, description: 'Optional local Unity root. Attach read-only SDK and bridge evidence without selecting it. Otherwise search the bundled catalogue only.' },
     query: { type: 'string', minLength: 1, maxLength: 128, description: 'Node name, full type, source category or declared port key/type.' },
     category: { type: 'string', minLength: 1, maxLength: 128, description: 'Exact case-insensitive source category.' },
     source: { type: 'string', enum: ['all', 'creator', 'legacy'], default: 'all', description: 'Keep Creator source definitions separate from the legacy Banter sample catalog.' },
@@ -54,7 +56,7 @@ export function searchLegacySidequestVSNodes(query: string, category?: string, l
       ({ name, fullType, category, version, isEvent, defaultValues, serializedFields })) };
 }
 
-export function searchSourceAwareSidequestVSNodes(args: Record<string, unknown>): Record<string, unknown> {
+export function searchSourceAwareSidequestVSNodes(args: Record<string, unknown>, projectEvidence?: Record<string, unknown>): Record<string, unknown> {
   if (Object.keys(args).some(key => !['query', 'category', 'limit', 'source'].includes(key))) {
     return { success: false, error: 'Unknown search fields are refused.', nodes: [] };
   }
@@ -67,7 +69,7 @@ export function searchSourceAwareSidequestVSNodes(args: Record<string, unknown>)
     if (input.category !== undefined && node.category?.toLowerCase() !== input.category.toLowerCase()) return false;
     const text = [node.name, node.fullType, node.title, node.category, ...node.ports.flatMap(port => [port.key, port.valueType || ''])].join(' ').toLowerCase();
     return terms.every(term => text.includes(term));
-  }).map(node => ({ ...node, catalogSource: 'creator', catalogRevision: CREATOR_VS_NODE_INDEX.revision }));
+  }).map(node => ({ ...node, ...creatorNodeMetadata(node), catalogSource: 'creator', catalogRevision: CREATOR_VS_NODE_INDEX.revision }));
   const legacy = source === 'creator' ? [] : legacyMatches(input.query!, input.category).map(node => ({
     name: node.name, fullType: node.fullType, category: node.category, version: node.version, isEvent: node.isEvent,
     defaultValues: node.defaultValues, serializedFields: node.serializedFields, catalogSource: 'legacy',
@@ -76,6 +78,7 @@ export function searchSourceAwareSidequestVSNodes(args: Record<string, unknown>)
   const matches = [...creator, ...legacy].sort((a, b) => rank(a, input.query!.toLowerCase()) - rank(b, input.query!.toLowerCase()) || a.fullType.localeCompare(b.fullType, 'en'));
   const nodes = matches.slice(0, input.limit);
   const result = { success: true, query: input.query, category: input.category, source, count: nodes.length,
+    ...(projectEvidence ? { projectEvidence } : {}),
     totalMatches: matches.length, truncated: matches.length > nodes.length,
     catalogSize: (source === 'legacy' ? 0 : CREATOR_VS_NODES.length) + (source === 'creator' ? 0 : Object.keys(BANTER_CUSTOM_VS_NODES).length),
     creator: { revision: CREATOR_VS_NODE_INDEX.revision, packageVersion: CREATOR_VS_NODE_INDEX.packageVersion, sourceSetSha256: CREATOR_VS_NODE_INDEX.sourceSetSha256 },

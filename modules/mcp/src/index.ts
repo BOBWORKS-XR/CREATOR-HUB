@@ -60,7 +60,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   let requestConfig;
   try {
-    requestConfig = ["list_unity_projects", "select_unity_project", "register_unity_project", "unregister_unity_project"].includes(request.params.name)
+    requestConfig = ["list_unity_projects", "select_unity_project", "register_unity_project", "unregister_unity_project",
+      "inspect_unity_project", "search_sidequest_vs_nodes"].includes(request.params.name)
       ? createConfigForProject("") : projectRouter.getActiveConfig();
   } catch (error) {
     return { isError: true, content: [{ type: "text", text: JSON.stringify({ success: false,

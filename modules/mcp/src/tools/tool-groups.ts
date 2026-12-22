@@ -46,6 +46,7 @@ export const TOOL_GROUP_MEMBERSHIP: Readonly<Record<ToolGroupName, ReadonlySet<s
     "validate_vs_graph_in_unity",
     "validate_banter_visual_scripting",
     "get_unity_packages",
+    "inspect_unity_project",
     "get_banter_sdk_info",
     "search_unity_assets",
     "discover_unity_tests",
@@ -64,6 +65,7 @@ export const TOOL_GROUP_MEMBERSHIP: Readonly<Record<ToolGroupName, ReadonlySet<s
     "validate_shader_graph",
   ]),
   author: new Set([
+    "inspect_unity_project",
     "get_mcp_reference",
     "lookup_creator_docs",
     "validate_vs_graph",
@@ -111,6 +113,7 @@ export const TOOL_GROUP_MEMBERSHIP: Readonly<Record<ToolGroupName, ReadonlySet<s
     "validate_shader_graph",
   ]),
   banter: new Set([
+    "inspect_unity_project",
     "get_mcp_reference",
     "lookup_creator_docs",
     "search_sidequest_vs_nodes",
@@ -132,6 +135,7 @@ export const TOOL_GROUP_MEMBERSHIP: Readonly<Record<ToolGroupName, ReadonlySet<s
     "validate_shader_graph",
   ]),
   creator: new Set([
+    "inspect_unity_project",
     "get_mcp_reference",
     "lookup_creator_docs",
     "search_sidequest_vs_nodes",

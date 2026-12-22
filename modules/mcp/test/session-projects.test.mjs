@@ -35,6 +35,80 @@ test("registration is explicit, deduplicated, unselected and session-only", asyn
   assert.equal(await readFile(f.launcher, "utf8"), f.saved);
   assert.equal(new UnityProjectRouter(before, f.launcher).listProjects().projects.length, 1);
 });
+test("inspect and search one unregistered project without retargeting the selected Editor", async t => {
+  const f = await fixture(t);
+  const projectPath = f.isolated, config = f.router.getActiveConfig();
+  const packages = path.join(projectPath, "Packages"), sdk = "com.sidequest.creator-sdk";
+  await mkdir(path.join(packages, "LocalBuild"), {recursive:true});
+  await writeFile(path.join(packages, "manifest.json"), JSON.stringify({dependencies:{[sdk]:"4.0.45"}}));
+  await writeFile(path.join(packages, "packages-lock.json"), JSON.stringify({dependencies:{[sdk]:{
+    version:"4.0.45",source:"registry",url:"https://invalid.test/private-marker",hash:"b".repeat(40)}}}));
+  await writeFile(path.join(packages, "LocalBuild", "package.json"), JSON.stringify({name:sdk,version:"4.0.48"}));
+  const before = await readdir(projectPath,{recursive:true});
+  const preflight = await handleToolCall("inspect_unity_project",{projectPath},config,f.router);
+  const report = JSON.parse(preflight.content[0].text);
+  assert.equal(report.success,true);
+  assert.equal(report.projectPath,projectPath);
+  assert.equal(report.packages[0].requestedVersion,"4.0.45");
+  assert.equal(report.packages[0].lockVersion,"4.0.45");
+  assert.equal(report.packages[0].embeddedVersion,"4.0.48");
+  assert.equal(report.packages[0].source,"embedded");
+  assert.equal(report.packages[0].revision,undefined);
+  assert.equal(report.bridge.installed,false);
+  assert.equal(report.bridge.ready,false);
+  assert.equal(report.unityVersion,"6000.3.27f1");
+  const nodes = await handleToolCall("search_sidequest_vs_nodes",{projectPath,query:"On",limit:25,source:"creator"},config,f.router);
+  assert.ok(Buffer.byteLength(nodes.content[0].text) <= 32768);
+  const result = JSON.parse(nodes.content[0].text);
+  assert.ok(result.nodes.length > 0);
+  assert.deepEqual(result.projectEvidence,report);
+  assert.equal(result.creator.packageVersion,report.catalogue.packageVersion);
+  assert.doesNotMatch(nodes.content[0].text,/private-marker/);
+  assert.deepEqual(await readdir(projectPath,{recursive:true}),before);
+  assert.equal(f.router.getActiveConfig().unityProjectPath,f.initial);
+  assert.deepEqual(f.router.listProjects().projects.map(row=>row.projectPath),[f.initial]);
+  assert.equal(await readFile(f.launcher,"utf8"),f.saved);
+  assert.equal((await handleToolCall("get_banter_sdk_info",{projectPath},config,f.router)).isError,true);
+});
+
+test("project preflight rejects invalid paths, disabled routes, inaccessible and malformed metadata", async t => {
+  const f = await fixture(t), config=f.router.getActiveConfig();
+  const call = (projectPath,extras={})=>handleToolCall("inspect_unity_project",{projectPath,...extras},config,f.router);
+  const pkg=path.join(f.isolated,"Packages");
+  await mkdir(pkg);
+  const manifest=path.join(pkg,"manifest.json");
+  for (const bad of ["relative-path", null, "", f.root, f.isolated]) assert.equal((await call(bad)).isError,true);
+  for (const invalid of ["{private-marker", " ".repeat(1024*1024+1)+"{}", "[]"]) {
+    await writeFile(manifest,invalid);
+    const result=await call(f.isolated);
+    assert.equal(result.isError,true);
+    assert.doesNotMatch(result.content[0].text,/private-marker/);
+  }
+  await writeFile(manifest,"{}");
+  assert.equal((await call(f.isolated,{select:true})).isError,true);
+  await writeFile(f.launcher,JSON.stringify({channels:[{unity_project_path:f.isolated,enabled:false}]}));
+  assert.equal((await call(f.isolated)).isError,true);
+  const response=await handleToolCall("search_sidequest_vs_nodes",{projectPath:f.isolated,query:"OnClick"},config,f.router);
+  assert.equal(response.isError,true);
+  assert.equal(f.router.getActiveConfig().unityProjectPath,f.initial);
+});
+
+test("preflight distinguishes a mismatched or incompatible bridge from an active Editor", async t => {
+  const f=await fixture(t), projectPath=f.isolated, config=f.router.getActiveConfig();
+  const call=async()=>JSON.parse((await handleToolCall("inspect_unity_project",{projectPath},config,f.router)).content[0].text);
+  const state=path.join(projectPath,".bantworks-mcp","state");
+  for (const dir of ["Packages","Assets/Editor",".bantworks-mcp/commands",".bantworks-mcp/state"]) await mkdir(path.join(projectPath,dir),{recursive:true});
+  await writeFile(path.join(projectPath,"Packages","manifest.json"),"{}");
+  await writeFile(path.join(projectPath,"Assets","Editor","BanterMCPBridge.cs"),"// fixture");
+  for (const [target,protocol,age,expected] of [[f.initial,1,0,false],[undefined,1,0,false],[projectPath,99,0,false],
+    [projectPath,1,3600000,false],[projectPath,1,0,true]]) {
+    await writeFile(path.join(state,"project-instance.json"),JSON.stringify({projectPath:target,protocolVersion:protocol,updatedAt:Date.now()-age}));
+    assert.equal((await call()).bridge.ready,expected);
+  }
+  assert.deepEqual(await readdir(path.join(state,"..","commands")),[]);
+  assert.equal(f.router.getActiveConfig().unityProjectPath,f.initial);
+});
+
 test("selecting a registration preserves an in-flight configuration snapshot", async t => {
   const f = await fixture(t), before = f.router.getActiveConfig();
   const registered = f.router.registerProject(f.isolated);

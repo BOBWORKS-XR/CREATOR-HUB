@@ -21,6 +21,7 @@ import {
 } from "./check-import-status.js";
 import { writeWebRootJS, WriteWebRootResult } from "./write-webroot-js.js";
 import { getBridgeStatus } from "./get-bridge-status.js";
+import { inspectUnityProject } from "./inspect-unity-project.js";
 import { encodeSerializedPropertyValue } from "./serialize-property-value.js";
 import { redactToolDiagnostics } from "../lib/diagnostic-redaction.js";
 import { readVSGraphValidationResult } from "./vs-validation-result.js";
@@ -641,11 +642,19 @@ Returns requested and resolved versions, package source, revision hash, dependen
     },
 
     {
+      name: "inspect_unity_project",
+      description: "Check one local Unity folder, even if unregistered. Read SDK requests, lock and embedded versions, catalogue identity and bridge status. Does not select, register, launch or change anything.",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      inputSchema: { type: "object", additionalProperties: false,
+        properties: { projectPath: { type: "string", minLength: 1, maxLength: 4096 } }, required: ["projectPath"] },
+    },
+    {
       name: "get_banter_sdk_info",
       description: `Detect and inspect the selected project's SideQuest SDK profile.
-The legacy tool name is retained for client compatibility. Detects com.sidequest.creator-sdk, com.sidequest.banter, hybrid, or no-SDK projects; returns profile-correct component and Visual Scripting namespaces, validator candidates, requested and resolved package provenance, Unity version, and live source coverage against the embedded catalogue. Run this before authoring SideQuest components or custom nodes. This tool is read-only and does not require the Editor to be running.`,
+For another folder use inspect_unity_project. Detects com.sidequest.creator-sdk, com.sidequest.banter, hybrid, or no-SDK projects; returns profile-correct component and Visual Scripting namespaces, validator candidates, requested and resolved package provenance, Unity version, and live source coverage against the embedded catalogue. Run this before authoring SideQuest components or custom nodes. This tool is read-only and does not require the Editor to be running.`,
       inputSchema: {
         type: "object",
+        additionalProperties: false,
         properties: {},
       },
     },
@@ -1798,7 +1807,11 @@ export async function handleToolCall(
   if (!args || typeof args !== "object" || Array.isArray(args)) {
     return { isError: true, content: [{ type: "text", text: JSON.stringify({ success: false, error: "Tool arguments must be an object. No command was sent." }) }] };
   }
-  if (["query_project_state", "get_bridge_status", "set_object_reference", "list_unity_projects",
+  if (name === "get_banter_sdk_info" && Object.keys(args).length) {
+    return { isError: true, content: [{ type: "text", text: JSON.stringify({ success: false,
+      error: "This tool checks only the selected project and takes no arguments. Use inspect_unity_project with projectPath for another folder." }) }] };
+  }
+  if (["query_project_state", "get_bridge_status", "set_object_reference", "list_unity_projects", "inspect_unity_project",
     "register_unity_project", "unregister_unity_project", "select_unity_project", "get_native_inventory"].includes(name)) {
     const schema = registerTools().find((tool) => tool.name === name)!.inputSchema;
     const unknown = Object.keys(args).filter((key) => !Object.hasOwn(schema.properties, key));
@@ -2004,9 +2017,16 @@ export async function handleToolCall(
       result = getBanterSDKInfo(config);
       break;
 
-    case "search_sidequest_vs_nodes":
-      result = searchSourceAwareSidequestVSNodes(args);
+    case "inspect_unity_project":
+      result = inspectUnityProject(projectRouter, args.projectPath);
       break;
+
+    case "search_sidequest_vs_nodes": {
+      const { projectPath, ...search } = args;
+      const evidence = Object.hasOwn(args, "projectPath") ? inspectUnityProject(projectRouter, projectPath) : undefined;
+      result = evidence && !evidence.success ? evidence : searchSourceAwareSidequestVSNodes(search, evidence);
+      break;
+    }
 
     case "search_unity_assets":
       result = await searchUnityAssets(
@@ -2307,7 +2327,7 @@ export async function handleToolCall(
   }
 
   result = redactToolDiagnostics(name, result);
-  const graphOrMutation = ["validate_vs_graph", "generate_vs_graph", "write_vs_graph", "validate_vs_graph_in_unity",
+  const graphOrMutation = ["inspect_unity_project", "search_sidequest_vs_nodes", "validate_vs_graph", "generate_vs_graph", "write_vs_graph", "validate_vs_graph_in_unity",
     "validate_banter_visual_scripting", "set_object_reference", "execute_editor_menu_item", "list_unity_projects",
     "register_unity_project", "unregister_unity_project", "select_unity_project", "get_native_inventory"].includes(name);
   const failure = typeof result === "object" && result !== null &&

@@ -18,11 +18,36 @@ export function stableKitTag(tags: unknown): { revision: string; tag: string } {
   return { tag: latest.tag, revision: latest.revision };
 }
 
+// The Kit also links to guides in its onboarding prose. Only the formal
+// Skills section (or a legacy bare list) defines the searchable inventory.
+function skillList(text: string): string[] {
+  const lines: string[] = [];
+  let fence = "";
+  let depth = 0;
+  let ended = false;
+  for (const line of text.split(/\r?\n/)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence) {
+      if (marker?.startsWith(fence) && line.trim() === marker) fence = "";
+      continue;
+    }
+    if (marker) { fence = marker; continue; }
+    const heading = /^ {0,3}(#{1,6})\s+(.+)$/.exec(line);
+    if (heading) {
+      if (heading[2].trim() === "Skills") {
+        if (depth) throw new Error("Ambiguous Kit skill list.");
+        depth = heading[1].length;
+      } else if (heading[1].length <= depth) ended = true;
+    } else if (depth && !ended && line.trim()) lines.push(line);
+  }
+  if (fence) throw new Error("Incomplete Kit index.");
+  return depth ? lines : text.split(/\r?\n/).filter(line => line.trim());
+}
+
 export function parseKitIndex(text: string) {
   const pages = [];
   const seen = new Set<string>();
-  for (const line of text.split("\n")) {
-    if (!line.includes("](skills/") && !/\/SKILL\.md\b/i.test(line)) continue;
+  for (const line of skillList(text)) {
     const match = /^- \[([a-z0-9-]{1,80})\]\((skills\/[^)]+)\): (.{1,1200})$/.exec(line);
     if (!match || !KIT_PATH.test(match[2]) || match[2] !== `skills/${match[1]}/SKILL.md` ||
         seen.has(match[2]) || pages.length >= 256) throw new Error("Unsupported or duplicate entry in the Kit index.");

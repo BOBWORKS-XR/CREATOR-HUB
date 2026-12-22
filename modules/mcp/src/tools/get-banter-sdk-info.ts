@@ -2,8 +2,10 @@ import * as fs from "fs";
 import * as path from "path";
 
 import type { BanterMCPConfig } from "../lib/config.js";
+import { assertOrdinaryPath, readBoundedJson } from "../lib/bounded-json.js";
 import { BANTER_COMPONENTS } from "../resources/banter-components.js";
 import { BANTER_CUSTOM_VS_NODES } from "../resources/banter-custom-vs-nodes.js";
+import { CREATOR_VS_NODES, CREATOR_VS_NODE_INDEX } from "../resources/creator-vs-nodes.js";
 import { BANTER_SDK_COMPATIBILITY } from "../resources/banter-sdk-compatibility.js";
 
 const SDK_DEFINITIONS = [
@@ -28,6 +30,18 @@ const SDK_DEFINITIONS = [
 type SDKDefinition = typeof SDK_DEFINITIONS[number];
 export type SidequestSDKProfile = SDKDefinition["family"] | "hybrid" | "none" | "unknown";
 
+const creatorCatalog = {
+  source: "creator",
+  revision: CREATOR_VS_NODE_INDEX.revision,
+  packageVersion: CREATOR_VS_NODE_INDEX.packageVersion,
+  visualScriptingNodeCount: CREATOR_VS_NODES.length,
+  visualScriptingEventCount: CREATOR_VS_NODES.filter(node => node.isEvent).length,
+  visualScriptingCategoryCount: new Set(CREATOR_VS_NODES.map(node => node.category).filter(Boolean)).size,
+  manual: BANTER_SDK_COMPATIBILITY.catalog.manual,
+  components: BANTER_SDK_COMPATIBILITY.catalog.components,
+  componentSource: "legacy Banter catalogue with Creator name mappings",
+};
+
 interface LockedPackage {
   version?: string;
   source?: string;
@@ -35,10 +49,75 @@ interface LockedPackage {
   hash?: string;
 }
 
-interface PackageCandidate {
+interface EmbeddedSDK {
   packageRoot: string;
-  cacheIdentity: string;
   packageVersion?: string;
+}
+
+interface PackageCandidate extends EmbeddedSDK {
+  cacheIdentity: string;
+}
+
+// An incomplete scan cannot establish that it is safe to use the package cache.
+export function discoverEmbeddedSDKs(projectRoot: string): Map<string, EmbeddedSDK> {
+  if (!path.isAbsolute(projectRoot)) throw new Error("Expected an absolute project root.");
+  const packages = path.join(projectRoot, "Packages");
+  assertOrdinaryPath(packages, projectRoot);
+  const found = new Map<string, EmbeddedSDK>();
+  const directory = fs.opendirSync(packages);
+  try {
+    let count = 0;
+    for (let entry; (entry = directory.readSync());) {
+      if (++count > 256) throw new Error("Embedded package discovery exceeds 256 entries.");
+      if (entry.isSymbolicLink()) throw new Error("Linked entries in Packages are not supported.");
+      if (!entry.isDirectory()) continue;
+      const packageRoot = path.join(packages, entry.name);
+      const file = path.join(packageRoot, "package.json");
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!stat) {
+        if (SDK_DEFINITIONS.some(d => d.packageId === entry.name)) throw new Error("Missing embedded SDK package.json.");
+        continue;
+      }
+      if (stat.nlink !== 1) throw new Error("Linked package.json is not supported.");
+      let metadata: { name?: string; version?: string };
+      try {
+        metadata = readBoundedJson(file, 64 * 1024) as typeof metadata;
+      } catch {
+        throw new Error("Unreadable, linked or oversized embedded package.json.");
+      }
+      const id = metadata?.name;
+      if (typeof id !== "string" || !id.trim()) throw new Error("Invalid embedded package name.");
+      if (!SDK_DEFINITIONS.some(d => d.packageId === id)) continue;
+      if (found.has(id)) throw new Error(`Ambiguous embedded SDK: multiple packages named ${id}.`);
+      const version = metadata.version;
+      if (version !== undefined && (typeof version !== "string" || !version.trim() || version.length > 128)) {
+        throw new Error(`Invalid embedded SDK version for ${id}.`);
+      }
+      found.set(id, { packageRoot, packageVersion: version });
+    }
+    return found;
+  } finally {
+    directory.closeSync();
+  }
+}
+
+function sdkPackages(projectRoot: string) {
+  const embedded = discoverEmbeddedSDKs(projectRoot);
+  const manifestPath = path.join(projectRoot, "Packages", "manifest.json");
+  const lockPath = path.join(projectRoot, "Packages", "packages-lock.json");
+  const manifest = fs.existsSync(manifestPath)
+    ? readJson(manifestPath) as { dependencies?: Record<string, string> }
+    : undefined;
+  if (!manifest && !embedded.size) throw new Error(`Unity package manifest not found: ${manifestPath}`);
+  const lock = fs.existsSync(lockPath)
+    ? readJson(lockPath) as { dependencies?: Record<string, LockedPackage> }
+    : {};
+  return SDK_DEFINITIONS.map(definition => ({
+    definition,
+    embedded: embedded.get(definition.packageId),
+    requestedVersion: manifest?.dependencies?.[definition.packageId],
+    locked: lock.dependencies?.[definition.packageId],
+  })).filter(pkg => pkg.embedded || pkg.requestedVersion || pkg.locked);
 }
 
 interface PackageInspection {
@@ -65,29 +144,9 @@ export function getBanterSDKInfo(config: BanterMCPConfig): Record<string, unknow
  */
 export function detectSidequestSDKProfile(config: BanterMCPConfig): SidequestSDKProfile {
   if (!config.unityProjectPath) return "unknown";
-
-  const manifestPath = path.join(config.unityProjectPath, "Packages", "manifest.json");
-  const lockPath = path.join(config.unityProjectPath, "Packages", "packages-lock.json");
-  if (!fs.existsSync(manifestPath)) return "unknown";
-
   try {
-    const manifest = readJson(manifestPath) as { dependencies?: Record<string, string> };
-    const lock = fs.existsSync(lockPath)
-      ? readJson(lockPath) as { dependencies?: Record<string, LockedPackage> }
-      : {};
-    const hasCreator = Boolean(
-      manifest.dependencies?.["com.sidequest.creator-sdk"] ||
-      lock.dependencies?.["com.sidequest.creator-sdk"]
-    );
-    const hasBanter = Boolean(
-      manifest.dependencies?.["com.sidequest.banter"] ||
-      lock.dependencies?.["com.sidequest.banter"]
-    );
-
-    if (hasCreator && hasBanter) return "hybrid";
-    if (hasCreator) return "creator";
-    if (hasBanter) return "banter";
-    return "none";
+    const packages = sdkPackages(config.unityProjectPath);
+    return packages.length > 1 ? "hybrid" : packages[0]?.definition.family ?? "none";
   } catch {
     return "unknown";
   }
@@ -98,23 +157,11 @@ export function getSidequestSDKInfo(config: BanterMCPConfig): Record<string, unk
     return { success: false, error: "UNITY_PROJECT_PATH not set" };
   }
 
-  const manifestPath = path.join(config.unityProjectPath, "Packages", "manifest.json");
-  const lockPath = path.join(config.unityProjectPath, "Packages", "packages-lock.json");
-  if (!fs.existsSync(manifestPath)) {
-    return { success: false, error: `Unity package manifest not found: ${manifestPath}` };
-  }
-
   try {
-    const manifest = readJson(manifestPath) as { dependencies?: Record<string, string> };
-    const lock = fs.existsSync(lockPath)
-      ? readJson(lockPath) as { dependencies?: Record<string, LockedPackage> }
-      : {};
+    const packages = sdkPackages(config.unityProjectPath);
     const unityVersion = readUnityVersion(config.unityProjectPath);
-    const installedDefinitions = SDK_DEFINITIONS.filter((definition) =>
-      Boolean(manifest.dependencies?.[definition.packageId] || lock.dependencies?.[definition.packageId])
-    );
 
-    if (installedDefinitions.length === 0) {
+    if (packages.length === 0) {
       return {
         success: true,
         installed: false,
@@ -135,12 +182,8 @@ export function getSidequestSDKInfo(config: BanterMCPConfig): Record<string, unk
       };
     }
 
-    const inspections = installedDefinitions.map((definition) => inspectPackage(
-      config.unityProjectPath!,
-      definition,
-      manifest.dependencies?.[definition.packageId],
-      lock.dependencies?.[definition.packageId],
-      unityVersion
+    const inspections = packages.map(({ definition, requestedVersion, locked, embedded }) => inspectPackage(
+      config.unityProjectPath, definition, requestedVersion, locked, embedded, unityVersion
     ));
     const active = inspections.find((inspection) => inspection.definition.family === "creator")
       ?? inspections[0];
@@ -172,7 +215,7 @@ export function getSidequestSDKInfo(config: BanterMCPConfig): Record<string, unk
       publicReleaseValidation: active.publicReleaseValidation,
       visualScripting: active.visualScripting,
       components: active.components,
-      catalog: BANTER_SDK_COMPATIBILITY.catalog,
+      catalog: active.definition.family === "creator" ? creatorCatalog : BANTER_SDK_COMPATIBILITY.catalog,
       readiness: {
         packageDetected: true,
         sourceResolved: typeof active.package.packageRoot === "string",
@@ -205,32 +248,37 @@ function inspectPackage(
   definition: SDKDefinition,
   requestedVersion: string | undefined,
   locked: LockedPackage | undefined,
+  embedded: EmbeddedSDK | undefined,
   unityVersion: string | undefined
 ): PackageInspection {
-  const candidates = findPackageCandidates(projectRoot, definition.packageId);
-  const selected = selectPackageCandidate(candidates, requestedVersion, locked, definition.packageId);
+  const fileReference = [requestedVersion, locked?.version].find(v => typeof v === "string" && v.startsWith("file:"));
+  const local = embedded || fileReference || locked?.source === "local" || locked?.source === "embedded";
+  const candidates = local ? [] : findCachedPackages(projectRoot, definition.packageId);
+  const selected = embedded
+    ? { ...embedded, cacheIdentity: path.basename(embedded.packageRoot) }
+    : selectPackageCandidate(candidates, requestedVersion, locked);
   const packageInfo = {
     requestedVersion,
-    resolvedVersion: locked?.version ?? requestedVersion,
+    resolvedVersion: embedded ? embedded.packageVersion : fileReference ?? locked?.version ?? requestedVersion,
     packageVersion: selected?.packageVersion,
-    source: locked?.source,
-    url: locked?.url,
-    revision: locked?.hash,
+    source: embedded || locked?.source === "embedded" ? "embedded" : local ? "local" : locked?.source,
+    url: local ? undefined : locked?.url,
+    revision: local ? undefined : locked?.hash,
     packageCacheIdentity: selected?.cacheIdentity,
     packageRoot: selected?.packageRoot,
-    candidateCount: candidates.length,
+    candidateCount: embedded ? 1 : candidates.length,
   };
   const publicReleaseValidation = definition.family === "banter"
-    ? matchPublicReleaseValidation(selected?.packageVersion, locked?.hash, unityVersion)
+    ? matchPublicReleaseValidation(selected?.packageVersion, packageInfo.revision, unityVersion)
     : {
         status: "creator-sdk-not-in-legacy-matrix",
-        packageVersion: selected?.packageVersion ?? locked?.version ?? requestedVersion,
+        packageVersion: selected?.packageVersion ?? packageInfo.resolvedVersion,
         reason:
           "The embedded public release matrix covers com.sidequest.banter. Creator SDK validation is reported from the selected package and Unity runtime instead.",
       };
 
   if (!selected) {
-    const reason = `Resolved ${definition.displayName} source was not found in Library/PackageCache or Packages.`;
+    const reason = `No unique matching ${definition.displayName} source was found in Library/PackageCache or Packages.`;
     return {
       definition,
       package: packageInfo,
@@ -245,7 +293,8 @@ function inspectPackage(
     selected.packageRoot,
     definition.visualScriptingNamespace
   );
-  const catalogNodes = new Set(Object.keys(BANTER_CUSTOM_VS_NODES));
+  const creator = definition.family === "creator";
+  const catalogNodes = new Set(creator ? CREATOR_VS_NODES.map(node => node.name) : Object.keys(BANTER_CUSTOM_VS_NODES));
   const discoveredComponents = scanSceneComponents(selected.packageRoot);
   const catalogComponents = new Set(
     Object.values(BANTER_COMPONENTS)
@@ -259,6 +308,8 @@ function inspectPackage(
     publicReleaseValidation,
     visualScripting: {
       namespace: definition.visualScriptingNamespace,
+      catalogSource: definition.family,
+      catalogRevision: creator ? CREATOR_VS_NODE_INDEX.revision : undefined,
       ...compareCoverage(catalogNodes, discoveredNodes),
     },
     components: {
@@ -339,13 +390,8 @@ function readJson(filePath: string): unknown {
   return JSON.parse(fs.readFileSync(filePath, "utf-8"));
 }
 
-function findPackageCandidates(projectRoot: string, packageId: string): PackageCandidate[] {
+function findCachedPackages(projectRoot: string, packageId: string): PackageCandidate[] {
   const roots: string[] = [];
-  const embedded = path.join(projectRoot, "Packages", packageId);
-  if (fs.existsSync(path.join(embedded, "package.json"))) {
-    roots.push(embedded);
-  }
-
   const cacheRoot = path.join(projectRoot, "Library", "PackageCache");
   if (fs.existsSync(cacheRoot)) {
     for (const entry of fs.readdirSync(cacheRoot, { withFileTypes: true })) {
@@ -375,31 +421,19 @@ function findPackageCandidates(projectRoot: string, packageId: string): PackageC
 function selectPackageCandidate(
   candidates: PackageCandidate[],
   requestedVersion: string | undefined,
-  locked: LockedPackage | undefined,
-  packageId: string
+  locked: LockedPackage | undefined
 ): PackageCandidate | undefined {
-  return [...candidates]
-    .map((candidate) => ({
-      candidate,
-      score: candidateScore(candidate, requestedVersion, locked, packageId),
-    }))
-    .sort((left, right) => right.score - left.score || left.candidate.packageRoot.localeCompare(right.candidate.packageRoot))[0]
-    ?.candidate;
-}
-
-function candidateScore(
-  candidate: PackageCandidate,
-  requestedVersion: string | undefined,
-  locked: LockedPackage | undefined,
-  packageId: string
-): number {
-  let score = 0;
-  const suffix = candidate.cacheIdentity.split("@").at(-1)?.toLowerCase() ?? "";
-  if (locked?.hash && locked.hash.toLowerCase().startsWith(suffix)) score += 100;
-  if (locked?.version && candidate.packageVersion === locked.version) score += 80;
-  if (requestedVersion && candidate.packageVersion === requestedVersion) score += 40;
-  if (candidate.cacheIdentity === packageId) score += 20;
-  return score;
+  // Old cache directories survive upgrades. Never break a source tie by folder name.
+  const expected = locked?.version ?? requestedVersion;
+  const matches = candidates.filter(candidate => {
+    if (locked?.source === "git" || locked?.hash) {
+      const suffix = candidate.cacheIdentity.split("@").at(-1) ?? "";
+      return typeof locked.hash === "string" && /^[a-f0-9]{7,40}$/i.test(suffix) &&
+        locked.hash.toLowerCase().startsWith(suffix.toLowerCase());
+    }
+    return !!expected && candidate.packageVersion === expected;
+  });
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 function scanVisualScriptingClasses(packageRoot: string, expectedNamespace: string): Set<string> {

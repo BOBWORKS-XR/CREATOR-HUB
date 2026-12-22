@@ -452,7 +452,11 @@ fn installed_requirements(
     root: &Path,
     manifest: &Value,
     held_manifest: Option<&[u8]>,
+    embedded: Option<EmbeddedSdk>,
 ) -> Result<Option<crate::sdk_requirements::Requirements>, String> {
+    if matches!(embedded, Some(EmbeddedSdk::Renamed)) {
+        return Ok(None);
+    }
     match manifest["dependencies"]["com.sidequest.creator-sdk"].as_str() {
         Some(version) if numeric_version(version).is_some() => {
             if let Some(bytes) = held_manifest {
@@ -657,20 +661,58 @@ fn known_visual_scripting_failure(previous: Option<&Value>, fingerprint: &str) -
     })
 }
 
-fn embedded_sdk(root: &Path) -> Result<bool, String> {
-    if checked_path(root, "Packages/com.sidequest.creator-sdk")?
-        .try_exists()
-        .map_err(|e| e.to_string())?
-    {
-        return Ok(true);
+const MAX_PACKAGE_ENTRIES: usize = 128;
+
+#[derive(Clone, Copy)]
+enum EmbeddedSdk {
+    Standard,
+    Renamed,
+}
+
+fn embedded_sdk(root: &Path) -> Result<Option<EmbeddedSdk>, String> {
+    use crate::sdk_requirements::{embedded_package_name, PACKAGE_NAME};
+
+    // The lock can be absent or stale. Only direct Packages children can be embedded.
+    let packages = checked_path(root, "Packages")?;
+    let entries = fs::read_dir(packages).map_err(|e| e.to_string())?;
+    let mut found = None;
+    for (index, entry) in entries.enumerate() {
+        if index >= MAX_PACKAGE_ENTRIES {
+            return Err("Too many Packages entries to verify the embedded SDK safely.".into());
+        }
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if is_link(&metadata) {
+            return Err(format!(
+                "Linked Packages entry needs manual review: {}",
+                display_path(&path)
+            ));
+        }
+        let location = if entry.file_name() == PACKAGE_NAME {
+            if !metadata.is_dir() {
+                return Err("Embedded SDK is not an ordinary directory.".into());
+            }
+            EmbeddedSdk::Standard
+        } else if metadata.is_dir() && embedded_package_name(&path)?.as_deref() == Some(PACKAGE_NAME)
+        {
+            EmbeddedSdk::Renamed
+        } else {
+            continue;
+        };
+        if found.replace(location).is_some() {
+            return Err("Multiple embedded Creator SDK folders need manual review.".into());
+        }
     }
-    // A folder can have a different name from the package Unity resolved.
+    if found.is_some() {
+        return Ok(found);
+    }
     let Some(bytes) = read(root, "Packages/packages-lock.json")? else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(serde_json::from_slice::<Value>(&bytes).is_ok_and(|lock| {
-        lock["dependencies"][crate::sdk_requirements::PACKAGE_NAME]["source"] == "embedded"
-    }))
+    let locked = serde_json::from_slice::<Value>(&bytes)
+        .is_ok_and(|lock| lock["dependencies"][PACKAGE_NAME]["source"] == "embedded");
+    Ok(locked.then_some(EmbeddedSdk::Renamed))
 }
 
 pub fn inspect(path: &Path) -> Result<Inspection, String> {
@@ -691,7 +733,8 @@ pub fn inspect(path: &Path) -> Result<Inspection, String> {
         read(&root, "Packages/manifest.json")?.ok_or("Packages/manifest.json is missing.")?;
     let manifest: Value = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| format!("Invalid package manifest: {e}"))?;
-    let sdk_embedded = embedded_sdk(&root)?;
+    let embedded = embedded_sdk(&root)?;
+    let sdk_embedded = embedded.is_some();
     let (mut updated, mut changes, mut findings) = package_plan(&manifest)?;
     let partial_repair = newer_unity(&version)
         || findings
@@ -701,7 +744,7 @@ pub fn inspect(path: &Path) -> Result<Inspection, String> {
         Some(partial_package_plan(
             &manifest,
             &version,
-            installed_requirements(&root, &manifest, None),
+            installed_requirements(&root, &manifest, None, embedded),
         )?)
     } else {
         None
@@ -997,7 +1040,8 @@ fn review_unchanged_with_manifest(
     held_manifest: Option<&[u8]>,
 ) -> Result<(), String> {
     require_editor_lock_clear(editor_lock_state(root)?)?;
-    if embedded_sdk(root)? != inspection.sdk_embedded {
+    let embedded = embedded_sdk(root)?;
+    if embedded.is_some() != inspection.sdk_embedded {
         return Err("The project's local SDK copy changed. Inspect again before repair.".into());
     }
     let current = if inspection.partial_repair {
@@ -1011,7 +1055,7 @@ fn review_unchanged_with_manifest(
         let plan = partial_package_plan(
             &manifest,
             &inspection.editor_version,
-            installed_requirements(root, &manifest, held_manifest),
+            installed_requirements(root, &manifest, held_manifest, embedded),
         )?;
         partial_fingerprint(root, &plan)?
     } else {
@@ -2254,6 +2298,284 @@ mod tests {
             assert_refused(&custom, "Creator SDK (Custom)");
             assert!(custom.proposed_changes.is_empty());
         }
+    }
+
+    fn registry_4048_manifest() -> Value {
+        let mut source = manifest();
+        source["dependencies"]["com.sidequest.creator-sdk"] = json!("4.0.48");
+        source
+    }
+
+    fn add_renamed_sdk(root: &Path) {
+        let package = root.join("Packages/RenamedSDK");
+        fs::create_dir(&package).unwrap();
+        write_json(
+            &package.join("package.json"),
+            &json!({"name":"com.sidequest.creator-sdk", "version":"4.0.48"}),
+        )
+        .unwrap();
+    }
+
+    fn write_registry_4048_lock(root: &Path) {
+        write_json(
+            &root.join("Packages/packages-lock.json"),
+            &json!({"dependencies":{"com.sidequest.creator-sdk":{
+                "version":"4.0.48","source":"registry","url":logic::REGISTRY_URL
+            }}}),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn renamed_sdk_without_embedded_lock_suppresses_scope_fallback() {
+        for stale in [false, true] {
+            let temp = fixture();
+            let root = temp.path();
+            let source = registry_4048_manifest();
+            write_json(&root.join("Packages/manifest.json"), &source).unwrap();
+            if stale {
+                write_registry_4048_lock(root);
+            }
+            add_renamed_sdk(root);
+            let reviewed = inspect_unchanged(root);
+            assert_eq!(
+                reviewed.manifest["scopedRegistries"],
+                source["scopedRegistries"]
+            );
+            assert!(reviewed.sdk_embedded && !reviewed.can_repair && !reviewed.can_validate);
+        }
+    }
+
+    #[test]
+    fn renamed_sdk_with_stale_registry_lock_suppresses_cached_upgrades() {
+        let temp = fixture();
+        let root = temp.path();
+        let source = registry_4048_manifest();
+        write_json(&root.join("Packages/manifest.json"), &source).unwrap();
+        write_registry_4048_lock(root);
+        add_renamed_sdk(root);
+        let cache = root.join("Library/PackageCache/com.sidequest.creator-sdk@4.0.48");
+        fs::create_dir_all(&cache).unwrap();
+        write_json(
+            &cache.join("package.json"),
+            &json!({"name":"com.sidequest.creator-sdk","version":"4.0.48",
+                "dependencies":{"com.unity.inputsystem":"1.21.0"}}),
+        )
+        .unwrap();
+        let reviewed = inspect_unchanged(root);
+        assert_eq!(
+            reviewed.manifest["dependencies"]["com.unity.inputsystem"],
+            "1.20.0"
+        );
+        assert!(reviewed.sdk_embedded && !reviewed.can_repair);
+        review_unchanged(&fs::canonicalize(root).unwrap(), &reviewed).unwrap();
+    }
+
+    #[test]
+    fn renamed_sdk_without_manifest_pin_prevents_duplicate_add() {
+        for stale in [true, false] {
+            let temp = fixture();
+            let root = temp.path();
+            let mut source = manifest();
+            source["dependencies"]
+                .as_object_mut()
+                .unwrap()
+                .remove("com.sidequest.creator-sdk");
+            write_json(&root.join("Packages/manifest.json"), &source).unwrap();
+            if stale {
+                write_registry_4048_lock(root);
+            }
+            add_renamed_sdk(root);
+            let reviewed = inspect_unchanged(root);
+            assert!(reviewed.manifest["dependencies"]
+                .get("com.sidequest.creator-sdk")
+                .is_none());
+            assert!(reviewed.sdk_embedded && !reviewed.configure_vs);
+            assert!(reviewed.proposed_changes.is_empty());
+            assert_refused(&reviewed, "Creator SDK (Custom)");
+        }
+    }
+
+    #[test]
+    fn renamed_sdk_appearing_at_publication_invalidates_the_review() {
+        let temp = fixture();
+        let root = &fs::canonicalize(temp.path()).unwrap();
+        let path = root.join("Packages/manifest.json");
+        write_json(&path, &registry_4048_manifest()).unwrap();
+        let reviewed = inspect_unchanged(root);
+        assert!(reviewed.can_repair);
+        review_unchanged(root, &reviewed).unwrap();
+        add_renamed_sdk(root);
+        assert!(publish_manifest(root, &reviewed)
+            .unwrap_err()
+            .contains("local SDK copy changed"));
+        assert_eq!(fs::read(path).unwrap(), reviewed.manifest_before);
+    }
+
+    #[test]
+    fn renamed_sdk_refuses_ambiguous_or_linked_identity() {
+        let temp = fixture();
+        let root = temp.path();
+        add_renamed_sdk(root);
+        let metadata = root.join("Packages/RenamedSDK/package.json");
+        fs::hard_link(&metadata, root.join("duplicate.json")).unwrap();
+        assert!(inspect(root).unwrap_err().contains("Linked"));
+        fs::remove_file(root.join("duplicate.json")).unwrap();
+        installed_metadata(root, "4.0.48", "17.4.0");
+        assert!(inspect(root).unwrap_err().contains("Multiple"));
+        fs::write(
+            metadata,
+            br#"{"name":"com.sidequest.creator-sdk","name":"org.example.other"}"#,
+        )
+        .unwrap();
+        assert!(inspect(root).unwrap_err().contains("package identity"));
+    }
+
+    #[test]
+    fn renamed_sdk_check_refuses_an_incomplete_directory_scan() {
+        let temp = fixture();
+        let root = temp.path();
+        let packages = root.join("Packages");
+        for i in 1..MAX_PACKAGE_ENTRIES {
+            fs::write(packages.join(format!("entry-{i}")), b"").unwrap();
+        }
+        assert!(!inspect(root).unwrap().sdk_embedded);
+        add_renamed_sdk(root);
+        assert!(inspect(root).unwrap_err().contains("Too many Packages entries"));
+    }
+
+    #[test]
+    fn renamed_sdk_check_ignores_nested_packages_and_keeps_canonical_metadata() {
+        let temp = fixture();
+        let root = temp.path();
+        write_json(
+            &root.join("Packages/manifest.json"),
+            &registry_4048_manifest(),
+        )
+        .unwrap();
+        let unrelated = root.join("Packages/Other");
+        fs::create_dir_all(unrelated.join("Packages")).unwrap();
+        write_json(
+            &unrelated.join("package.json"),
+            &json!({"name":"org.example.other"}),
+        )
+        .unwrap();
+        add_renamed_sdk(&unrelated);
+        assert!(!inspect_unchanged(root).sdk_embedded);
+        installed_metadata(root, "4.0.48", "17.5.0");
+        let reviewed = inspect_unchanged(root);
+        assert!(reviewed.sdk_embedded && reviewed.can_repair);
+        assert_eq!(
+            reviewed.manifest["dependencies"]["com.unity.render-pipelines.universal"],
+            "17.5.0"
+        );
+    }
+
+    #[test]
+    fn sdk_4048_missing_metadata_repairs_only_scopes_once() {
+        let temp = fixture();
+        let root = temp.path();
+        let mut expected = registry_4048_manifest();
+        write_json(&root.join("Packages/manifest.json"), &expected).unwrap();
+        let inspected = inspect_unchanged(root);
+        assert!(inspected.partial_repair && inspected.can_repair && !inspected.can_validate);
+        expected["scopedRegistries"][0]["scopes"]
+            .as_array_mut()
+            .unwrap()
+            .extend([
+                json!("com.sidequest.flexabody"),
+                json!("com.gator-dragon-games.jigglephysics"),
+            ]);
+        assert_eq!(inspected.manifest, expected);
+
+        let result = run(
+            ExistingRequest {
+                project_path: inspected.project_path,
+                fingerprint: inspected.fingerprint,
+                repair: true,
+                approved: true,
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(result.success && result.partial_repair && !result.validated);
+        let after = inspect_unchanged(root);
+        assert_eq!(after.manifest, expected);
+        assert!(!after.manifest_changed && !after.can_repair);
+    }
+
+    #[test]
+    fn sdk_4048_missing_metadata_respects_registry_ownership() {
+        let temp = fixture();
+        let mut source = registry_4048_manifest();
+        source["scopedRegistries"].as_array_mut().unwrap().push(json!({
+            "url": "https://example.invalid", "scopes": ["com.gator-dragon-games"]
+        }));
+        write_json(&temp.path().join("Packages/manifest.json"), &source).unwrap();
+        assert_refused(&inspect_unchanged(temp.path()), "Registry conflict");
+    }
+
+    #[test]
+    fn sdk_4048_scope_fallback_requires_the_exact_registry_selection() {
+        let temp = fixture();
+        let root = temp.path();
+        let mut source = manifest();
+        for version in ["4.0.47", "4.0.49", "4.0.48-beta.1", "file:../sdk"] {
+            source["dependencies"]["com.sidequest.creator-sdk"] = json!(version);
+            write_json(&root.join("Packages/manifest.json"), &source).unwrap();
+            assert_eq!(inspect_unchanged(root).manifest, source, "{version}");
+        }
+        let source = registry_4048_manifest();
+        write_json(&root.join("Packages/manifest.json"), &source).unwrap();
+        for entry in [
+            json!({"version":"4.0.48", "source":"embedded"}),
+            json!({"version":"4.0.48", "source":"git"}),
+            json!({"version":"4.0.47", "source":"registry"}),
+            json!({"version":"4.0.48", "source":"registry", "url":"https://example.invalid"}),
+        ] {
+            write_json(
+                &root.join("Packages/packages-lock.json"),
+                &json!({"dependencies": {"com.sidequest.creator-sdk": entry}}),
+            )
+            .unwrap();
+            assert_eq!(inspect_unchanged(root).manifest, source, "{entry}");
+        }
+    }
+
+    #[test]
+    fn sdk_4048_empty_cache_uses_the_pin_but_rejected_metadata_does_not() {
+        let temp = fixture();
+        let root = &fs::canonicalize(temp.path()).unwrap();
+        let mut source = registry_4048_manifest();
+        let scopes = source["scopedRegistries"][0]["scopes"].as_array_mut().unwrap();
+        scopes.push(json!("com.gator-dragon-games"));
+        write_json(&root.join("Packages/manifest.json"), &source).unwrap();
+        write_registry_4048_lock(root);
+        let cache = root.join("Library/PackageCache");
+        fs::create_dir_all(&cache).unwrap();
+        let reviewed = inspect_unchanged(root);
+        let scopes = reviewed.manifest["scopedRegistries"][0]["scopes"].as_array().unwrap();
+        assert_eq!(scopes.len(), REGISTRY_SCOPES.len() + 2);
+        assert!(scopes.contains(&json!("com.sidequest.flexabody")));
+
+        review_unchanged(root, &reviewed).unwrap();
+        let cached = cache.join("com.sidequest.creator-sdk@4.0.48");
+        fs::create_dir(&cached).unwrap();
+        fs::write(cached.join("package.json"), b"not JSON").unwrap();
+        assert!(review_unchanged(root, &reviewed).is_err());
+        assert_eq!(inspect_unchanged(root).manifest, source);
+    }
+
+    #[test]
+    fn sdk_4048_scope_fallback_does_not_override_local_metadata() {
+        let temp = fixture();
+        let root = temp.path();
+        let source = registry_4048_manifest();
+        write_json(&root.join("Packages/manifest.json"), &source).unwrap();
+        let package = installed_metadata(root, "4.0.48", "17.4.0");
+        assert_eq!(inspect_unchanged(root).manifest, source);
+        fs::remove_file(package).unwrap();
+        assert_eq!(inspect_unchanged(root).manifest, source);
     }
 
     #[test]

@@ -159,6 +159,21 @@ labelled cached guide in the same session. After restarting offline, use
 installed Kit guides or the bundled SDK reference. The tool does not install
 skills, execute guide contents or change your Unity connection.
 
+## Check another project without switching
+
+Use `inspect_unity_project` with the full local `projectPath` the creator
+chose. The folder need not be registered. You can also pass that path to
+`search_sidequest_vs_nodes` to see the same evidence beside a node. Without
+a path, node search only checks the bundled catalogue. These checks do not
+open Unity, select a project, register a folder or send an Editor command.
+
+Compare the requested version, the last package lock and any embedded copy.
+An embedded copy takes precedence even if its folder was renamed. The lock
+alone does not prove which files Unity has loaded. Check the actual ports
+in the intended project before editing. The selected-project tool
+`get_banter_sdk_info` takes no path. Never assume that inspecting a folder
+has made it the target for a later edit.
+
 ## Visual Scripting
 
 The Visual Scripting workflow is closed-loop:
@@ -172,6 +187,10 @@ The Visual Scripting workflow is closed-loop:
 7. Exercise the behavior in the target Unity and hosted client.
 
 The bundled reference includes the Unity Visual Scripting JSON manual v2.2, source-observed compatibility corrections, and an extracted custom-node catalogue with serialized defaults and provenance. Normal requests use the bounded `search_sidequest_vs_nodes` tool; the complete catalog resource remains available for explicitly requested exhaustive audits.
+
+An empty `unresolvedPorts` means every listed declaration had a readable key.
+Check `metadataCoverage` separately for missing input types and defaults.
+Inferred hints are not verified values and are never applied to a graph.
 
 ## Bridge Performance
 

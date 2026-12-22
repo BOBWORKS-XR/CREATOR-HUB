@@ -53,6 +53,7 @@ export interface BridgeStatusResult {
     commandsDirectory: string;
     commandsDirectoryExists: boolean;
     stateStatus: "fresh" | "stale" | "missing";
+    heartbeatIdentifiesProject: boolean;
     stateFiles: StateFileStatus[];
     protocol: {
       serverVersion: number;
@@ -173,6 +174,7 @@ function inspectStatus(config: BanterMCPConfig): BridgeStatusResult {
       commandsDirectory: config.mcpCommandsPath,
       commandsDirectoryExists,
       stateStatus,
+      heartbeatIdentifiesProject: Boolean(descriptor?.projectPath && descriptor.updatedAt !== undefined),
       stateFiles,
       protocol: {
         serverVersion: BRIDGE_PROTOCOL_VERSION,

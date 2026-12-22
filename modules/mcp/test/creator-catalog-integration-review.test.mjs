@@ -36,7 +36,6 @@ async function validatorWithCatalog(nodes) {
 }
 
 test('registered search dispatch uses the source-aware helper and preserves the positional legacy wrapper', () => {
-  assert.match(indexSource, /case "search_sidequest_vs_nodes":\s*result = searchSourceAwareSidequestVSNodes\(args\)/);
   assert.match(indexSource, /name: "search_sidequest_vs_nodes",\s*description: SEARCH_SIDEQUEST_VS_NODES_DESCRIPTION/);
   assert.match(indexSource, /inputSchema: \{ \.\.\.SEARCH_SIDEQUEST_VS_NODES_SCHEMA, type: "object" \}/);
   assert.match(indexSource, /return searchLegacySidequestVSNodes\(query, category, limit\)/);
@@ -70,6 +69,8 @@ test('actual search dispatch runs without native filesystem access', async () =>
     const result = JSON.parse(response.content[0].text);
     assert.equal(result.success, true);
     assert.equal(result.source, source);
+    assert.deepEqual(result, JSON.parse(JSON.stringify(searchSourceAwareSidequestVSNodes({ query: 'OnClick', source }))));
+    assert.equal(result.projectEvidence, undefined);
     assert.ok(result.nodes.length > 0);
     assert.match(result.guidance, /Matching version numbers alone do not prove matching source/);
     assert.match(result.guidance, /Source existence does not establish hosted runtime allowance/);

@@ -27,6 +27,7 @@ function fixture() {
     ]);
     if (url === raw + state.revision + '/llms.txt') return new Response(state.index);
     if (url === raw + state.revision + '/' + path) return new Response(state.document);
+    if (url === raw + state.revision + '/skills/check-custom-avatars/SKILL.md') return new Response('---\nname: check-custom-avatars\n---\n# Avatar checks');
     if (url === raw + state.revision + '/skills/save/SKILL.md') return new Response('---\nname: save\n---\n# Save inventory progress');
     throw new Error('Unexpected request');
   } });
@@ -55,6 +56,94 @@ test('Kit searches its own stable tag index locally, not SDK aliases or every sk
   state.revision = 'd'.repeat(40);
   assert.match((await lookup({ ...request, refresh: true })).error, /revision changed/);
   assert.equal((await lookup({ path })).entries[0].cached, false);
+});
+
+test('only the formal Skills section contributes guides; prose and fenced examples are not instructions', async () => {
+  const { lookup, state } = fixture();
+  const example = '- [fake](skills/fake/SKILL.md): Inventory objects';
+  state.index = [
+    '# Kit', '## Start here', '1. Read [setup](skills/setup/SKILL.md) first.', example,
+    '~~~md', '## Skills', example, '~~~', '## Skills', '### Getting started',
+    state.index.slice(state.index.indexOf('\n')), '```', example, '```', '## Footer', example
+  ].join('\n');
+  const result = await lookup({ query: 'objects' });
+  assert.equal(result.indexedPages, 2);
+  assert.deepEqual(result.searchedPages, [path]);
+  assert.deepEqual(state.requests, [tags, raw + rev + '/llms.txt', raw + rev + '/' + path]);
+});
+
+test('rejects ambiguous or malformed skill lists without disclosing their contents or fetching a guide', async () => {
+  const item = `- [build-inventory-objects](${path}): Inventory`;
+  for (const index of [
+    '## Skills\n' + item + '\n## Skills\n' + item,
+    '## Skills\n' + item + '\n- [bad](skills/PRIVATE_MARKER/../SKILL.md): Invalid',
+    '## Skills\n' + item + '\n- [bad](https://example.invalid/SKILL.md): Example',
+    '## Skills\n' + item + '\n~~~\n' + item,
+    '## New section\n' + item, '## Skills\n## Elsewhere\n' + item
+  ]) {
+    const { state, lookup } = fixture();
+    state.index = index;
+    const result = await lookup({ query: 'inventory' });
+    assert.equal(result.success, false);
+    assert.equal(result.reason, 'index-format');
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE_MARKER/);
+    assert.equal(state.requests.length, 2);
+  }
+  const bare = fixture();
+  bare.state.index = item;
+  assert.equal((await bare.lookup({query: 'inventory'})).indexedPages, 1);
+});
+
+test('an incidental mention of avatars is not a custom avatar guide', async () => {
+  const { state, lookup } = fixture();
+  state.index = '## Skills\n- [save](skills/save/SKILL.md): Change the sky, but not player avatars.';
+  const result = await lookup({ query: 'avatar' });
+  assert.deepEqual(result.entries, []);
+  assert.equal(result.suggestedLookup.source, 'sdk');
+  assert.match(result.suggestedLookup.query, /avatar/i);
+  assert.equal(state.requests.length, 2);
+  state.revision = 'b'.repeat(40);
+  state.index += '\n- [check-custom-avatars](skills/check-custom-avatars/SKILL.md): Check avatar setup.';
+  assert.equal((await lookup({query:'avatar', refresh:true})).entries[0].title, 'check-custom-avatars');
+  assert.equal((await lookup({query:'change the sky but not avatars'})).entries[0].title, 'save');
+});
+
+test('a listed but unreadable avatar guide is unavailable, not missing', async () => {
+  const { lookup, state } = fixture();
+  state.index = '## Skills\n- [other-avatars](skills/other-avatars/SKILL.md): Avatar setup.';
+  const result = await lookup({ query: 'avatar' });
+  assert.equal(result.mode, 'unavailable');
+  assert.equal(result.reason, 'source-unavailable');
+  assert.equal(result.suggestedLookup, undefined);
+  assert.equal(state.requests.length, 3);
+});
+
+test('offline lookup returns the section that covers the reported problem', async () => {
+  const lookup = createCreatorDocsLookup({ fetch: async () => { throw Error('private proxy'); } });
+  for (const [query, expected] of [['avatar login tab missing', /sign in.*Avatars.*tab/i],
+    ['OnClick BSPointerRange UI layer trigger collider', /BSPointerRange/]]) {
+    const result = await lookup({ query });
+    assert.equal(result.mode, 'offline-fallback');
+    assert.equal(result.reason, 'source-unavailable');
+    assert.match(result.fallback.entries[0].text, expected);
+    assert.doesNotMatch(JSON.stringify(result), /private proxy/);
+  }
+});
+
+test('SDK queries distinguish avatar setup from sign-in storage, and pointer reach from general physics', async () => {
+  const lookup = createCreatorDocsLookup({ fetch: async url => {
+    if (url.includes('/git/ref/')) return Response.json({ ref: 'refs/heads/feature/greenfield', object: { type: 'commit', sha: rev } });
+    if (url.endsWith('_sidebar.md')) return new Response([
+      '- [Custom Avatars](/building-in-unity/custom-avatars.md)', '- [Saving](/javascript-api/saving-data.md)',
+      '- [Layers](/building-in-unity/layers.md)', '- [Physics](/settings/player-physics.md)', '- [UI](/components/ui-system.md)'
+    ].join('\n'));
+    return new Response('# Test\nDetails');
+  }});
+  for (const [query, expected] of [['avatar login tab missing', 'building-in-unity/custom-avatars.md'],
+    ['OnClick BSPointerRange UI layer trigger collider', 'components/ui-system.md'],
+    ['authentication token', 'javascript-api/saving-data.md']]) {
+    assert.equal((await lookup({ query, limit: 1 })).entries[0].path, expected, query);
+  }
 });
 
 test('Kit has no caller-controlled origins, arbitrary files, malformed guide or unindexed path fallback', async () => {
