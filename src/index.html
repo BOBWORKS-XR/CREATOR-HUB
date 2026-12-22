@@ -23,6 +23,7 @@
   </div>
   <header class="app-header">
     <div class="title-block"><h1 id="page-title" class="brand-name"><span>CREATOR</span> <strong>HUB</strong></h1><p id="mode-description">Unity tools. One place.</p></div>
+    <div id="header-update" hidden><span id="update-toast" role="status"></span></div>
     <span id="platform-status" class="preview-status">Desktop</span>
   </header>
   <main>
@@ -78,7 +79,7 @@
       <div class="update-preferences"><label id="preview-channel-option"><input id="preview-channel" type="checkbox" checked> Include prereleases</label><span id="preview-channel-stable" class="hidden">Stable channel (portable Hub)</span><label><input id="auto-download" type="checkbox" checked> Download verified updates automatically</label><label><input id="restore-hosted-views" type="checkbox" checked> Reopen Hub app views after updating</label></div>
       <p id="preferences-status" class="error" role="status" hidden></p>
       <section class="hub-update" aria-labelledby="hub-update-title">
-        <div class="page-heading"><h2 id="hub-update-title" tabindex="-1">Creator Hub update</h2><button id="hub-update-button" class="primary-button" type="button" disabled><span class="icon icon-download" aria-hidden="true"></span>Update Hub</button></div>
+        <div class="page-heading"><h2 id="hub-update-title" tabindex="-1">Creator Hub update</h2><button id="hub-update-button" class="primary-button" type="button" disabled><span class="icon icon-download" aria-hidden="true"></span><span id="hub-update-label">Update Hub</span></button></div>
         <p id="hub-update-status" role="status">Checking Hub...</p>
         <p id="hub-update-warning" class="secondary hidden"></p>
         <div id="hub-update-fallback" class="hidden">

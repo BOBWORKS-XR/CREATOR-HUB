@@ -101,11 +101,21 @@
   };
   byId('platform-status').textContent = platformLabel();
   const windowsHub = platformLabel() === 'Windows';
+  const unifiedWindows = windowsHub && directFeatures;
+  let pendingDownload = null;
+  let downloadInterrupted = false;
+  let toastTimer;
   const projectBusy = () => windowsHub && directFeatures && window.CreatorProjects.busy();
-  if (windowsHub && directFeatures) {
+  if (unifiedWindows) {
     // Keep Cancel and recovery above long project lists, even on a different tool page.
     byId('unified-home-updater').after(error, retryStartup, byId('operation-progress'));
-    window.addEventListener('creator-project-state', renderState);
+    window.addEventListener('creator-project-state', () => { renderState(); resumeDownload(); });
+    document.addEventListener('focusout', () => {
+      if (pendingDownload) setTimeout(resumeDownload, 0);
+    });
+    document.addEventListener('close', resumeDownload, true);
+    window.addEventListener('offline', () => { pendingDownload = null; renderState(); });
+    window.addEventListener('online', renderState);
   }
   if (typeof window.CreatorHubNative.version === 'string') document.querySelector('.footer-version').textContent = window.CreatorHubNative.version;
   for (const [id, key, field] of preferenceControls) {
@@ -328,10 +338,21 @@
       : 'Close the listed app or disconnect its MCP connection, then Check for updates. Unrecognised processes will not be closed.';
     return '';
   }
+  // The native warning can contain both a network error and a separate MCP notice.
+  const unavailable = /^(?:Release metadata is unavailable\. Check your connection or retry later\.|Metadata download failed\.)(?: |$)/;
   function hubStatusText() {
     if (windowsHub && (checkingHub || (!hubUpdate && startupRunning))) return 'Checking for Hub updates...';
     if (!hubUpdate) return 'Hub update check is unavailable. Try Check for updates.';
     if (hubUpdate.paused) return 'Update check paused while Hub was busy. Choose Check for updates when ready.';
+    if (unifiedWindows && (navigator.onLine === false || unavailable.test(hubUpdate.warning))) {
+      const cached = !hubUpdate.availableVersion ? '' : hubUpdate.downloaded
+        ? ` Version ${hubUpdate.availableVersion} has been downloaded.` : ` Last seen: ${hubUpdate.availableVersion}.`;
+      return (navigator.onLine === false ? 'Offline. Check for updates when you reconnect.' : "Can't check for updates. Try again later.") + cached;
+    }
+    if (downloadInterrupted && !hubUpdate.downloaded) {
+      const version = hubUpdate.availableVersion ? ` (${hubUpdate.availableVersion})` : '';
+      return `Download interrupted${version}. Choose Check for updates to try again.`;
+    }
     if (hubUpdate.availableVersion) {
       const version = `Version ${hubUpdate.availableVersion}`;
       if (!hubUpdate.downloaded) return `${version} is available.`;
@@ -341,8 +362,29 @@
     }
     // Windows also reports shared MCP connection notices through warning.
     if (hubUpdate.warning) return windowsHub && hubUpdate.currentVersion
-      ? `Hub ${hubUpdate.currentVersion} needs attention.` : 'Could not check for a Hub update.';
+      ? `Hub ${hubUpdate.currentVersion}` : 'Could not check for a Hub update.';
     return `You are using Hub ${hubUpdate.currentVersion}. No newer update was found.`;
+  }
+  function updateToast(text = '') {
+    clearTimeout(toastTimer);
+    byId('update-toast').textContent = text;
+    if (text) toastTimer = setTimeout(() => updateToast(), 5000);
+  }
+  function renderUpdateNotice() {
+    const ready = Boolean(hubUpdate?.availableVersion && hubUpdate.downloaded && !hubUpdate.installBlocked);
+    const header = byId('header-update'), button = byId('hub-update-button');
+    // Keep a single install control and the same approval path on every page.
+    const parent = ready ? header : byId('hub-update-title').parentElement;
+    if (button.parentElement !== parent) parent.append(button);
+    header.hidden = !ready;
+    byId('hub-update-label').textContent = ready ? 'Install update' : 'Update Hub';
+    if (!ready) updateToast();
+    const tool = current !== 'projects';
+    const show = !tool || Boolean(downloadInterrupted || hubUpdate?.warning || hubUpdate?.installBlocked || hubUpdate?.paused
+      || navigator.onLine === false || (hubUpdate?.availableVersion && !ready && !windowsUpdate));
+    byId('unified-home-updater').classList.toggle('tool-notice', tool);
+    byId('unified-home-updater').classList.toggle('hidden', !show);
+    byId('check-updates').classList.toggle('hidden', !show);
   }
   function renderState() {
     renderToolView();
@@ -388,11 +430,13 @@
     retryPreferences.disabled = preferencesLoading || preferencesSaving || busy || featureBusy || startupRunning;
     retryPreferences.setAttribute('aria-busy', String(preferencesLoading));
     for (const [id] of preferenceControls) byId(id).disabled = !preferencesReady || preferencesSaving || (id === 'preview-channel' && (busy || previewSupported !== true));
-    byId('hub-update-button').disabled = busy || featureBusy || projectBusy() || preferencesSaving || !hubUpdate?.availableVersion || Boolean(hubUpdate?.installBlocked);
+    if (unifiedWindows) renderUpdateNotice();
+    byId('hub-update-button').disabled = busy || featureBusy || projectBusy() || preferencesSaving || !hubUpdate?.availableVersion
+      || Boolean(hubUpdate?.installBlocked) || (unifiedWindows && navigator.onLine === false);
     const status = byId('hub-update-status'), text = hubStatusText();
     if (status.textContent !== text) status.textContent = text;
     byId('hub-update-warning').textContent = windowsHub
-      ? [...new Set([hubUpdate?.installBlocked, hubUpdate?.warning].filter(Boolean))].join(' ')
+      ? [...new Set([hubUpdate?.installBlocked, unifiedWindows ? String(hubUpdate?.warning || '').replace(unavailable, '') : hubUpdate?.warning].filter(Boolean))].join(' ')
       : hubUpdate?.installBlocked || hubUpdate?.warning || '';
     byId('hub-update-warning').classList.toggle('hidden', !byId('hub-update-warning').textContent);
     byId('hub-update-fallback').classList.toggle('hidden', !windowsHub || !hubUpdate?.installBlocked);
@@ -587,13 +631,15 @@
         if (!result || typeof result.currentVersion !== 'string') throw Error('Hub route status is unavailable.');
         hubUpdate = result; mcpRouteUpdate.observe(result.mcpRouteUpdate); renderState();
       } catch (reason) { mcpRouteUpdate.failed(reason); }
-      finally { mcpRouteUpdate.checking(false); routeRead = null; }
+      finally { mcpRouteUpdate.checking(false); routeRead = null; resumeDownload(); }
     })();
     return routeRead;
   }
 
   async function refresh(check = false) {
     if (busy) return;
+    pendingDownload = null;
+    if (check) downloadInterrupted = false;
     if (windowsHub && directFeatures && check && !windowsUpdate) byId('operation-progress').classList.add('hidden');
     let succeeded = false;
     let hubChecked = false;
@@ -648,15 +694,36 @@
     }
     // A warning may accompany a cached offer. Don't start a second request
     // and lose that notice in the offline readback. Manual updates stay available.
-    const usingTool = windowsHub && directFeatures && (current !== 'projects' || window.CreatorFeaturePages.busy() || projectBusy());
-    if (check && hubChecked && automaticDownloads() && hubUpdate?.availableVersion && !hubUpdate.downloaded
-      && !hubUpdate.installBlocked && !(windowsHub && hubUpdate.warning) && !usingTool) await hubAction('download_hub_update');
+    if (check && hubChecked && (unifiedWindows ? preferencesReady && byId('auto-download').checked : automaticDownloads())
+      && hubUpdate?.availableVersion && !hubUpdate.downloaded
+      && !hubUpdate.installBlocked && !(windowsHub && hubUpdate.warning)) {
+      if (unifiedWindows) {
+        pendingDownload = hubUpdate.availableVersion;
+        await resumeDownload();
+      } else await hubAction('download_hub_update');
+    }
     if (succeeded && Object.hasOwn(tools, current)) void openHostedWhenReady(current);
     return succeeded;
   }
 
+  // Only a successful online check may queue a download. Never start one from
+  // a cached offer, after Cancel, or over a project operation or active input.
+  function resumeDownload() {
+    if (!pendingDownload || preferencesSaving || routeRead) return;
+    if (pendingDownload !== hubUpdate?.availableVersion || !automaticDownloads() || navigator.onLine === false
+      || hubUpdate.installBlocked || hubUpdate.downloaded || hubUpdate.warning) {
+      pendingDownload = null;
+      return;
+    }
+    if (busy || windowsUpdate || projectBusy() || window.CreatorFeaturePages.busy()
+      || document.querySelector('dialog[open]') || document.activeElement?.matches('input:not([type=checkbox]), textarea, select, [contenteditable=true]')) return;
+    pendingDownload = null;
+    return hubAction('download_hub_update');
+  }
+
   async function hubAction(command) {
     if (busy || projectBusy() || !hubUpdate?.availableVersion || hubUpdate.installBlocked) return;
+    if (unifiedWindows && (navigator.onLine === false || preferencesSaving)) return;
     if (directFeatures && window.CreatorFeaturePages?.busy()) {
       error.textContent = 'MCP or Project Setup is still working. Finish that operation before updating Hub.';
       error.classList.remove('hidden'); return;
@@ -665,20 +732,30 @@
       error.textContent = 'An app view is still working. Wait for it to finish, then update Hub. No views were closed.';
       error.classList.remove('hidden'); return;
     }
+    pendingDownload = null;
+    downloadInterrupted = false;
+    const version = hubUpdate.availableVersion;
+    let completedDownload = false;
     if (windowsHub) {
+      updateToast();
       windowsUpdate = { cancelRequested: false };
       byId('operation-progress').classList.add('hidden');
     }
     busy = true; renderState(); error.classList.add('hidden');
     if (command === 'install_hub_update') window.CreatorHosted.updating(true);
     try {
-      const message = await invoke(command, { version: hubUpdate.availableVersion, restoreViews: byId('restore-hosted-views').checked });
+      const message = await invoke(command, { version, restoreViews: byId('restore-hosted-views').checked });
+      completedDownload = unifiedWindows && command === 'download_hub_update' && !windowsUpdate.cancelRequested;
       // The offline readback below reports readiness, including any new blocker.
       if (windowsHub && command === 'download_hub_update') byId('operation-progress').classList.add('hidden');
       else setProgress({ message, total: 0, cancellable: false });
     } catch (reason) {
       const message = String(reason);
-      if (windowsUpdate && directFeatures && ['Download cancelled.', 'Hub update cancelled.'].includes(message)) {
+      if (unifiedWindows && command === 'download_hub_update' && ['Download interrupted. Retry when connected.',
+        'The download failed. Check your connection and try again.'].includes(message)) {
+        downloadInterrupted = true;
+        byId('operation-progress').classList.add('hidden');
+      } else if (windowsUpdate && directFeatures && ['Download cancelled.', 'Hub update cancelled.'].includes(message)) {
         error.classList.add('hidden');
         setProgress({ message, total: 0, cancellable: false });
       } else {
@@ -700,6 +777,8 @@
         busy = false; await refresh(false);
       } finally {
         if (windowsUpdate) { windowsUpdate = null; renderState(); }
+        if (completedDownload && hubUpdate?.availableVersion === version && hubUpdate.downloaded && !hubUpdate.installBlocked
+          && !hubUpdate.warning && navigator.onLine !== false) updateToast('Update downloaded');
       }
     }
   }
@@ -862,6 +941,7 @@
     if (directFeatures) {
       renderState();
       if (current === 'projects' && !busy) window.CreatorProjects.show();
+      resumeDownload();
     }
   });
   byId('cancel-download').addEventListener('click', async () => {
@@ -884,6 +964,7 @@
   });
   for (const [id, key] of preferenceControls) {
     byId(id).addEventListener('change', async () => {
+      if (id === 'preview-channel' || (id === 'auto-download' && !byId(id).checked)) pendingDownload = null;
       if (id === 'preview-channel' && previewSupported !== true) return;
       if (nativePreferences) {
         preferencesSaving += 1; renderState();
@@ -894,7 +975,7 @@
           // A failed attempt to enable automation must not silently enable it.
           byId(id).checked = false;
           preferenceError(`${byId(id).closest('label').textContent.trim()} could not be saved: ${String(reason)}. It is off for this session.`, key);
-        } finally { preferencesSaving -= 1; renderState(); }
+        } finally { preferencesSaving -= 1; renderState(); resumeDownload(); }
       } else {
         try { localStorage.setItem(`creator-hub.${key}`, String(byId(id).checked)); }
         catch (reason) { preferenceError(`This preference could not be saved: ${String(reason)}. It applies only to this session.`, key); }

@@ -25,7 +25,7 @@ async function load(page, launchView = 'hub', options = {}) {
         return showModal.call(this);
       };
     }
-    window.hubUpdate = { currentVersion: '0.1.0-alpha.3', availableVersion: null, downloaded: false };
+    window.hubUpdate = { currentVersion: '0.1.0-alpha.3', availableVersion: null, downloaded: false, ...options.cachedUpdate };
     window.inventory = { supported: true, apps: ['mcp', 'setup'].map(app => ({ app, installed: false, trusted: false, availableVersion: app === 'mcp' ? '2.6.0' : '0.2.2', downloaded: false, issue: null, installerInteractive: true })) };
     if (options.integrated) {
       window.__CREATOR_HUB_FEATURE_PROTOCOL__ = 1;
@@ -503,6 +503,77 @@ test('Windows Hub shows one download result and keeps Not now separate from a ne
   await expect(page.locator('#progress-message')).toHaveText('Hub update started.');
   expect(await page.evaluate(() => calls.filter(c => /^(download_hub_update|install_hub_update|open_resource)$/.test(c.command)).map(c => c.command)))
     .toEqual(['download_hub_update', 'install_hub_update', 'install_hub_update']);
+});
+
+test('Windows separates offline, unavailable service and MCP advice without losing a cached download', async ({ page }) => {
+  await load(page, 'hub', { platform: 'Windows', integrated: true });
+  const check = page.locator('#check-updates'), status = page.locator('#hub-update-status');
+  const warning = page.locator('#hub-update-warning');
+  const notice = 'Hub could not confirm the MCP connection update. Open Menu > MCP and check the connection. Your projects and AI settings were not changed.';
+  await page.evaluate(() => {
+    window.onlineCheckWarning = 'Release metadata is unavailable. Check your connection or retry later.';
+  });
+  await check.click();
+  await expect(status).toHaveText("Can't check for updates. Try again later.");
+  await expect(warning).toBeHidden();
+  await page.context().setOffline(true);
+  await expect(status).toHaveText('Offline. Check for updates when you reconnect.');
+  await page.evaluate(notice => {
+    window.onlineCheckWarning += ' ' + notice;
+    Object.assign(window.hubUpdate, { availableVersion: '0.1.0-alpha.4', downloaded: true });
+  }, notice);
+  await check.click();
+  await expect(status).toContainText('Offline');
+  await expect(status).toContainText('0.1.0-alpha.4');
+  await expect(warning).toHaveText(notice);
+  await expect(page.locator('#hub-update-button')).toBeDisabled();
+  await page.context().setOffline(false);
+  await expect(status).not.toContainText('Offline');
+  await page.evaluate(() => { window.onlineCheckWarning = null; });
+  await check.click();
+  await expect(warning).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Install update' })).toBeEnabled();
+  await expect(page.locator('#update-toast')).toBeHidden();
+  expect(await page.evaluate(() => calls.some(c => /^(download|install)_hub_update$/.test(c.command)))).toBe(false);
+});
+
+test('Windows restores the install button after restart without repeating the download or toast', async ({ page }) => {
+  await load(page, 'hub', { platform: 'Windows', integrated: true, cachedUpdate: { availableVersion: '0.2.1', downloaded: true } });
+  const install = page.getByRole('button', { name: 'Install update' });
+  for (let run = 0; run < 2; run++) {
+    if (run) await page.reload();
+    await expect(install).toBeEnabled();
+    await page.evaluate(() => {
+      document.getElementById('view-projects').style.minHeight = '2500px';
+      window.scrollTo(0, document.body.scrollHeight);
+    });
+    await expect(install).toBeInViewport();
+    await expect(page.locator('#update-toast')).toBeHidden();
+    expect(await page.evaluate(() => calls.some(c => /^(download|install)_hub_update$/.test(c.command)))).toBe(false);
+  }
+});
+
+test('Windows clears a download interruption on explicit recheck and announces only verified readback', async ({ page }) => {
+  await load(page, 'hub', { platform: 'Windows', integrated: true, hubAction: 'download_hub_update',
+    hubActionError: 'Download interrupted. Retry when connected.' });
+  await page.evaluate(() => { window.hubUpdate.availableVersion = '0.2.1'; });
+  const check = page.locator('#check-updates');
+  await check.click();
+  await page.waitForFunction(() => window.finishHubAction);
+  await page.evaluate(() => { window.finishHubAction(); delete window.completeHubAction; });
+  await expect(page.locator('#hub-update-status')).toContainText('Download interrupted');
+  await expect(page.locator('#hub-update-status')).toContainText('0.2.1');
+  await expect(page.locator('#update-toast')).toBeHidden();
+  await expect(page.locator('#action-error')).toBeHidden();
+  await check.click();
+  await page.waitForFunction(() => window.completeHubAction);
+  await page.evaluate(() => window.completeHubAction('Downloaded'));
+  await expect(check).toBeEnabled();
+  await expect(page.locator('#hub-update-status')).not.toContainText('interrupted');
+  await expect(page.locator('#update-toast')).toBeHidden();
+  await expect(page.locator('#header-update')).toBeHidden();
+  expect(await page.evaluate(() => calls.filter(c => c.command === 'download_hub_update'))).toHaveLength(2);
+  expect(await page.evaluate(() => calls.some(c => c.command === 'install_hub_update'))).toBe(false);
 });
 
 test('Windows Hub keeps a failed release check visible instead of auto-downloading a cached offer', async ({ page }) => {

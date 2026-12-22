@@ -8,6 +8,8 @@ async function open(page, options = {}) {
     localStorage.setItem('creator-usage-terms.hub', JSON.stringify({ policyVersion: '2026-09-28-v1', acceptedAt: '2026-09-28T00:00:00Z' }));
     window.__CREATOR_HUB_FEATURE_PROTOCOL__ = 1;
     if (options.slowWindowsCheck || options.holdWindowsDownload) Object.defineProperty(navigator, 'userAgentData', { value: { platform: 'Windows' } });
+    if (options.manualUpdates) localStorage.setItem('creator-hub.auto-download', 'false');
+    if (options.holdPreference) window.__CREATOR_HUB_PREFERENCES_PROTOCOL__ = 1;
     window.__actualShellTest = options.shell === true;
     window.calls = []; window.events = {}; window.pending = {}; window.pendingReject = {};
     window.failNext = options.fail || null;
@@ -52,6 +54,8 @@ async function open(page, options = {}) {
           return null;
         }
         if (command === 'feature_select') return;
+        if (command === 'hub_preferences_status') return { preview: false, autoDownload: true, restoreHostedViews: true };
+        if (command === 'set_hub_preference' && options.holdPreference) return new Promise(resolve => { window.savedPref = resolve; });
         if (command === 'app_inventory') return { supported: true, apps: ['mcp', 'setup'].map(app => ({ app, builtIn: true, installed: true, trusted: true, hostedCompatible: true, hostedPreview: 'writable', installedVersion: app === 'mcp' ? '2.7.7' : '0.3.7' })) };
         if (options.slowWindowsCheck && command === 'hub_update_status' && args.online && !window.finishCheck) {
           return new Promise((resolve, reject) => { window.finishCheck = error => error ? reject(error) : resolve({
@@ -62,12 +66,14 @@ async function open(page, options = {}) {
           if (command === 'open_unity_project') return new Promise(resolve => {
             window.finishProjectOpen = () => resolve('Opened project');
           });
-          if (command === 'hub_update_status' && window.offerDownload) return { currentVersion: '0.1.14', availableVersion: '0.1.15', downloaded: false };
-          if (command === 'download_hub_update') return new Promise((_resolve, reject) => {
+          if (command === 'hub_update_status' && window.offerDownload) return { currentVersion: '0.1.14', availableVersion: '0.1.15', downloaded: Boolean(window.downloaded) };
+          if (command === 'download_hub_update') return new Promise((resolve, reject) => {
+            window.finishDownload = () => { window.downloaded = true; resolve('Downloaded'); };
             window.stopDownload = () => reject('Download cancelled.');
             window.events['app-progress']({ payload: { message: 'Downloading Creator Hub', received: 10, total: 25, cancellable: true } });
           });
           if (command === 'cancel_download') return window.stopDownload();
+          if (command === 'install_hub_update') return 'Hub update cancelled. Nothing was installed.';
         }
         if (command === 'hub_update_status') return { currentVersion: '0.1.14', availableVersion: null, downloaded: false };
         if (command === 'get_launch_request') return { view: 'hub', revision: 0 };
@@ -289,17 +295,115 @@ test('Home waits for an in-flight MCP selection to finish before refreshing its 
 });
 
 for (const feature of ['mcp', 'setup']) test(`Windows opens ${feature} during slow release discovery without starting an update over it`, async ({ page }) => {
-  await open(page, { shell: true, slowWindowsCheck: true });
+  await open(page, { shell: true, slowWindowsCheck: true, manualUpdates: true });
   await page.waitForFunction(() => typeof window.finishCheck === 'function');
   await selectSuiteView(page, feature);
   const control = field(page, feature, feature === 'setup' ? 'create' : 'setup');
   await expect(control).toBeEnabled();
   await expect(page.locator('#hub-update-button')).toBeDisabled();
   await page.evaluate(() => window.finishCheck());
+  await expect(page.locator('#hub-update-status')).toBeVisible();
   await expect(page.locator('#hub-update-status')).toContainText('0.1.15');
+  await expect(page.locator('#hub-update-button')).toBeEnabled();
   await expect(control).toBeEnabled();
   expect(await page.evaluate(() => calls.filter(({ command }) =>
     ['download_hub_update', 'install_hub_update', 'install_app'].includes(command)))).toEqual([]);
+});
+
+for (const feature of ['mcp', 'setup']) test(`Windows update notice follows ${feature} and installs only on request`, async ({ page }, testInfo) => {
+  await open(page, { shell: true, slowWindowsCheck: true, holdWindowsDownload: true });
+  await page.waitForFunction(() => window.finishCheck);
+  await selectSuiteView(page, feature);
+  const entry = field(page, feature, feature === 'setup' ? 'name' : 'project');
+  const value = feature === 'setup' ? 'Unfinished project' : '/projects/Unfinished';
+  await entry.fill(value);
+  await page.evaluate(() => { window.offerDownload = true; window.finishCheck(); });
+  const check = page.locator('#check-updates');
+  await expect(check).toBeEnabled();
+  await expect(entry).toBeFocused();
+  expect(await page.evaluate(() => calls.some(c => c.command === 'download_hub_update'))).toBe(false);
+  await entry.blur();
+  await expect(page.locator('#cancel-download')).toBeVisible({ timeout: 3000 });
+  await page.evaluate(() => window.finishDownload());
+  await expect(page.locator('#update-toast')).toBeVisible();
+  const install = page.getByRole('button', { name: 'Install update', exact: true });
+  await expect(install).toBeInViewport();
+  await expect(entry).toHaveValue(value);
+  await page.screenshot({ path: testInfo.outputPath('downloaded.png') });
+  await selectSuiteView(page, 'hub');
+  await expect(install).toBeVisible();
+  await page.setViewportSize({ width: 360, height: 640 });
+  await page.locator('#suite-trigger').click();
+  const shell = page.locator('#suite-shell');
+  await shell.evaluate(node => Promise.all(node.getAnimations().map(anim => anim.finished)));
+  const firstFrame = await page.evaluate(view => {
+    const shell = document.querySelector('#suite-shell');
+    const menu = document.querySelector('#suite-menu');
+    menu.querySelector('[data-view="' + view + '"]').click();
+    return {
+      right: shell.getBoundingClientRect().right,
+      title: document.querySelector('#page-title').getBoundingClientRect().left,
+      visibility: getComputedStyle(menu).visibility,
+    };
+  }, feature);
+  expect(firstFrame.right).toBeLessThanOrEqual(firstFrame.title);
+  expect(firstFrame.visibility).toBe('hidden');
+  await expect(install).toBeInViewport();
+  await page.screenshot({ path: testInfo.outputPath('narrow.png') });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+  const actions = () => page.evaluate(() => calls.map(c => c.command).filter(c => /^(download|install)_hub_update$/.test(c)));
+  expect(await actions()).toEqual(['download_hub_update']);
+  await install.click();
+  await expect(page.locator('#progress-message')).toContainText('Nothing was installed');
+  await expect(entry).toHaveValue(value);
+  await expect(install).toBeEnabled();
+  await expect(page.locator('#update-toast')).toBeHidden();
+  expect(await actions()).toEqual(['download_hub_update', 'install_hub_update']);
+});
+
+for (const reason of ['preference save', 'MCP status refresh']) test(`Windows resumes a deferred download once after ${reason}`, async ({ page }) => {
+  await open(page, { shell: true, homeProjects: true, slowWindowsCheck: true, holdWindowsDownload: true,
+    holdPreference: reason === 'preference save' });
+  await page.waitForFunction(() => window.finishCheck);
+  await page.locator('.project-open').click();
+  await page.waitForFunction(() => window.finishProjectOpen);
+  await page.evaluate(() => { window.offerDownload = true; window.finishCheck(); });
+  await expect(page.locator('#hub-update-status')).toContainText('0.1.15');
+  if (reason === 'preference save') {
+    await page.locator('#update-settings summary').click();
+    await page.locator('#restore-hosted-views').uncheck();
+    await page.waitForFunction(() => window.savedPref);
+  } else {
+    await page.evaluate(() => window.events['mcp-route-update-complete']());
+    await page.waitForFunction(() => calls.filter(c => c.command === 'hub_update_status').length === 3);
+  }
+  const count = () => page.evaluate(() => calls.filter(c => c.command === 'download_hub_update').length);
+  expect(await count()).toBe(0);
+  await page.evaluate(() => window.finishProjectOpen());
+  if (reason === 'preference save') {
+    await expect(page.locator('#project-status')).toContainText('Opened project');
+    expect(await count()).toBe(0);
+    await page.evaluate(() => window.savedPref());
+  }
+  await expect(page.locator('#cancel-download')).toBeVisible({ timeout: 1800 });
+  await page.locator('#cancel-download').click();
+  await expect(page.locator('#check-updates')).toBeEnabled();
+  expect(await count()).toBe(1);
+});
+
+test('Windows update notice waits for project work and drops a queued download on opt-out', async ({ page }) => {
+  await open(page, { shell: true, homeProjects: true, slowWindowsCheck: true, holdWindowsDownload: true });
+  await page.waitForFunction(() => window.finishCheck);
+  await page.locator('.project-open').click();
+  await page.waitForFunction(() => window.finishProjectOpen);
+  await page.evaluate(() => window.finishCheck());
+  await expect(page.locator('#hub-update-status')).toContainText('0.1.15');
+  await expect(page.locator('#hub-update-button')).toBeDisabled();
+  await page.locator('#update-settings summary').click();
+  await page.locator('#auto-download').uncheck();
+  await page.evaluate(() => window.finishProjectOpen());
+  await expect(page.locator('#check-updates')).toBeEnabled();
+  expect(await page.evaluate(() => calls.some(c => /^(download|install)_hub_update$/.test(c.command)))).toBe(false);
 });
 
 for (const feature of ['setup', 'mcp']) test(`Windows update download pauses previously opened ${feature} and project actions until Cancel`, async ({ page }) => {
