@@ -173,7 +173,7 @@ function Read-LabLine($Reader, [int]$Milliseconds = 10000) {
 function Get-LabFailure([string]$Phase, $Record) {
     $allowed = @('timeout', 'baseline', 'contract', 'feed-path', 'driver-path', 'node-path', 'pwsh-path',
         'validator-start', 'validator-result', 'certificates', 'root-store', 'watcher-start', 'watcher-arm',
-        'root-add', 'proxy-start', 'proxy-register', 'proxy-ready', 'system-tls', 'driver-start', 'driver-register', 'driver-wait')
+        'root-add', 'proxy-start', 'proxy-register', 'proxy-ready', 'system-tls', 'driver-start', 'driver-register', 'driver-wait', 'feed-result')
     if ($Phase -cnotin $allowed) { $Phase = 'unknown' }
     $class = $Record.Exception.GetType().FullName
     if ($class -cnotmatch '^[A-Za-z0-9_.+`]+$') { $class = 'unknown' }
@@ -260,13 +260,18 @@ if (process.env.GITHUB_ACTIONS !== 'true' || process.env.RUNNER_ENVIRONMENT !== 
 const lab = require(process.argv[1]);
 lab.assertRunner();
 async function main() {
+  const path = require('node:path');
   const config = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(lab.readBounded(process.argv[2], lab.LIMITS.metadata)));
+  if (lab.binding?.privateOnly !== true || config.kind !== 'direct-outgoing-0200-0201' ||
+      path.relative(path.join(path.dirname(process.argv[2]), 'data'), config.directory) !== '') throw Error('Private input refused');
   const contract = lab.loadContract(config);
+  if (contract.actualScope?.kind !== config.kind || contract.actualScope.privateOnly !== true ||
+      contract.actualScope.publicDiscovery !== false || contract.routes.length !== 5) throw Error('Private transport refused');
   if (process.argv[3] === 'validate') {
     console.log(JSON.stringify({ kind: 'lab-contract-validated', targetVersion: contract.targetVersion,
       installerSha256: contract.pins.installer, executableSha256: contract.pins.executable,
-      ...(contract.actualScope?.kind === 'direct-outgoing-028-0200' ? { baselineVersion: contract.baseline.version,
-        baselineInstallerSha256: contract.baseline.installer, baselineExecutableSha256: contract.baseline.exe } : {}) }));
+      baselineVersion: contract.baseline.version, baselineInstallerSha256: contract.baseline.installer,
+      baselineExecutableSha256: contract.baseline.exe }));
     return;
   }
   if (process.argv[3] !== 'serve') throw Error('Mode refused');
@@ -310,6 +315,7 @@ async function main() {
     await proxy.close();
     const report = proxy.report();
     console.log(JSON.stringify({ kind: 'lab-feed-stopped', servedRouteCount: report.requests.length, rejectedRequestCount: report.rejectedRequestCount,
+      installerResponseCount: report.installerResponseCount, servedInstallerSha256: report.servedInstallerSha256,
       rejectionSummary: report.rejectionSummary, rejectionOverflow: report.rejectionOverflow,
       connectDiagnostics: report.connectDiagnostics, connectDiagnosticOverflow: report.connectDiagnosticOverflow,
       connectTrace: report.connectTrace, connectTraceOverflow: report.connectTraceOverflow,
@@ -359,21 +365,23 @@ $successorCleanupVerified = $false; $hubCleanupState = 'not-started'; $hubCleanu
 $driverExitCode = $null; $feedResult = $null; $rootThumbprint = $null; $leafThumbprint = $null
 $phase = 'timeout'; $failureDetails = $null
 $script:processIdentityFailure = $null
-$actualScope = if ($Outgoing019) { 'exact-direct028-to-qualified0200-acceptance-fixture-lab-only' }
+$actualScope = if ($Outgoing019) { 'exact-direct0200-to-qualified0201-acceptance-fixture-lab-only' }
     elseif ($Incoming016) { 'exact-public14-to-direct16-lab-only' }
     elseif ($Scenario -ceq 'public-stable') { 'unmodified-public-0.1.12-lab-only' }
     else { 'accepted-unmodified-B05-0.1.14-to-outer-only-0.1.15-fixture-lab-only' }
-$reportedScenario = if ($Outgoing019) { 'direct-outgoing-028-0200' } else { $Scenario }
+$reportedScenario = if ($Outgoing019) { 'direct-outgoing-0200-0201' } else { $Scenario }
 try {
     Set-LabPhase 'timeout'
-    if (-not $Outgoing019 -or $Incoming016 -or $Scenario -cne 'public-stable' -or $env:EXPECTED_HARNESS_COMMIT -cne $env:GITHUB_SHA) { throw 'Only the exact reviewed outgoing19 mode is admitted.' }
+    if (-not $Outgoing019 -or $Incoming016 -or $Scenario -cne 'public-stable' -or $env:EXPECTED_HARNESS_COMMIT -cne $env:GITHUB_SHA -or
+        $env:GITHUB_JOB -cne 'acceptance' -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
+        $env:GITHUB_REF -cne 'refs/heads/codex/windows-0200-44a44c5-forward-g1') { throw 'Only the reviewed private outgoing workflow is admitted.' }
     if (Test-Path Env:CREATOR_INCOMING_MIGRATION_DIAGNOSTIC) {
         if (-not $incomingMigration -or $env:GITHUB_JOB -cne 'incoming-migration-diagnostic' -or
             $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$' -or
             $env:GITHUB_SHA -cne $env:CREATOR_INCOMING_MIGRATION_SOURCE -or $Incoming016 -or $Outgoing019 -or
             $Scenario -cne 'public-stable' -or $env:CREATOR_PUBLIC12_R2_LAB -cne '1') { throw 'Incoming migration lab context refused.' }
     }
-    if ($Outgoing019 -and ($Incoming016 -or $Scenario -cne 'public-stable')) { throw 'Outgoing17 cannot be combined with another scenario.' }
+    if ($Outgoing019 -and ($Incoming016 -or $Scenario -cne 'public-stable')) { throw 'Outgoing019 cannot be combined with another scenario.' }
     if ($Incoming016 -and $Scenario -cne 'public-stable') { throw 'Incoming16 cannot be combined with a historical scenario.' }
     if ($TimeoutSeconds -lt 1 -or $TimeoutSeconds -gt 480) { throw 'Driver timeout must be 1..480 seconds.' }
     # The exact five-route proxy cannot bootstrap either baseline. Stage reviewed bytes beforehand.
@@ -381,9 +389,11 @@ try {
     if ($Outgoing019) {
         if (Test-Path Env:CREATOR_HOSTED_UPDATE_FIXTURE) { throw 'Outgoing baseline version masquerade refused.' }
         if ($env:CREATOR_OUTGOING_CONFIG_SHA256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Independently reviewed outgoing config hash required.' }
+        $labInputs = Join-Path (Split-Path $PSScriptRoot -Parent) 'artifacts\outgoing-019'
         $BaselineInstallerPath = Resolve-LabFile $BaselineInstallerPath
+        if ($BaselineInstallerPath -ine (Join-Path $labInputs 'data\Creator.Hub_0.2.0_x64-setup.exe')) { throw 'Expected the staged field-g installer.' }
         $baselineItem = Get-Item -LiteralPath $BaselineInstallerPath
-        if ($baselineItem.Length -lt 1 -or $baselineItem.Length -gt 512MB) { throw 'Baseline installer size refused.' }
+        if ($baselineItem.Length -ne 39062260) { throw 'Field-g installer size refused.' }
     } elseif ($Incoming016) {
         if (Test-Path Env:CREATOR_HOSTED_UPDATE_FIXTURE) { throw 'Incoming16 baseline fixture refused.' }
         $BaselineInstallerPath = Resolve-UnifiedOutgoingLabBaseline $BaselineInstallerPath
@@ -395,6 +405,7 @@ try {
     }
     Set-LabPhase 'contract'
     $ContractPath = Resolve-LabFile $ContractPath
+    if ($Outgoing019 -and $ContractPath -ine (Join-Path $labInputs 'runner-config.json')) { throw 'Expected the staged outgoing contract.' }
     Set-LabPhase 'feed-path'
     if ($Outgoing019) {
         $feedPath = Resolve-LabFile (Join-Path $PSScriptRoot 'windows-outgoing-019-target.cjs')
@@ -429,11 +440,11 @@ try {
     $validated = Read-LabLine $validator.StandardOutput | ConvertFrom-Json
     if ($validated.kind -cne 'lab-contract-validated' -or -not $validator.WaitForExit(10000) -or $validator.ExitCode -ne 0) { throw 'Reviewed contract refused.' }
     if ($Outgoing019) {
-        if ($validated.baselineVersion -cne '0.1.28' -or $validated.targetVersion -cne '0.2.0' -or
+        if ($validated.baselineVersion -cne '0.2.0' -or $validated.targetVersion -cne '0.2.1' -or
             $validated.baselineInstallerSha256 -cnotmatch '^[a-f0-9]{64}$' -or
             $validated.baselineExecutableSha256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Outgoing version/baseline binding refused.' }
         if ((Get-FileHash -LiteralPath $BaselineInstallerPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $validated.baselineInstallerSha256) {
-            throw 'Exact reviewed direct19 baseline installer required.'
+            throw 'Exact reviewed private field-g installer required.'
         }
     }
 
@@ -506,7 +517,7 @@ try {
     Test-LabSystemTls $ready.proxyUrl 'github.com' $leafThumbprint
     Test-LabSystemTls $ready.proxyUrl 'api.github.com' $leafThumbprint
     $systemTlsVerified = $true
-    [ordered]@{kind='lab-lifecycle-ready'; scenario=$reportedScenario; actualScope=$actualScope; liveAiAcceptance=$false; productAcceptance=$false; releaseReady=$false;
+    [ordered]@{kind='lab-lifecycle-ready'; scenario=$reportedScenario; actualScope=$actualScope; privateOnly=$true; liveAiAcceptance=$false; productAcceptance=$false; releaseReady=$false;
         labDiscovery=$true; publicDiscovery=$false; nativeAcceptanceTested=$false; systemTlsVerified=$true; trustScope='disposable-vm-local-machine';
         proxyUrl=$ready.proxyUrl; rootThumbprint=$publicRoot.Thumbprint; leafThumbprint=$leafThumbprint; proxy=$proxyRecord; cleanupWatcher=$watcherRecord} | ConvertTo-Json -Depth 4 -Compress
 
@@ -580,10 +591,9 @@ try {
         try {
             $proxy.StandardInput.Close()
             if (-not $proxy.WaitForExit(5000)) { Stop-LabProcess $proxyRecord }
-            if ($proxy.ExitCode -eq 0) {
-                $feedResult = Read-LabLine $proxy.StandardOutput 1000 | ConvertFrom-Json
-                if ($feedResult.kind -cne 'lab-feed-stopped') { throw 'Missing transport result.' }
-            }
+            if ($proxy.ExitCode -ne 0) { throw 'Transport did not close cleanly.' }
+            $feedResult = Read-LabLine $proxy.StandardOutput 1000 | ConvertFrom-Json
+            if ($feedResult.kind -cne 'lab-feed-stopped') { throw 'Missing transport result.' }
         } catch { $cleanupVerified = $false; if ($proxyRecord) { try { Stop-LabProcess $proxyRecord } catch { $cleanupVerified = $false } } }
     }
     Set-LabPhase 'cleanup-root'
@@ -608,11 +618,18 @@ try {
         if ($hubCleanupUnknown) { $cleanupVerified = $false }
     }
 }
+if (-not $failed -and ($feedResult.servedRouteCount -ne 5 -or $feedResult.installerResponseCount -lt 1 -or
+    $feedResult.servedInstallerSha256 -cne $validated.installerSha256)) {
+    $failed = $true
+    try { throw 'Incomplete private feed evidence.' } catch { $failureDetails = Get-LabFailure 'feed-result' $_ }
+}
 $result = [ordered]@{kind='lab-lifecycle-result'; lifecycleSucceeded=(-not $failed -and $cleanupVerified); cleanupVerified=$cleanupVerified;
-    scenario=$reportedScenario; actualScope=$actualScope; liveAiAcceptance=$false; productAcceptance=$false;
+    scenario=$reportedScenario; actualScope=$actualScope; privateOnly=$true; liveAiAcceptance=$false; productAcceptance=$false;
     systemTlsVerified=$systemTlsVerified; trustScope='disposable-vm-local-machine'; labDiscovery=$true; publicDiscovery=$false; nativeAcceptanceTested=$false; releaseReady=$false;
     driverExitCode=$driverExitCode; failureDetails=$failureDetails; processIdentityFailure=$script:processIdentityFailure; rootThumbprint=$rootThumbprint; leafThumbprint=$leafThumbprint; driver=$driverRecord; proxy=$proxyRecord; cleanupWatcher=$watcherRecord;
     servedRouteCount=$(if ($feedResult) { $feedResult.servedRouteCount } else { $null });
+    installerResponseCount=$(if ($feedResult) { $feedResult.installerResponseCount } else { $null });
+    servedInstallerSha256=$(if ($feedResult) { $feedResult.servedInstallerSha256 } else { $null });
     rejectedRequestCount=$(if ($feedResult) { $feedResult.rejectedRequestCount } else { $null });
     rejectionSummary=$(if ($feedResult) { @($feedResult.rejectionSummary) } else { @() });
     rejectionOverflow=$(if ($feedResult) { $feedResult.rejectionOverflow } else { $null });

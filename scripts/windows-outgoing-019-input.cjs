@@ -8,9 +8,9 @@ const { binding, hash } = target;
 const FILES = [target.BASELINE_ASSET, target.ASSET, 'creator-hub-windows-x86_64.json', 'creator-hub-windows-x86_64.json.minisig', 'latest.json'];
 function verifyRelease(release, expected) {
   assert.equal(release.id, expected.id); assert.equal(release.tag_name, expected.tag);
-  const publicBaseline = expected.id === binding.baseline.releaseId;
-  assert.equal(release.draft, !publicBaseline);
-  assert.equal(release.target_commitish, publicBaseline ? binding.baseline.source.commit : expected.source);
+  assert.equal(release.draft, true, 'Both private inputs must still be drafts');
+  assert.equal(release.target_commitish, expected.source);
+  assert.equal(release.assets.length, Object.keys(expected.assets).length, 'Unexpected private draft asset count');
   for (const [name, pin] of Object.entries(expected.assets)) {
     const matches = release.assets.filter(asset => asset.id === pin.id); assert.equal(matches.length, 1);
     const asset = matches[0]; assert.equal(asset.name, name); assert.equal(asset.state, 'uploaded');
@@ -21,8 +21,7 @@ async function acquire() {
   target.assertHost();
   const base = path.resolve('artifacts/outgoing-019');
   assert.equal(fs.existsSync(base), false, 'Refusing to reuse input directory');
-  const baseline = { id: binding.baseline.releaseId, tag: 'v0.1.28', source: binding.baseline.source.commit,
-    assets: { [target.BASELINE_ASSET]: { id: binding.baseline.assetId, ...binding.baseline.installer } } };
+  const baseline = binding.baseline.privateRelease;
   const successor = binding.target.privateRelease;
   const headers = { Authorization: `Bearer ${process.env.GH_TOKEN}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2026-03-10' };
   const get = async (route, binary = false) => {
@@ -30,17 +29,24 @@ async function acquire() {
       { headers: { ...headers, Accept: binary ? 'application/octet-stream' : headers.Accept }, signal: AbortSignal.timeout(180000) });
     assert.equal(response.ok, true, `Private input HTTP ${response.status}`); return response;
   };
-  for (const release of [baseline, successor]) verifyRelease(await (await get(`releases/${release.id}`)).json(), release);
+  const checkDrafts = async () => {
+    for (const release of [baseline, successor]) verifyRelease(await (await get(`releases/${release.id}`)).json(), release);
+  };
+  await checkDrafts();
   fs.mkdirSync(path.join(base, 'data'), { recursive: true });
   for (const release of [baseline, successor]) {
     for (const [name, pin] of Object.entries(release.assets)) {
       assert.ok(FILES.includes(name));
       const bytes = Buffer.from(await (await get(`releases/assets/${pin.id}`, true)).arrayBuffer());
-      assert.equal(bytes.length, pin.bytes); assert.equal(hash(bytes), pin.sha256);
-      fs.writeFileSync(path.join(base, 'data', name), bytes, { flag: 'wx' });
+      assert.equal(bytes.length, pin.bytes, `${release.tag}/${name} length`);
+      assert.equal(hash(bytes), pin.sha256, `${release.tag}/${name} SHA-256`);
+      // The three metadata names are shared. Only the successor may supply feed bytes.
+      if (release === successor || name === target.BASELINE_ASSET) {
+        fs.writeFileSync(path.join(base, 'data', name), bytes, { flag: 'wx' });
+      }
     }
-    verifyRelease(await (await get(`releases/${release.id}`)).json(), release);
   }
+  await checkDrafts();
   assert.deepEqual(fs.readdirSync(path.join(base, 'data')).sort(), [...FILES].sort());
   const config = target.configFor(path.join(base, 'data')), configSha256 = hash(JSON.stringify(config));
   target.loadContract(config, { ...process.env, CREATOR_OUTGOING_CONFIG_SHA256: configSha256 });
@@ -64,11 +70,11 @@ function checkMigrationReceipt(report) {
     if(key==='selected'||key==='old')assert.ok(capture(clients.afterUpdateCancel[key],file,name+'-update-cancel.json').equals(before));
   }
   assert.equal(report.clientReview,undefined);assert.equal(report.clientConnectionsUnchanged,true);
-  const old=target.managedLocations(profile.local,'0.1.28',profile.home),next=target.managedLocations(profile.local,'0.2.0',profile.home);
+  const old=target.managedLocations(profile.local,'0.2.0',profile.home),next=target.managedLocations(profile.local,'0.2.1',profile.home);
   assert.equal(old.command,next.command);assert.equal(old.active,next.active);assert.notEqual(old.payload,next.payload);
-  target.assertActiveResources(profile.local,'0.1.28',report.beforeRoute,false,profile.home);
-  target.assertActiveResources(profile.local,'0.2.0',report.afterRoute,true,profile.home);
-  target.assertInstalledResources(path.join(profile.local,'Creator Hub'),'0.2.0');
+  target.assertActiveResources(profile.local,'0.2.0',report.beforeRoute,false,profile.home);
+  target.assertActiveResources(profile.local,'0.2.1',report.afterRoute,true,profile.home);
+  target.assertInstalledResources(path.join(profile.local,'Creator Hub'),'0.2.1');
   target.assertFreshConnection(report.heldProcessesBefore,report.reconnectedProcesses,profile);
   target.assertFreshConnection(report.heldProcessesBefore,report.freshOldProcesses,profile);
   assert.equal(new Set([...report.heldProcessesBefore,...report.freshOldProcesses,...report.reconnectedProcesses].map(p=>p.pid)).size,6);
@@ -83,7 +89,21 @@ function checkMigrationReceipt(report) {
     else {assert.equal(e.mode,'live');assert.match(e.version,/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/);assert.equal(e.after.text,'Latest Creator SDK: '+e.version);}
   }
 }
+function checkLifecycle(rows, report) {
+  const finals = rows.filter(row => row.kind === 'lab-lifecycle-result'); assert.equal(finals.length, 1);
+  const last = finals[0]; assert.equal(last.scenario, target.KIND);
+  assert.equal(last.actualScope, 'exact-direct0200-to-qualified0201-acceptance-fixture-lab-only');
+  for (const key of ['lifecycleSucceeded', 'cleanupVerified', 'systemTlsVerified', 'labDiscovery', 'privateOnly']) assert.equal(last[key], true, key);
+  for (const key of ['publicDiscovery', 'liveAiAcceptance', 'productAcceptance', 'releaseReady']) assert.equal(last[key], false, key);
+  assert.equal(last.driverExitCode, 0); assert.equal(last.servedRouteCount, 5);
+  assert.ok(Number.isSafeInteger(last.installerResponseCount) && last.installerResponseCount >= 1, 'No installer response');
+  assert.equal(last.servedInstallerSha256, binding.target.installer.sha256, 'Wrong installer served');
+  require('./sdk-registry-denial-023.cjs').verifySdkRegistryDenial(last, report);
+}
 function checkReceipt(report, rows, config, env = process.env) {
+  checkLifecycle(rows, report);
+  assert.equal(report.privateOnly, true); assert.equal(report.labDiscovery, true);
+  require('./outgoing-ui-proof-g.cjs').verifyUiProof(report, binding);
   for (const [phase,view] of [['automatic', report.restore?report.lastTool:'home'],['normal','home']]) {
     require('./unassisted.cjs').check(report.unassisted?.[phase],binding,phase,view,rows=>target.assertFreshConnection(report.heldProcessesBefore,rows,report.profile));
   }
@@ -101,7 +121,7 @@ function checkReceipt(report, rows, config, env = process.env) {
     'targetMcpRuntimeVerified', 'installedResourcesVerifiedBeforeAndAfter', 'heldGenerationRetained',
     'activeRouteUnchangedAfterCancel', 'normalRestartPreserved', 'fixtureEvidencePreservedAfterCleanup']) assert.equal(report[key], true, key);
   for (const key of ['publicDiscovery', 'liveAiAcceptance', 'releaseReady']) assert.equal(report[key], false, key);
-  assert.deepEqual(report.beforePeVersion, [0, 1, 28, 0]); assert.deepEqual(report.afterPeVersion, [0, 2, 0, 0]);
+  assert.deepEqual(report.beforePeVersion, [0, 2, 0, 0]); assert.deepEqual(report.afterPeVersion, [0, 2, 1, 0]);
   assert.notEqual(report.beforeRoot.pid, report.afterRoot.pid);
   const roots=[report.beforeRoot,report.afterRoot,report.normalRestartRoot];
   assert.equal(new Set(roots.map(r=>r.pid)).size,3);
@@ -114,14 +134,8 @@ function checkReceipt(report, rows, config, env = process.env) {
   checkMigrationReceipt(report);
   assert.equal(report.heldServerVersion.version, binding.baseline.manifest.modules.mcp.version); assert.equal(report.reconnectedServerVersion.version, binding.target.manifest.modules.mcp.version);
   assert.equal(report.beforeRoute.generation, binding.baseline.generation); assert.equal(report.afterRoute.generation, binding.target.generation);
-  const finals = rows.filter(row => row.kind === 'lab-lifecycle-result'); assert.equal(finals.length, 1);
-  const last = finals[0]; assert.equal(last.scenario, target.KIND);
-  assert.equal(last.actualScope, 'exact-direct028-to-qualified0200-acceptance-fixture-lab-only');
-  for (const key of ['lifecycleSucceeded', 'cleanupVerified', 'systemTlsVerified', 'labDiscovery']) assert.equal(last[key], true, key);
-  for (const key of ['publicDiscovery', 'productAcceptance', 'releaseReady']) assert.equal(last[key], false, key);
-  assert.equal(last.driverExitCode, 0); assert.equal(last.servedRouteCount, 5); require('./sdk-registry-denial-023.cjs').verifySdkRegistryDenial(last, report);
 }
-module.exports = { FILES, verifyRelease, acquire, checkMigrationReceipt, checkReceipt };
+module.exports = { FILES, verifyRelease, acquire, checkLifecycle, checkMigrationReceipt, checkReceipt };
 if (require.main === module) (async () => {
   if (process.argv[2] === 'source') {
     target.assertHost(); console.log(JSON.stringify(binding.target.source));
@@ -134,6 +148,7 @@ if (require.main === module) (async () => {
     fs.writeFileSync('artifacts/outgoing-019/acceptance-binding.json', JSON.stringify({ passed: true, case: process.env.CREATOR_OUTGOING_CASE,
       harnessSource: process.env.GITHUB_SHA, reportSha256: hash(reportBytes), lifecycleSha256: hash(fs.readFileSync(process.argv[4])),
       baselineSource: binding.baseline.source, targetSource: binding.target.source, verificationReceiptSha256: binding.target.verificationReceiptSha256,
-      acceptanceOnly: true, publicDiscovery: false, releaseReady: false }, null, 2), { flag: 'wx' });
+      reviewSha256: process.env.CREATOR_OUTGOING_REVIEW_SHA256,
+      privateOnly: true, acceptanceOnly: true, publicDiscovery: false, releaseReady: false }, null, 2), { flag: 'wx' });
   }
 })().catch(error => { console.error(error.message); process.exitCode = 1; });

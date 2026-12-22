@@ -3,8 +3,8 @@
 // descriptorSignature,installer,manifest,executable}}. Paths are absolute;
 // pins must come from external review of already-signed, immutable inputs.
 // The VM caller owns temporary Windows trust/proxy setup and its recovery.
-// Native callers separately bind public12 or accepted B05 with the matching
-// baseline assertion. Neither contract factory accepts a baseline override.
+// The private outgoing lane enters via windows-outgoing-019-target.cjs, which
+// checks both draft bindings before loading these five local responses.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -163,20 +163,22 @@ function createIncoming016Contract(input) {
     actualScope: { kind: incoming.KIND, labDiscovery: true, publicDiscovery: false, migrationAccepted: false, releaseReady: false } });
 }
 
-// Candidate hashes are independently reviewed inputs, never historical baseline overrides.
+// Field G, draft 492237906 / installer 919467921. The successor is independently
+// pinned by the reviewed target module, never by the synthetic discovery result.
+const FIELD_G = Object.freeze({ version: '0.2.0',
+  installer: '0d6723d4c348440c21e62f1a72df6f807ece018b866cd6454b67cb5cdb08437d',
+  exe: '5dd596c70b84c98f2a8ed73cd2708ef59b625852685f4d7e8cccfe82bce837f4' });
 function createDirectOutgoing019Contract(input) {
   keys(input, ['targetVersion', 'baseline', 'descriptor', 'descriptorSignature', 'installer', 'manifest', 'pins'], 'direct outgoing input');
-  keys(input.baseline, ['version', 'installer', 'exe'], 'direct outgoing baseline');
-  assert.equal(input.baseline.version, '0.1.28', 'Genuine 0.1.28 baseline required');
-  assert.equal(input.targetVersion, '0.2.0', 'Only acceptance-only 0.2.0 target admitted');
-  for (const field of ['installer', 'exe']) assert.match(input.baseline[field], /^[a-f0-9]{64}$/);
+  assert.deepEqual(input.baseline, FIELD_G, 'Exact private 0.2.0 field-g baseline required');
+  assert.equal(input.targetVersion, '0.2.1', 'Only the private 0.2.1 fixture is admitted');
   assert.notEqual(input.baseline.installer, input.pins.installer, 'Same installer cannot be a higher-version target');
   assert.notEqual(input.baseline.exe, input.pins.executable, 'Same executable cannot be a higher-version target');
-  return validatedContract(input, Object.freeze({ ...input.baseline }), {
-    descriptor: { assetName: 'Creator.Hub_0.2.0_x64-setup.exe', minHubVersion: '0.1.19',
+  return validatedContract(input, FIELD_G, {
+    descriptor: { assetName: 'Creator.Hub_0.2.1_x64-setup.exe', minHubVersion: '0.1.19',
       identityProtocol: 0, lifecycleProtocol: 0 },
-    actualScope: { kind: 'direct-outgoing-028-0200', acceptanceOnly: true, labDiscovery: true,
-      publicDiscovery: false, liveAiAcceptance: false, productAcceptance: false, releaseReady: false },
+    actualScope: Object.freeze({ kind: 'direct-outgoing-0200-0201', privateOnly: true, acceptanceOnly: true, labDiscovery: true,
+      publicDiscovery: false, liveAiAcceptance: false, productAcceptance: false, releaseReady: false }),
   });
 }
 
@@ -263,6 +265,7 @@ function bindSigned012EmptyDiscovery(contract, env) {
   return bound;
 }
 function newState(pathDiagnostics = false) { return { requests: 0, bytes: 0, rejected: 0, served: new Map(), rejections: new Map(), rejectionOverflow: 0,
+  installerResponseCount: 0, servedInstallerSha256: null,
   syntheticDiscovery: { mcp: 0, setup: 0 },
   pathDiagnostics, rejectedPaths: new Map(), rejectedPathOverflow: 0,
   connectionResetEvents: 0, connectionResets: new Map() }; }
@@ -334,6 +337,12 @@ function requestHandler(contract, state) {
       'Cache-Control': 'no-store', Connection: 'close' });
     res.once('finish', () => {
       state.served.set(`${route.host}${route.path}`, { host: route.host, path: route.path, sha256: route.sha256 });
+      // The route map deduplicates retries. Count completed installer responses
+      // separately; only the client can establish cache reuse or installation.
+      if (route.type === 'application/octet-stream') {
+        state.installerResponseCount++;
+        state.servedInstallerSha256 = route.sha256;
+      }
       if (route.syntheticKey) state.syntheticDiscovery[route.syntheticKey]++;
     });
     state.bytes += route.bytes.length;
@@ -347,6 +356,8 @@ function labReport(contract, state) {
     actualScope: contract.actualScope || { kind: 'public-stable', baseline: 'unmodified-public-0.1.12',
       labDiscovery: true, publicDiscovery: false, liveAiAcceptance: false, productAcceptance: false, releaseReady: false },
     baseline: contract.baseline, targetVersion: contract.targetVersion,
+    ...(contract.actualScope?.privateOnly ? { installerResponseCount: state.installerResponseCount,
+      servedInstallerSha256: state.servedInstallerSha256 } : {}),
     requests: [...state.served.values()], rejectedRequestCount: state.rejected,
     rejectionSummary: [...state.rejections.values()], rejectionOverflow: state.rejectionOverflow,
     connectDiagnostics: reportConnect(state), connectDiagnosticOverflow: state.connectDiagnosticsOverflow ?? 0,
