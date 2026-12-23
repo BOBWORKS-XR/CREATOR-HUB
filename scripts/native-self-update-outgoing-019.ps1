@@ -162,12 +162,14 @@ function Remove-LabRoot($Store, $Certificate) {
     Assert-LabRootAbsent $Store $Certificate
 }
 
-function Read-LabLine($Reader, [int]$Milliseconds = 10000) {
-    $task = $Reader.ReadLineAsync()
-    if (-not $task.Wait($Milliseconds)) { throw 'Control channel timeout.' }
-    $line = $task.GetAwaiter().GetResult()
+function Complete-LabLine($Task, [int]$Milliseconds) {
+    if (-not $Task.Wait($Milliseconds)) { throw 'Control channel timeout.' }
+    $line = $Task.GetAwaiter().GetResult()
     if (-not $line -or $line.Length -gt 32768) { throw 'Invalid control frame.' }
     return $line
+}
+function Read-LabLine($Reader, [int]$Milliseconds = 10000) {
+    return Complete-LabLine ($Reader.ReadLineAsync()) $Milliseconds
 }
 
 function Get-LabFailure([string]$Phase, $Record) {
@@ -374,7 +376,7 @@ try {
     Set-LabPhase 'timeout'
     if (-not $Outgoing019 -or $Incoming016 -or $Scenario -cne 'public-stable' -or $env:EXPECTED_HARNESS_COMMIT -cne $env:GITHUB_SHA -or
         $env:GITHUB_JOB -cne 'acceptance' -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
-        $env:GITHUB_REF -cne 'refs/heads/lab/windows-0200-d7ac63b-recheck-out') { throw 'Only the reviewed private outgoing workflow is admitted.' }
+        $env:GITHUB_REF -cne 'refs/heads/lab/windows-0200-d7ac63b-capture-out') { throw 'Only the reviewed private outgoing workflow is admitted.' }
     if (Test-Path Env:CREATOR_INCOMING_MIGRATION_DIAGNOSTIC) {
         if (-not $incomingMigration -or $env:GITHUB_JOB -cne 'incoming-migration-diagnostic' -or
             $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$' -or
@@ -589,10 +591,13 @@ try {
     Set-LabPhase 'cleanup-proxy'
     if ($proxy) {
         try {
+            # Drain the final report while the transport exits. Waiting first can deadlock on a full pipe.
+            $finalLine = $proxy.StandardOutput.ReadLineAsync()
             $proxy.StandardInput.Close()
-            if (-not $proxy.WaitForExit(5000)) { Stop-LabProcess $proxyRecord }
+            # The catch below stops the process. A stopped transport is never accepted.
+            if (-not $proxy.WaitForExit(5000)) { throw 'Transport did not close in time.' }
             if ($proxy.ExitCode -ne 0) { throw 'Transport did not close cleanly.' }
-            $feedResult = Read-LabLine $proxy.StandardOutput 1000 | ConvertFrom-Json
+            $feedResult = Complete-LabLine $finalLine 1000 | ConvertFrom-Json
             if ($feedResult.kind -cne 'lab-feed-stopped') { throw 'Missing transport result.' }
         } catch { $cleanupVerified = $false; if ($proxyRecord) { try { Stop-LabProcess $proxyRecord } catch { $cleanupVerified = $false } } }
     }

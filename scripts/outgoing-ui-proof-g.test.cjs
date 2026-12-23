@@ -246,7 +246,7 @@ test('exact integrated protocol and PE version are required before automatic rep
 });
 
 test('registry gate continues to reject unknown destinations, unattributed requests and overflow', () => {
-  const root = { pid: 2, parentPid: 1, image: hub };
+  const root = { pid: 2, parentPid: 1, image: hub, startTicks: '639336373230936708' };
   const report = { beforeRoot: { ...root, kernelIdentityVerified: true } };
   const lifecycle = { rejectedRequestCount: 1, rejectionOverflow: 0, connectDiagnosticOverflow: 0, connectTraceOverflow: 0,
     rejectionSummary: { kind: 'connect-policy', code: null, count: 1 },
