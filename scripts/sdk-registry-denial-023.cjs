@@ -7,6 +7,7 @@ const OUTGOING=Object.freeze(['beforeRoot']);
 // Set by hand in each immutable harness. Never read this from arguments, environment or the receipt.
 const H2_ROOTS=INCOMING;
 const REGISTRY='greenfield-registry.sdq.st',DOCS='altvr.app';
+const TICKS=/^[1-9][0-9]{0,18}$/;
 const LIMITS=Object.freeze({
   h2:Object.freeze({[REGISTRY]:5,[DOCS]:5}),
   other:Object.freeze({[REGISTRY]:2,[DOCS]:0}),
@@ -28,10 +29,11 @@ function verifyWithRoles(lifecycle,report,h2Roots) {
     assert.deepEqual(t.target,{kind:'dns',host,port:443});assert.equal(t.hostHeaderMatchesAuthority,true);
     for(const p of [t.clientPort,t.proxyPort])assert.ok(Number.isInteger(p)&&p>=1&&p<=65535);assert.notEqual(t.clientPort,t.proxyPort);
     assert.equal(t.owner.status,'observed');assert.equal(t.owner.processes.length,1);const p=t.owner.processes[0];
-    // A reused PID cannot prove which version made the request.
-    const names=ROOTS.filter(name=>report[name]?.pid===p.pid);assert.equal(names.length,1,'owner must be exactly one root');
+    // Windows reuses PIDs, so only the PID and kernel start time together identify a root.
+    assert.equal(typeof p.startTicks,'string','owner start time is missing');assert.match(p.startTicks,TICKS);
+    const names=ROOTS.filter(name=>report[name]?.pid===p.pid&&report[name]?.startTicks===p.startTicks);assert.equal(names.length,1,'owner must be exactly one root');
     const name=names[0],r=report[name];assert.equal(r.kernelIdentityVerified,true);
-    assert.deepEqual(p,{pid:r.pid,parentPid:r.parentPid,image:r.image});
+    assert.deepEqual(p,{pid:r.pid,parentPid:r.parentPid,startTicks:r.startTicks,image:r.image});
     seen.get(name)[host]++;
     assert.ok(seen.get(name)[host]<=limitsFor(name,h2Roots)[host],`${name} exceeded its ${host} limit`);
   }

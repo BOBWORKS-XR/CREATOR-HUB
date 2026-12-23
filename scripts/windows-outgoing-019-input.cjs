@@ -102,10 +102,10 @@ function checkReceipt(report, rows, config, env = process.env) {
     'activeRouteUnchangedAfterCancel', 'normalRestartPreserved', 'fixtureEvidencePreservedAfterCleanup']) assert.equal(report[key], true, key);
   for (const key of ['publicDiscovery', 'liveAiAcceptance', 'releaseReady']) assert.equal(report[key], false, key);
   assert.deepEqual(report.beforePeVersion, [0, 1, 28, 0]); assert.deepEqual(report.afterPeVersion, [0, 2, 0, 0]);
-  assert.notEqual(report.beforeRoot.pid, report.afterRoot.pid);
   const roots=[report.beforeRoot,report.afterRoot,report.normalRestartRoot];
-  assert.equal(new Set(roots.map(r=>r.pid)).size,3);
-  for(const r of roots){assert.equal(r.kernelIdentityVerified,true);assert.match(r.startTicks,/^[1-9][0-9]*$/);assert.equal(r.image.toLowerCase(),roots[0].image.toLowerCase());}
+  for(const r of roots){assert.equal(r.kernelIdentityVerified,true);assert.ok(Number.isInteger(r.pid)&&r.pid>0);assert.equal(typeof r.startTicks,'string');assert.match(r.startTicks,/^[1-9][0-9]{0,18}$/);assert.equal(r.image.toLowerCase(),roots[0].image.toLowerCase());}
+  // Windows may reuse a PID after exit. PID plus kernel start time is the process identity.
+  assert.equal(new Set(roots.map(r=>`${r.pid}:${r.startTicks}`)).size,3);
   assert.ok(BigInt(roots[0].startTicks)<BigInt(roots[1].startTicks)&&BigInt(roots[1].startTicks)<BigInt(roots[2].startTicks));
   assert.deepEqual(report.beforeNormalRestart,report.afterRoot);
   assert.equal(report.afterRoot.kernelIdentityVerified, true);

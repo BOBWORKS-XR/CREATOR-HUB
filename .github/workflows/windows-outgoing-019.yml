@@ -7,7 +7,7 @@ on:
 permissions: {contents: read}
 jobs:
   preflight:
-    if: github.run_attempt == 1 && github.repository == 'BOBWORKS-XR/CREATOR-HUB' && github.ref == 'refs/heads/lab/windows-0200-d7ac63b-recheck-in'
+    if: github.run_attempt == 1 && github.repository == 'BOBWORKS-XR/CREATOR-HUB' && github.ref == 'refs/heads/lab/windows-0200-d7ac63b-capture-in'
     runs-on: windows-latest
     timeout-minutes: 5
     steps:

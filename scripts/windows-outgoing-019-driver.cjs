@@ -55,10 +55,18 @@ function assertTicket(ticket, lastTool, hub) {
   assert.equal(view.app, lastTool); assert.equal(view.direct, true); assert.equal(view.bundled, true);
   assert.equal(path.win32.normalize(view.path).toLowerCase(), path.win32.normalize(hub).toLowerCase());
 }
-async function observeAutomaticSuccessor({ hub, previousPid, expectedSha256, inventory, hashFile,
+// Windows can reuse the old PID. Accept that only with proof of a strictly later kernel start.
+function isSuccessor(item, previousPid, previousStartTicks) {
+  if (item.pid !== previousPid) return true;
+  const valid = value => typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value);
+  return item.kernelIdentityVerified === true && valid(previousStartTicks) && valid(item.startTicks)
+    && BigInt(item.startTicks) > BigInt(previousStartTicks);
+}
+async function observeAutomaticSuccessor({ hub, previousPid, previousStartTicks, expectedSha256, inventory, hashFile,
   peVersion, onObserved, verifyResources, wait = retry }) {
   const ready = await wait(() => {
-    const rows = inventory().filter(item => item.image.toLowerCase() === hub.toLowerCase() && item.pid !== previousPid);
+    const rows = inventory().filter(item => item.image.toLowerCase() === hub.toLowerCase()
+      && isSuccessor(item, previousPid, previousStartTicks));
     assert.equal(rows.length, 1, 'Exactly one automatic replacement Root required');
     const record = rows[0];
     assert.equal(record.kernelIdentityVerified, true, 'Replacement Root identity unavailable');
@@ -482,7 +490,8 @@ async function main() {
     await retry(() => assert.equal(child.exitCode, 0), 180);
     await browser.close().catch(() => {}); browser = null; page = null;
     // NSIS copies the main EXE before resources; observe its automatic replacement first.
-    await observeAutomaticSuccessor({ hub, previousPid: child.pid, expectedSha256: config.pins.executable,
+    await observeAutomaticSuccessor({ hub, previousPid: child.pid, previousStartTicks: report.beforeRoot.startTicks,
+      expectedSha256: config.pins.executable,
       inventory, hashFile, peVersion,
       onObserved: (record, version) => { rootRecord = record; report.afterRoot = record; report.afterPeVersion = version; },
       verifyResources: () => {
@@ -587,7 +596,8 @@ async function main() {
     child = spawn(hub, [], { windowsHide: true, stdio: 'ignore',
       env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9238' } });
     rootRecord = await retry(() => record(child.pid));
-    assert.equal(rootRecord.kernelIdentityVerified, true); assert.notEqual(rootRecord.pid, report.beforeNormalRestart.pid);
+    assert.equal(rootRecord.kernelIdentityVerified, true);
+    assert.ok(BigInt(rootRecord.startTicks) > BigInt(report.beforeNormalRestart.startTicks), 'normal restart must be a later process');
     report.normalRestartRoot = rootRecord;
     assert.equal(hashFile(hub), config.pins.executable); peVersion([0, 2, 0, 0]);
     target.assertInstalledResources(path.dirname(hub), '0.2.0');

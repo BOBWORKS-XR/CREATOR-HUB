@@ -162,12 +162,14 @@ function Remove-LabRoot($Store, $Certificate) {
     Assert-LabRootAbsent $Store $Certificate
 }
 
-function Read-LabLine($Reader, [int]$Milliseconds = 10000) {
-    $task = $Reader.ReadLineAsync()
-    if (-not $task.Wait($Milliseconds)) { throw 'Control channel timeout.' }
-    $line = $task.GetAwaiter().GetResult()
+function Complete-LabLine($Task, [int]$Milliseconds) {
+    if (-not $Task.Wait($Milliseconds)) { throw 'Control channel timeout.' }
+    $line = $Task.GetAwaiter().GetResult()
     if (-not $line -or $line.Length -gt 32768) { throw 'Invalid control frame.' }
     return $line
+}
+function Read-LabLine($Reader, [int]$Milliseconds = 10000) {
+    return Complete-LabLine ($Reader.ReadLineAsync()) $Milliseconds
 }
 
 function Get-LabFailure([string]$Phase, $Record) {
@@ -578,12 +580,14 @@ try {
     Set-LabPhase 'cleanup-proxy'
     if ($proxy) {
         try {
+            # Drain the final report while the transport exits. Waiting first can deadlock on a full pipe.
+            $finalLine = $proxy.StandardOutput.ReadLineAsync()
             $proxy.StandardInput.Close()
-            if (-not $proxy.WaitForExit(5000)) { Stop-LabProcess $proxyRecord }
-            if ($proxy.ExitCode -eq 0) {
-                $feedResult = Read-LabLine $proxy.StandardOutput 1000 | ConvertFrom-Json
-                if ($feedResult.kind -cne 'lab-feed-stopped') { throw 'Missing transport result.' }
-            }
+            # The catch below stops the process. A stopped transport is never accepted.
+            if (-not $proxy.WaitForExit(5000)) { throw 'Transport did not close in time.' }
+            if ($proxy.ExitCode -ne 0) { throw 'Transport did not close cleanly.' }
+            $feedResult = Complete-LabLine $finalLine 1000 | ConvertFrom-Json
+            if ($feedResult.kind -cne 'lab-feed-stopped') { throw 'Missing transport result.' }
         } catch { $cleanupVerified = $false; if ($proxyRecord) { try { Stop-LabProcess $proxyRecord } catch { $cleanupVerified = $false } } }
     }
     Set-LabPhase 'cleanup-root'

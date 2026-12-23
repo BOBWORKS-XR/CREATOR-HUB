@@ -5,6 +5,37 @@ test('exact immutable signed inputs and all three lanes are admitted',()=>{targe
 test('direct protocol accepts baseline and candidate but refuses wrong builds',()=>{for(const version of ['0.1.28','0.2.0'])direct.assertProtocol({version,protocol:1,integrated:true,services:{integrated:true,features:['setup','mcp']}},version);assert.throws(()=>direct.assertProtocol({version:'0.1.23'},'0.1.23'));});
 test('automatic replacement checks new process and exact PE version',async()=>{const row={pid:20,image:'C:\\test\\creator-hub.exe',startTicks:'200',kernelIdentityVerified:true};let checked=false;await driver.observeAutomaticSuccessor({hub:row.image,previousPid:10,expectedSha256:'a',inventory:()=>[row],hashFile:()=> 'a',peVersion:n=>{assert.deepEqual(n,[0,2,0,0]);return[0,2,0,0];},onObserved:()=>{},verifyResources:()=>{checked=true;},wait:async fn=>fn()});assert.equal(checked,true);});
 test('native host restriction rejects personal machines before operations',()=>{assert.throws(()=>target.assertHost({},'win32'));});
+test('automatic successor may reuse the PID only with a verified later start',async()=>{
+ const previous='639336373230936708',later='639336373230936709',hub='C:\\test\\creator-hub.exe';
+ const observe=async(row,previousStartTicks)=>{
+  let observed=null,checked=false;
+  const refuse=()=>assert.fail('A refused successor must not be observed');
+  const accepted=row.startTicks===later&&row.kernelIdentityVerified===true&&previousStartTicks===previous;
+  await driver.observeAutomaticSuccessor({hub,previousPid:2000,previousStartTicks,expectedSha256:'a',inventory:()=>[row],
+   hashFile:()=>'a',peVersion:expected=>expected,wait:async read=>read(),
+   onObserved:accepted?record=>{observed=record;}:refuse,verifyResources:accepted?()=>{checked=true;}:refuse});
+  return {observed,checked};
+ };
+ const row={pid:2000,parentPid:2976,image:hub,startTicks:later,kernelIdentityVerified:true};
+ assert.deepEqual(await observe(row,previous),{observed:row,checked:true});
+ const {startTicks,...missing}=row;
+ for(const [name,candidate,ticks] of [
+  ['same process',{...row,startTicks:previous},previous],
+  ['earlier start',{...row,startTicks:'639336373230936707'},previous],
+  ['missing start',missing,previous],
+  ['numeric start',{...row,startTicks:Number(startTicks)},previous],
+  ['padded start',{...row,startTicks:`0${startTicks}`},previous],
+  ['unverified identity',{...row,kernelIdentityVerified:false},previous],
+  ['truthy identity',{...row,kernelIdentityVerified:'true'},previous],
+  ['missing previous start',row,undefined],
+  ['numeric previous start',row,Number(previous)],
+  ['padded previous start',row,`0${previous}`],
+ ])await assert.rejects(observe(candidate,ticks),/Exactly one automatic replacement Root required/,name);
+});
+test('the lifecycle passes the recorded start of the old root to the successor check',()=>{
+ const source=fs.readFileSync(path.join(__dirname,'windows-outgoing-019-driver.cjs'),'utf8');
+ assert.match(source,/observeAutomaticSuccessor\(\{ hub, previousPid: child\.pid, previousStartTicks: report\.beforeRoot\.startTicks,/);
+});
 test('0.2.0 cannot be represented as 0.1.0 or the former target', async () => {
   const d = require('./windows-outgoing-019-driver.cjs');
   for (const wrong of [[0, 1, 0, 0], [0, 1, 28, 0]]) {
@@ -42,7 +73,7 @@ test('both restarts probe before manual review; baseline consent remains',()=>{
 
 test('SDK request evidence is collected only for this exact private workflow branch',()=>{
  const trace=require('./connect-trace-023.cjs');
- const branch='refs/heads/lab/windows-0200-d7ac63b-recheck-in';
+ const branch='refs/heads/lab/windows-0200-d7ac63b-capture-in';
  const owner=fs.readFileSync(path.join(__dirname,'connect-owner-023.ps1'),'utf8');
  const workflow=fs.readFileSync(path.resolve(__dirname,'../.github/workflows/windows-outgoing-019.yml'),'utf8');
  const source=fs.readFileSync(path.join(__dirname,'windows-outgoing-019-target.cjs'),'utf8');
@@ -58,7 +89,7 @@ test('SDK request evidence is collected only for this exact private workflow bra
 test('a missing or mismatched SDK trace fails the receipt even for a successful restart',()=>{
  const check=require('./sdk-registry-denial-023.cjs').verifySdkRegistryDenial;
  const res={rejectedRequestCount:1,rejectionSummary:[{kind:'connect-policy',code:null,count:1}],connectDiagnostics:[{authority:'[redacted]',headPresent:false,singleHost:true,duplicateHost:false,hostHeaderMatchesAuthority:false,sensitiveHeadersPresent:false,count:1}],connectTrace:[]};
- const p={pid:100,parentPid:80,image:'fixture.exe'},r={beforeRoot:{...p,kernelIdentityVerified:true}};
+ const p={pid:100,parentPid:80,startTicks:'639336373230936708',image:'fixture.exe'},r={beforeRoot:{...p,kernelIdentityVerified:true}};
  assert.throws(()=>check(res,r));
  res.connectTrace.push({target:{kind:'dns',host:'greenfield-registry.sdq.st',port:443},hostHeaderMatchesAuthority:true,clientPort:4001,proxyPort:4002,owner:{status:'observed',processes:[p]}});
  assert.equal(check(res,r).expectedSdkRegistryDenials,1);
@@ -67,14 +98,14 @@ test('a missing or mismatched SDK trace fails the receipt even for a successful 
 });
 const denialHosts={registry:'greenfield-registry.sdq.st',docs:'altvr.app'};
 const denialReport=()=>Object.fromEntries(['beforeRoot','afterRoot','normalRestartRoot'].map((name,i)=>
- [name,{pid:100+i,parentPid:80,image:`${name}.exe`,kernelIdentityVerified:true}]));
+ [name,{pid:100+i,parentPid:80,startTicks:String(639336373230936708n+BigInt(i)),image:`${name}.exe`,kernelIdentityVerified:true}]));
 // requests: [root name, 'registry' or 'docs', number of requests]
 function denialFixture(requests,report=denialReport()){
  const connectTrace=[];let port=4000;
  for(const [name,host,times] of requests)for(let i=0;i<times;i++){
-  const {pid,parentPid,image}=report[name];
+  const {pid,parentPid,startTicks,image}=report[name];
   connectTrace.push({target:{kind:'dns',host:denialHosts[host],port:443},hostHeaderMatchesAuthority:true,clientPort:port++,proxyPort:3999,
-   owner:{status:'observed',processes:[{pid,parentPid,image}]}});
+   owner:{status:'observed',processes:[{pid,parentPid,startTicks,image}]}});
  }
  const common={headPresent:false,singleHost:true,duplicateHost:false,sensitiveHeadersPresent:false};
  const total=host=>connectTrace.filter(t=>t.target.host===denialHosts[host]).length;
@@ -132,7 +163,12 @@ test('altered denial evidence fails closed',()=>{
   childProcess:l=>{l.connectTrace[1].owner.processes[0].pid=999;},
   wrongImage:l=>{l.connectTrace[1].owner.processes[0].image='other.exe';},
   unverifiedRoot:(l,r)=>{r.afterRoot.kernelIdentityVerified=false;},
-  reusedPid:(l,r)=>{r.beforeRoot.pid=r.afterRoot.pid;},
+  duplicateIdentity:(l,r)=>{r.beforeRoot.pid=r.afterRoot.pid;r.beforeRoot.startTicks=r.afterRoot.startTicks;},
+  missingTicks:l=>{delete l.connectTrace[1].owner.processes[0].startTicks;},
+  missingTicksEverywhere:(l,r)=>{for(const t of l.connectTrace)delete t.owner.processes[0].startTicks;for(const root of Object.values(r))delete root.startTicks;},
+  numericTicks:l=>{const p=l.connectTrace[1].owner.processes[0];p.startTicks=Number(p.startTicks);},
+  incorrectTicks:l=>{const p=l.connectTrace[1].owner.processes[0];p.startTicks=String(BigInt(p.startTicks)+100n);},
+  paddedTicks:(l,r)=>{const p=l.connectTrace[1].owner.processes[0];p.startTicks=`0${p.startTicks}`;r.afterRoot.startTicks=p.startTicks;},
   credentials:l=>{docs(l).sensitiveHeadersPresent=true;},
   diagnosticHost:l=>{docs(l).hostHeaderMatchesAuthority=false;},
   diagnosticCount:l=>{docs(l).count=2;},
@@ -159,4 +195,57 @@ test('denial direction is fixed in the harness and the trace holds every allowed
  assert.throws(()=>verifyWithRoles(lifecycle,report,['beforeRoot','afterRoot','normalRestartRoot']),/unknown harness direction/);
  const source=require('node:fs').readFileSync(require('node:path').join(__dirname,'connect-trace-023.cjs'),'utf8');
  assert.equal(Number(/^const MAX = (\d+);$/m.exec(source)[1]),Math.max(maxDenials(INCOMING),maxDenials(OUTGOING)));
+});
+const harnessSource=name=>require('node:fs').readFileSync(require('node:path').join(__dirname,name),'utf8');
+function assertOrder(source,parts){
+ let at=-1;
+ for(const part of parts){const next=source.indexOf(part,at+1);assert.ok(next>at,`missing or out of order: ${part}`);at=next;}
+}
+test('a reused PID is attributed by kernel start time and keeps each version limit',()=>{
+ const {verifyWithRoles,INCOMING}=require('./sdk-registry-denial-023.cjs').testing;
+ const image='C:\\fixture\\creator-hub.exe',shared={pid:2000,parentPid:2976,image,kernelIdentityVerified:true};
+ const report=()=>({beforeRoot:{...shared,startTicks:'639336373230936708'},
+  afterRoot:{...shared,pid:9336,startTicks:'639336373500000000'},
+  normalRestartRoot:{...shared,startTicks:'639336373864337641'}});
+ const valid=denialFixture([['beforeRoot','registry',2],['normalRestartRoot','registry',2],['normalRestartRoot','docs',2]],report());
+ const result=verifyWithRoles(valid.lifecycle,valid.report,INCOMING);
+ assert.equal(result.expectedSdkRegistryDenials,4);assert.equal(result.expectedOfficialDocsDenials,2);
+ // The same PID does not let v0.1.28 borrow the H2 allowance.
+ const wrong=denialFixture([['beforeRoot','registry',1],['beforeRoot','docs',1]],report());
+ assert.throws(()=>verifyWithRoles(wrong.lifecycle,wrong.report,INCOMING),/beforeRoot exceeded its altvr\.app/);
+});
+test('the connection owner requires exact decimal start ticks',async()=>{
+ const trace=require('./connect-trace-023.cjs');
+ const ref=/^const BRANCH = '([^']+)';/m.exec(harnessSource('connect-trace-023.cjs'))[1];
+ const env={GITHUB_ACTIONS:'true',RUNNER_ENVIRONMENT:'github-hosted',RUNNER_OS:'Windows',GITHUB_REPOSITORY:'BOBWORKS-XR/CREATOR-HUB',GITHUB_REF:ref,GITHUB_JOB:'acceptance'};
+ const row={pid:2000,parentPid:2976,startTicks:'639336373230936708',image:'C:\\fixture\\creator-hub.exe'};
+ const inspect=(rows,error=null)=>trace.owner(4001,4002,env,'win32',(exe,args,options,done)=>done(error,JSON.stringify(rows)));
+ assert.deepEqual(await inspect([row]),{status:'observed',processes:[row]});
+ const {startTicks,...missing}=row;
+ assert.deepEqual(await inspect([missing]),{status:'invalid-result'});
+ for(const bad of [Number(startTicks),null,'','0','-1',`0${startTicks}`,'6.39e17',`${startTicks}\n`,'1'.repeat(20)])
+  assert.deepEqual(await inspect([{...row,startTicks:bad}]),{status:'invalid-result'},String(bad));
+ assert.deepEqual(await inspect([row],Error('identity changed')),{status:'unavailable'});
+});
+test('owner and root capture use the same kernel clock and process identity rules',()=>{
+ const ticks='$startTicks = $process.StartTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)';
+ const ownerSource=harnessSource('connect-owner-023.ps1');
+ assert.ok(harnessSource('native-outgoing-process-019.ps1').includes(ticks));
+ assertOrder(ownerSource,['GetProcessById','$process.SafeHandle',ticks,'CIM/kernel start identity differs.','MainModule.FileName',
+  '$process.HasExited','-cne $startTicks','startTicks = $startTicks;','$process.Dispose()']);
+ const receipt=harnessSource('windows-outgoing-019-input.cjs');
+ assert.ok(!receipt.includes('new Set(roots.map(r=>r.pid))'));
+ assertOrder(receipt,['${r.pid}:${r.startTicks}','BigInt(roots[0].startTicks)<BigInt(roots[1].startTicks)&&BigInt(roots[1].startTicks)<BigInt(roots[2].startTicks)']);
+});
+test('the lifecycle drains the final transport report before waiting and keeps every guard',()=>{
+ const source=harnessSource('native-self-update-outgoing-019.ps1');
+ const start=source.indexOf("Set-LabPhase 'cleanup-proxy'"),end=source.indexOf("Set-LabPhase 'cleanup-root'",start);
+ assert.ok(start>=0&&end>start);const cleanup=source.slice(start,end);
+ assertOrder(cleanup,['$proxy.StandardOutput.ReadLineAsync()','$proxy.StandardInput.Close()',
+  "if (-not $proxy.WaitForExit(5000)) { throw 'Transport did not close in time.' }",
+  "if ($proxy.ExitCode -ne 0) { throw 'Transport did not close cleanly.' }",
+  'Complete-LabLine $finalLine 1000 | ConvertFrom-Json',"-cne 'lab-feed-stopped'",
+  'catch { $cleanupVerified = $false;','Stop-LabProcess $proxyRecord']);
+ assert.ok(!cleanup.includes('Read-LabLine'));
+ assertOrder(source,['function Complete-LabLine','$Task.Wait($Milliseconds)','-not $line -or $line.Length -gt 32768','function Read-LabLine']);
 });
