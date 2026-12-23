@@ -1,8 +1,8 @@
 'use strict';
 const path = require('node:path');
 const { execFile } = require('node:child_process');
-const MAX = 8;
-const BRANCH = 'refs/heads/codex/windows-0200-d7ac63b-acceptance-r1';
+const MAX = 22;
+const BRANCH = 'refs/heads/lab/windows-0200-d7ac63b-recheck-in';
 function target(value) {
   if (typeof value !== 'string' || value.length > 272) return { kind: 'redacted' };
   const match = /^(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):([1-9][0-9]{0,4})$/.exec(value);
