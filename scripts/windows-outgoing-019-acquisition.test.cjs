@@ -41,7 +41,7 @@ function fixture() {
   }
   const baseline = draft(1, baselineName), successor = draft(2, targetName);
   const snapshots = [baseline, successor, baseline, successor].map(release => ({
-    id: release.id, tag_name: release.tag, draft: true, target_commitish: release.source,
+    id: release.id, tag_name: release.tag, draft: true, prerelease: true, published_at: null, target_commitish: release.source,
     assets: Object.entries(release.assets).map(([name, p]) =>
       ({ name, id: p.id, state: 'uploaded', size: p.bytes, digest: 'sha256:' + p.sha256 }))
   }));
@@ -110,7 +110,7 @@ test('offline: neither draft accepts substituted, missing, duplicate or unreview
   for (const [i, expected] of [f.baseline, f.successor].entries()) {
     f.verifyRelease(f.snapshots[i], expected);
     for (const mutate of [
-      r => r.id++, r => r.tag_name += 'x', r => r.target_commitish = 'c'.repeat(40),
+      r => r.prerelease = false, r => r.published_at = 'changed', r => r.id++, r => r.tag_name += 'x', r => r.target_commitish = 'c'.repeat(40),
       r => r.assets.pop(), r => r.assets.push({ id: 987 }), r => r.assets[1] = r.assets[0],
       r => r.assets[0].id++, r => r.assets[0].size++, r => r.assets[0].name += 'x',
       r => r.assets[1].state = 'new', r => r.assets[2].digest = 'sha256:' + '0'.repeat(64)
@@ -167,14 +167,14 @@ test('offline: the lifecycle must serve the pinned private successor and retain 
 });
 
 // Run these unfiltered in preflight: missing pins or a missing reviewed binding must fail.
-test('reviewed: field-g and the version-only fixture require independently pinned drafts and distinct runtime generations', () => {
+test('reviewed: field-h2 and the frozen G-derived fixture require independently pinned drafts and distinct runtime generations', () => {
   const t = require('./windows-outgoing-019-target.cjs');
   t.validateBinding();
   const { baseline, target } = t.binding;
   assert.equal(t.KIND, 'direct-outgoing-0200-0201');
-  assert.equal(baseline.releaseId, 492237906);
-  assert.equal(baseline.assetId, 919467921);
-  assert.equal(baseline.generation, '1a7539900e61754379c67ce9746e04c7efcbe7859cc531a680d22b49d82ef731');
+  assert.equal(baseline.releaseId, 494801018);
+  assert.equal(baseline.assetId, 928801416);
+  assert.equal(baseline.generation, 'a8caf4e9a41dc6e22a2c5fcc71124d77ae1bd18a631623d017d570265687305d');
   assert.notEqual(baseline.generation, target.generation);
   for (const item of [baseline, target]) {
     assert.equal(item.manifest.modules.mcp.version, '2.7.12');
@@ -211,7 +211,7 @@ test('reviewed: field-g and the version-only fixture require independently pinne
 
 test('reviewed: only the exact first-attempt hosted dispatch, binding digest, job and lane are admitted', () => {
   const t = require('./windows-outgoing-019-target.cjs');
-  const ref = 'refs/heads/codex/windows-0200-44a44c5-forward-g1';
+  const ref = 'refs/heads/lab/windows-0200-d7ac63b-forward-h1';
   const env = {
     GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Windows', RUNNER_ARCH: 'X64',
     GITHUB_REPOSITORY: 'BOBWORKS-XR/CREATOR-HUB', GITHUB_REPOSITORY_ID: '1364807512', GITHUB_EVENT_NAME: 'workflow_dispatch',

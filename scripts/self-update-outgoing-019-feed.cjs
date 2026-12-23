@@ -163,18 +163,18 @@ function createIncoming016Contract(input) {
     actualScope: { kind: incoming.KIND, labDiscovery: true, publicDiscovery: false, migrationAccepted: false, releaseReady: false } });
 }
 
-// Field G, draft 492237906 / installer 919467921. The successor is independently
+// Field H, draft 494801018 / installer 928801416. The successor is independently
 // pinned by the reviewed target module, never by the synthetic discovery result.
-const FIELD_G = Object.freeze({ version: '0.2.0',
-  installer: '0d6723d4c348440c21e62f1a72df6f807ece018b866cd6454b67cb5cdb08437d',
-  exe: '5dd596c70b84c98f2a8ed73cd2708ef59b625852685f4d7e8cccfe82bce837f4' });
+const FIELD_H = Object.freeze({ version: '0.2.0',
+  installer: '47f3609c15f3fed8a5b66c0c46b2d50d62b6239574229e7bf57ac0bc8f2f2899',
+  exe: '0614009897a418eed3cd047ece330225b8302fc3ca9bfe5ce569450d6d9e4ae9' });
 function createDirectOutgoing019Contract(input) {
   keys(input, ['targetVersion', 'baseline', 'descriptor', 'descriptorSignature', 'installer', 'manifest', 'pins'], 'direct outgoing input');
-  assert.deepEqual(input.baseline, FIELD_G, 'Exact private 0.2.0 field-g baseline required');
+  assert.deepEqual(input.baseline, FIELD_H, 'Exact private 0.2.0 field-h2 baseline required');
   assert.equal(input.targetVersion, '0.2.1', 'Only the private 0.2.1 fixture is admitted');
   assert.notEqual(input.baseline.installer, input.pins.installer, 'Same installer cannot be a higher-version target');
   assert.notEqual(input.baseline.exe, input.pins.executable, 'Same executable cannot be a higher-version target');
-  return validatedContract(input, FIELD_G, {
+  return validatedContract(input, FIELD_H, {
     descriptor: { assetName: 'Creator.Hub_0.2.1_x64-setup.exe', minHubVersion: '0.1.19',
       identityProtocol: 0, lifecycleProtocol: 0 },
     actualScope: Object.freeze({ kind: 'direct-outgoing-0200-0201', privateOnly: true, acceptanceOnly: true, labDiscovery: true,

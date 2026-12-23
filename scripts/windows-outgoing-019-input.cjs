@@ -9,6 +9,8 @@ const FILES = [target.BASELINE_ASSET, target.ASSET, 'creator-hub-windows-x86_64.
 function verifyRelease(release, expected) {
   assert.equal(release.id, expected.id); assert.equal(release.tag_name, expected.tag);
   assert.equal(release.draft, true, 'Both private inputs must still be drafts');
+  assert.equal(release.prerelease, true);
+  assert.equal(release.published_at, null);
   assert.equal(release.target_commitish, expected.source);
   assert.equal(release.assets.length, Object.keys(expected.assets).length, 'Unexpected private draft asset count');
   for (const [name, pin] of Object.entries(expected.assets)) {

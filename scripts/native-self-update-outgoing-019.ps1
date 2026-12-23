@@ -374,7 +374,7 @@ try {
     Set-LabPhase 'timeout'
     if (-not $Outgoing019 -or $Incoming016 -or $Scenario -cne 'public-stable' -or $env:EXPECTED_HARNESS_COMMIT -cne $env:GITHUB_SHA -or
         $env:GITHUB_JOB -cne 'acceptance' -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
-        $env:GITHUB_REF -cne 'refs/heads/codex/windows-0200-44a44c5-forward-g1') { throw 'Only the reviewed private outgoing workflow is admitted.' }
+        $env:GITHUB_REF -cne 'refs/heads/lab/windows-0200-d7ac63b-forward-h1') { throw 'Only the reviewed private outgoing workflow is admitted.' }
     if (Test-Path Env:CREATOR_INCOMING_MIGRATION_DIAGNOSTIC) {
         if (-not $incomingMigration -or $env:GITHUB_JOB -cne 'incoming-migration-diagnostic' -or
             $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$' -or
@@ -391,9 +391,9 @@ try {
         if ($env:CREATOR_OUTGOING_CONFIG_SHA256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Independently reviewed outgoing config hash required.' }
         $labInputs = Join-Path (Split-Path $PSScriptRoot -Parent) 'artifacts\outgoing-019'
         $BaselineInstallerPath = Resolve-LabFile $BaselineInstallerPath
-        if ($BaselineInstallerPath -ine (Join-Path $labInputs 'data\Creator.Hub_0.2.0_x64-setup.exe')) { throw 'Expected the staged field-g installer.' }
+        if ($BaselineInstallerPath -ine (Join-Path $labInputs 'data\Creator.Hub_0.2.0_x64-setup.exe')) { throw 'Expected the staged field-h2 installer.' }
         $baselineItem = Get-Item -LiteralPath $BaselineInstallerPath
-        if ($baselineItem.Length -ne 39062260) { throw 'Field-g installer size refused.' }
+        if ($baselineItem.Length -ne 39211165) { throw 'Field-h2 installer size refused.' }
     } elseif ($Incoming016) {
         if (Test-Path Env:CREATOR_HOSTED_UPDATE_FIXTURE) { throw 'Incoming16 baseline fixture refused.' }
         $BaselineInstallerPath = Resolve-UnifiedOutgoingLabBaseline $BaselineInstallerPath
@@ -444,7 +444,7 @@ try {
             $validated.baselineInstallerSha256 -cnotmatch '^[a-f0-9]{64}$' -or
             $validated.baselineExecutableSha256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Outgoing version/baseline binding refused.' }
         if ((Get-FileHash -LiteralPath $BaselineInstallerPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $validated.baselineInstallerSha256) {
-            throw 'Exact reviewed private field-g installer required.'
+            throw 'Exact reviewed private field-h2 installer required.'
         }
     }
 
