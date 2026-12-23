@@ -374,7 +374,7 @@ try {
     Set-LabPhase 'timeout'
     if (-not $Outgoing019 -or $Incoming016 -or $Scenario -cne 'public-stable' -or $env:EXPECTED_HARNESS_COMMIT -cne $env:GITHUB_SHA -or
         $env:GITHUB_JOB -cne 'acceptance' -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
-        $env:GITHUB_REF -cne 'refs/heads/lab/windows-0200-d7ac63b-forward-h1') { throw 'Only the reviewed private outgoing workflow is admitted.' }
+        $env:GITHUB_REF -cne 'refs/heads/lab/windows-0200-d7ac63b-recheck-out') { throw 'Only the reviewed private outgoing workflow is admitted.' }
     if (Test-Path Env:CREATOR_INCOMING_MIGRATION_DIAGNOSTIC) {
         if (-not $incomingMigration -or $env:GITHUB_JOB -cne 'incoming-migration-diagnostic' -or
             $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$' -or

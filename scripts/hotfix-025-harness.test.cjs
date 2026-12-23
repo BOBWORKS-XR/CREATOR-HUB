@@ -63,7 +63,7 @@ test('both restarts probe before manual review; baseline consent remains',()=>{
 
 test('SDK request evidence is collected only for this exact private workflow branch',()=>{
  const trace=require('./connect-trace-023.cjs');
- const branch='refs/heads/lab/windows-0200-d7ac63b-forward-h1';
+ const branch='refs/heads/lab/windows-0200-d7ac63b-recheck-out';
  const owner=fs.readFileSync(path.join(__dirname,'connect-owner-023.ps1'),'utf8');
  const workflow=fs.readFileSync(path.resolve(__dirname,'../.github/workflows/windows-outgoing-019.yml'),'utf8');
  const source=fs.readFileSync(path.join(__dirname,'windows-outgoing-019-target.cjs'),'utf8');
@@ -85,4 +85,99 @@ test('a missing or mismatched SDK trace fails the receipt even for a successful 
  assert.equal(check(res,r).expectedSdkRegistryDenials,1);
  res.connectTrace[0].owner.processes[0].pid=101;
  assert.throws(()=>check(res,r));
+});
+const denialHosts={registry:'greenfield-registry.sdq.st',docs:'altvr.app'};
+const denialReport=()=>Object.fromEntries(['beforeRoot','afterRoot','normalRestartRoot'].map((name,i)=>
+ [name,{pid:100+i,parentPid:80,image:`${name}.exe`,kernelIdentityVerified:true}]));
+// requests: [root name, 'registry' or 'docs', number of requests]
+function denialFixture(requests,report=denialReport()){
+ const connectTrace=[];let port=4000;
+ for(const [name,host,times] of requests)for(let i=0;i<times;i++){
+  const {pid,parentPid,image}=report[name];
+  connectTrace.push({target:{kind:'dns',host:denialHosts[host],port:443},hostHeaderMatchesAuthority:true,clientPort:port++,proxyPort:3999,
+   owner:{status:'observed',processes:[{pid,parentPid,image}]}});
+ }
+ const common={headPresent:false,singleHost:true,duplicateHost:false,sensitiveHeadersPresent:false};
+ const total=host=>connectTrace.filter(t=>t.target.host===denialHosts[host]).length;
+ const connectDiagnostics=[
+  {...common,authority:'[redacted]',hostHeaderMatchesAuthority:false,count:total('registry')},
+  {...common,authority:'altvr.app:443',hostHeaderMatchesAuthority:true,count:total('docs')},
+ ].filter(row=>row.count);
+ const count=connectTrace.length;
+ return {report,lifecycle:{rejectedRequestCount:count,rejectionSummary:count?[{kind:'connect-policy',code:null,count}]:[],connectDiagnostics,connectTrace}};
+}
+test('observed H2 docs and registry denials pass in both migration directions',()=>{
+ const {verifyWithRoles,INCOMING,OUTGOING}=require('./sdk-registry-denial-023.cjs').testing;
+ for(const [roles,requests,registry,docs] of [
+  [INCOMING,[['beforeRoot','registry',2],['afterRoot','registry',4],['afterRoot','docs',4]],6,4],
+  [OUTGOING,[['beforeRoot','registry',4],['beforeRoot','docs',4],['afterRoot','registry',2]],6,4],
+  [OUTGOING,[['beforeRoot','docs',5],['beforeRoot','registry',5],['afterRoot','registry',2]],7,5],
+  [INCOMING,[['beforeRoot','registry',2],['afterRoot','registry',2],['normalRestartRoot','registry',2]],6,0],
+ ])for(const reverse of [false,true]){
+  const {lifecycle,report}=denialFixture(requests);
+  if(reverse){lifecycle.connectDiagnostics.reverse();lifecycle.connectTrace.reverse();}
+  assert.deepEqual(verifyWithRoles(lifecycle,report,roles),{expectedSdkRegistryDenials:registry,expectedOfficialDocsDenials:docs,
+   unexpectedDenials:0,sdkRegistryConnectionAdmitted:false,officialDocsConnectionAdmitted:false});
+ }
+ const empty=denialFixture([]);
+ for(const roles of [INCOMING,OUTGOING])assert.doesNotThrow(()=>verifyWithRoles(empty.lifecycle,empty.report,roles));
+});
+test('docs requests from another version and requests above a root limit are rejected',()=>{
+ const {verifyWithRoles,INCOMING,OUTGOING}=require('./sdk-registry-denial-023.cjs').testing;
+ for(const [roles,requests,reason] of [
+  [INCOMING,[['beforeRoot','registry',1],['beforeRoot','docs',1]],/beforeRoot exceeded its altvr\.app/],
+  [OUTGOING,[['afterRoot','registry',1],['afterRoot','docs',1]],/afterRoot exceeded its altvr\.app/],
+  [OUTGOING,[['normalRestartRoot','registry',1],['normalRestartRoot','docs',1]],/normalRestartRoot exceeded its altvr\.app/],
+  [INCOMING,[['beforeRoot','registry',3]],/beforeRoot exceeded its greenfield/],
+  [OUTGOING,[['afterRoot','registry',3]],/afterRoot exceeded its greenfield/],
+  [INCOMING,[['afterRoot','registry',6]],/afterRoot exceeded its greenfield/],
+  [INCOMING,[['afterRoot','registry',5],['afterRoot','docs',6]],/afterRoot exceeded its altvr\.app/],
+  [INCOMING,[['afterRoot','registry',1],['afterRoot','docs',2]],/unpaired docs/],
+ ]){
+  const {lifecycle,report}=denialFixture(requests);
+  assert.throws(()=>verifyWithRoles(lifecycle,report,roles),reason);
+ }
+});
+test('altered denial evidence fails closed',()=>{
+ const {verifyWithRoles,INCOMING}=require('./sdk-registry-denial-023.cjs').testing;
+ const fixture=()=>denialFixture([['afterRoot','registry',1],['afterRoot','docs',1]]);
+ const valid=fixture();assert.doesNotThrow(()=>verifyWithRoles(valid.lifecycle,valid.report,INCOMING));
+ const docs=l=>l.connectDiagnostics.find(d=>d.authority==='altvr.app:443');
+ for(const [name,change] of Object.entries({
+  subdomain:l=>{l.connectTrace[1].target.host='www.altvr.app';},
+  unityHost:l=>{l.connectTrace[1].target.host='services.api.unity.com';},
+  plainHttpPort:l=>{l.connectTrace[1].target.port=80;},
+  redactedTarget:l=>{l.connectTrace[1].target={kind:'redacted'};},
+  hostHeader:l=>{l.connectTrace[1].hostHeaderMatchesAuthority=false;},
+  unknownOwner:l=>{l.connectTrace[1].owner={status:'not-found',processes:[]};},
+  childProcess:l=>{l.connectTrace[1].owner.processes[0].pid=999;},
+  wrongImage:l=>{l.connectTrace[1].owner.processes[0].image='other.exe';},
+  unverifiedRoot:(l,r)=>{r.afterRoot.kernelIdentityVerified=false;},
+  reusedPid:(l,r)=>{r.beforeRoot.pid=r.afterRoot.pid;},
+  credentials:l=>{docs(l).sensitiveHeadersPresent=true;},
+  diagnosticHost:l=>{docs(l).hostHeaderMatchesAuthority=false;},
+  diagnosticCount:l=>{docs(l).count=2;},
+  missingDiagnostic:l=>{l.connectDiagnostics.pop();},
+  extraDiagnostic:l=>{l.connectDiagnostics.push({...docs(l),authority:'example.com:443'});},
+  missingTrace:l=>{l.connectTrace.pop();},
+  summaryCount:l=>{l.rejectionSummary[0].count=3;},
+  rejectionOverflow:l=>{l.rejectionOverflow=1;},
+  diagnosticOverflow:l=>{l.connectDiagnosticOverflow=1;},
+  observerDiagnosticOverflow:l=>{l.connectDiagnosticsOverflow=1;},
+  traceOverflow:l=>{l.connectTraceOverflow=1;},
+ })){
+  const {lifecycle,report}=fixture();change(lifecycle,report);
+  assert.throws(()=>verifyWithRoles(lifecycle,report,INCOMING),undefined,name);
+ }
+});
+test('denial direction is fixed in the harness and the trace holds every allowed request',()=>{
+ const {verifySdkRegistryDenial,testing}=require('./sdk-registry-denial-023.cjs');
+ const {INCOMING,OUTGOING,H2_ROOTS,maxDenials,verifyWithRoles}=testing;
+ const other=H2_ROOTS===INCOMING?OUTGOING:INCOMING;
+ const {lifecycle,report}=denialFixture([[other[0],'registry',1],[other[0],'docs',1]]);
+ assert.doesNotThrow(()=>verifyWithRoles(lifecycle,report,other));
+ assert.throws(()=>verifySdkRegistryDenial(lifecycle,report,other),/exceeded its altvr\.app/);
+ assert.throws(()=>verifyWithRoles(lifecycle,report,['beforeRoot','afterRoot','normalRestartRoot']),/unknown harness direction/);
+ const source=require('node:fs').readFileSync(require('node:path').join(__dirname,'connect-trace-023.cjs'),'utf8');
+ assert.equal(Number(/^const MAX = (\d+);$/m.exec(source)[1]),Math.max(maxDenials(INCOMING),maxDenials(OUTGOING)));
 });

@@ -211,7 +211,7 @@ test('reviewed: field-h2 and the frozen G-derived fixture require independently 
 
 test('reviewed: only the exact first-attempt hosted dispatch, binding digest, job and lane are admitted', () => {
   const t = require('./windows-outgoing-019-target.cjs');
-  const ref = 'refs/heads/lab/windows-0200-d7ac63b-forward-h1';
+  const ref = 'refs/heads/lab/windows-0200-d7ac63b-recheck-out';
   const env = {
     GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Windows', RUNNER_ARCH: 'X64',
     GITHUB_REPOSITORY: 'BOBWORKS-XR/CREATOR-HUB', GITHUB_REPOSITORY_ID: '1364807512', GITHUB_EVENT_NAME: 'workflow_dispatch',

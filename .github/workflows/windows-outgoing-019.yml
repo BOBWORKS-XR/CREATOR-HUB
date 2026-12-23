@@ -7,7 +7,7 @@ on:
 permissions: {contents: read}
 jobs:
   preflight:
-    if: github.event_name == 'workflow_dispatch' && github.sha == inputs.expected_harness_commit && github.run_attempt == 1 && github.repository == 'BOBWORKS-XR/CREATOR-HUB' && github.ref == 'refs/heads/lab/windows-0200-d7ac63b-forward-h1'
+    if: github.event_name == 'workflow_dispatch' && github.sha == inputs.expected_harness_commit && github.run_attempt == 1 && github.repository == 'BOBWORKS-XR/CREATOR-HUB' && github.ref == 'refs/heads/lab/windows-0200-d7ac63b-recheck-out'
     runs-on: windows-latest
     timeout-minutes: 5
     steps:

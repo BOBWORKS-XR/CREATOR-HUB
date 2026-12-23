@@ -182,7 +182,7 @@ test('native lifecycle stays confined to the reviewed workflow, staged H, pinned
   for (const text of [
     "if (-not $Outgoing019 -or $Incoming016", "$env:GITHUB_JOB -cne 'acceptance'",
     "$env:GITHUB_EVENT_NAME -cne 'workflow_dispatch'", "$env:EXPECTED_HARNESS_COMMIT -cne $env:GITHUB_SHA",
-    "$env:GITHUB_REF -cne 'refs/heads/lab/windows-0200-d7ac63b-forward-h1'",
+    "$env:GITHUB_REF -cne 'refs/heads/lab/windows-0200-d7ac63b-recheck-out'",
     "data\\Creator.Hub_0.2.0_x64-setup.exe", "$baselineItem.Length -ne 39211165", "runner-config.json",
     "$validated.baselineVersion -cne '0.2.0'", "$validated.targetVersion -cne '0.2.1'",
     "exact-direct0200-to-qualified0201-acceptance-fixture-lab-only", "if ($Outgoing019) { '" + kind + "' }",
