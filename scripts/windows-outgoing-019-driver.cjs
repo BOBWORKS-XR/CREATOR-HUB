@@ -7,6 +7,36 @@ const target = require('./windows-outgoing-019-target.cjs');
 const direct = require('./native-outgoing-direct-019.cjs');
 const ROOT = path.resolve(__dirname, '..');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function inspectFixture(client, parent) {
+  const folder=fs.mkdtempSync(path.join(parent,'Independent SDK '));
+  const pkg='com.sidequest.creator-sdk';
+  for(const name of ['Assets','Packages/Renamed','ProjectSettings'])fs.mkdirSync(path.join(folder,name),{recursive:true});
+  for(const [name,value] of Object.entries({
+    'ProjectSettings/ProjectVersion.txt':'m_EditorVersion: 6000.3.21f1\n',
+    'Packages/manifest.json':JSON.stringify({dependencies:{[pkg]:'4.0.48'}}),
+    'Packages/packages-lock.json':JSON.stringify({dependencies:{[pkg]:{source:'registry',version:'4.0.48'}}}),
+    'Packages/Renamed/package.json':JSON.stringify({name:pkg,version:'4.0.47'})
+  }))fs.writeFileSync(path.join(folder,name),value,{flag:'wx'});
+  const snapshot=()=>fs.readdirSync(folder,{recursive:true}).sort().map(f=>[f,fs.statSync(path.join(folder,f)).isDirectory()?null:fs.readFileSync(path.join(folder,f),'utf8')]);
+  const call=async(name,args={})=>{
+    const r=await client.callTool({name,arguments:args});
+    assert.notEqual(r.isError,true,name);
+    return JSON.parse(r.content[0].text);
+  };
+  const selection=async()=>{const r=await call('list_unity_projects');return [r.activeProjectId,r.activeProjectPath,r.projects.map(p=>p.projectId)]};
+  const files=snapshot(),before=await selection();
+  assert.ok((await client.listTools()).tools.some(t=>t.name==='inspect_unity_project'&&t.annotations?.readOnlyHint));
+  const r=await call('inspect_unity_project',{projectPath:folder});
+  assert.equal(r.success,true);
+  assert.equal(path.normalize(r.projectPath).toLowerCase(),path.normalize(folder).toLowerCase());
+  assert.equal(r.settingsChanged,false);assert.equal(r.selectionChanged,false);assert.equal(r.bridge.ready,false);
+  assert.equal(r.packages.length,1);const p=r.packages[0];
+  assert.equal(p.source,'embedded');assert.equal(p.embeddedVersion,'4.0.47');assert.equal(p.lockVersion,'4.0.48');
+  assert.equal(r.catalogue.packageVersion,'4.0.45');
+  assert.deepEqual(await selection(),before);assert.deepEqual(snapshot(),files);
+  return {source:p.source,embedded:p.embeddedVersion,lock:p.lockVersion,catalogue:r.catalogue.packageVersion,unchanged:true};
+}
+
 async function retry(read, seconds = 30) {
   let last;
   for (const end = Date.now() + seconds * 1000; Date.now() < end; await delay(250)) {
@@ -530,6 +560,7 @@ async function main() {
       report.reconnectedServerVersion = reconnect.getServerVersion();
       const udon=await reconnect.callTool({name:'get_mcp_reference',arguments:{source:'udon-porting',query:'prefab overrides',limit:1}});
       assert.ok(!udon.isError); const reference=JSON.parse(udon.content[0].text);assert.equal(reference.returned,1);assert.match(reference.entries[0].text,/explicitly stored zero/);report.udonLookup=true;
+      report.freshInspection=await inspectFixture(reconnect,out);
       const oldReconnect = new Client({ name: 'outgoing-direct-fresh-old-client', version: '1' });
       try {
         const retainedEntry = JSON.parse(direct.readEvidence(oldClientPath)).mcpServers['creator-works'];
@@ -537,6 +568,7 @@ async function main() {
         const oldTransport = new StdioClientTransport({ command: oldRoute.command, args: retainedEntry.args,
           env: { ...process.env, ...retainedEntry.env }, stderr: 'ignore' });
         await oldReconnect.connect(oldTransport); await roundTrip(oldReconnect);
+        report.originalInspection=await inspectFixture(oldReconnect,out);
         const oldRows = await retry(() => connectionProcesses(oldTransport, newRoute, '0.2.0'));
         assertFreshOldConnection(sdkRecords, oldRows, rows, profile);
         assert.equal(oldReconnect.getServerVersion().version, target.binding.target.manifest.modules.mcp.version);
@@ -573,6 +605,8 @@ async function main() {
     await checkSdkLookup(page,report,'after-normal-restart');
     assertMcpChoice(report, 2);
     report.sdkMetadata.afterNormalRestartLookupNonBlocking=true; await direct.showHome(page);
+    report.notice = await require('./notice-h.cjs')(page, show, direct.showHome);
+    await preserved();
     report.normalRestartPreserved = true;
     report.manualCapabilityRetention = require('./sdk-retention-023.cjs').verify(
       lastTool, restore, fs.readFileSync(path.join(roaming, 'creator-works-mcp/launcher-config.json')),
@@ -624,5 +658,5 @@ function sameWindowsEditorPath(left, right) {
   return key(left) === key(right);
 }
 module.exports = { sameWindowsEditorPath, assertProtocol, assertTicket, observeAutomaticSuccessor, completeStartup, setUpdatePreferences,
-  assertSavedPreferences, assertFreshOldConnection, continueMcpGuide, checkSdkLookup, main };
+  assertSavedPreferences, assertFreshOldConnection, continueMcpGuide, checkSdkLookup, assertMcpChoice, main };
 if (require.main === module) main().catch(error => { console.error(String(error.message).slice(0, 1200)); process.exitCode = 1; });
