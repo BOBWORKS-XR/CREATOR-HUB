@@ -1,5 +1,8 @@
 //! Resolve once before creation; an unavailable registry never silently selects an older SDK.
-use crate::{logic, sdk_requirements};
+use crate::{
+    editor_policy::{self, EditorPolicy},
+    logic, sdk_requirements,
+};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -7,6 +10,11 @@ use serde::Serialize;
 pub(crate) struct Selection {
     pub version: String,
     pub registry_scopes: Vec<String>,
+    pub editor_version: String,
+    pub editor_changeset: String,
+    pub editor_source: &'static str,
+    pub urp_version: String,
+    pub input_system_version: String,
     pub visual_scripting_version: String,
     pub declared_urp_version: Option<String>,
     pub declared_input_version: String,
@@ -32,6 +40,44 @@ pub(crate) fn registry_lookup(
     }
 }
 
+/// Official registry facts, including every scope confirmed by that registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct VerifiedSdk {
+    pub requirements: sdk_requirements::Requirements,
+    pub registry_scopes: Vec<String>,
+    /// Direct and nested non-Unity packages confirmed by the official registry.
+    pub packages: std::collections::BTreeSet<String>,
+    /// The Editor for a first install. None for lookups of an installed SDK.
+    pub editor: Option<EditorPolicy>,
+}
+
+fn confirm_exact(
+    newest: sdk_requirements::Requirements,
+    exact: impl FnOnce(&str) -> Result<sdk_requirements::Requirements, String>,
+) -> Result<sdk_requirements::Requirements, String> {
+    stable(&newest.version)?;
+    let metadata = exact(&newest.version)
+        .map_err(|error| format!("The selected stable SDK could not be verified. {error}"))?;
+    if metadata != newest {
+        return Err("The registry's latest and exact SDK details disagree. Try again later.".into());
+    }
+    Ok(metadata)
+}
+
+/// None: strict latest, as used by Create. Some: that exact installed version. Uses the network.
+pub(crate) fn verified_sdk(version: Option<&str>) -> Result<VerifiedSdk, String> {
+    let requirements = match version {
+        Some(version) => sdk_requirements::exact(version)?,
+        None => confirm_exact(sdk_requirements::latest()?, sdk_requirements::exact)?,
+    };
+    let (registry_scopes, packages) = sdk_requirements::creation_packages(&requirements)?;
+    let editor = match version {
+        Some(_) => None,
+        None => Some(editor_policy::resolve()?),
+    };
+    Ok(VerifiedSdk { requirements, registry_scopes, packages, editor })
+}
+
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub(crate) enum CreationOutcome {
@@ -41,24 +87,70 @@ pub(crate) enum CreationOutcome {
         #[serde(rename = "failureCode")]
         failure_code: &'static str,
         message: String,
+        reason: &'static str,
+        #[serde(rename = "currentSdkVersion", skip_serializing_if = "Option::is_none")]
+        current_sdk_version: Option<String>,
+        #[serde(rename = "currentEditorVersion", skip_serializing_if = "Option::is_none")]
+        current_editor_version: Option<String>,
     },
+}
+
+#[derive(Debug)]
+struct Refusal {
+    reason: &'static str,
+    message: String,
+    sdk: Option<String>,
+    editor: Option<String>,
+}
+
+impl From<String> for Refusal {
+    fn from(message: String) -> Self {
+        Self { reason: "unverified", message, sdk: None, editor: None }
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
 }
 
 pub(crate) fn checked_create(
     request: logic::CreateRequest,
-    lookup: impl FnOnce(Option<&str>) -> Result<sdk_requirements::Requirements, String>,
+    lookup: impl Fn(Option<&str>) -> Result<sdk_requirements::Requirements, String>,
+    create: impl FnOnce(logic::CreateRequest, Selection) -> Result<logic::CreationResult, String>,
+) -> Result<CreationOutcome, String> {
+    create_with(
+        request,
+        || lookup(None),
+        |version| lookup(Some(version)),
+        editor_policy::resolve,
+        sdk_requirements::creation_scopes,
+        create,
+    )
+}
+
+fn create_with(
+    request: logic::CreateRequest,
+    latest: impl FnOnce() -> Result<sdk_requirements::Requirements, String>,
+    exact: impl FnOnce(&str) -> Result<sdk_requirements::Requirements, String>,
+    editor: impl FnOnce() -> Result<EditorPolicy, String>,
+    scopes: impl FnOnce(&sdk_requirements::Requirements) -> Result<Vec<String>, String>,
     create: impl FnOnce(logic::CreateRequest, Selection) -> Result<logic::CreationResult, String>,
 ) -> Result<CreationOutcome, String> {
     logic::creation_target(&request)?;
     let sdk = match explicit_choice(&request)? {
         Some(tested) => tested,
-        None => match verify_registry_selection(&request, lookup) {
+        None => match verify_registry_selection(&request, latest, exact, editor, scopes) {
             Ok(selected) => selected,
-            Err(reason) => {
+            Err(refusal) => {
                 return Ok(CreationOutcome::SdkRefused {
                     success: false,
                     failure_code: "sdkPrecreationRefused",
-                    message: format!("{reason} No project files were created."),
+                    message: format!("{} No project files were created.", refusal.message),
+                    reason: refusal.reason,
+                    current_sdk_version: refusal.sdk,
+                    current_editor_version: refusal.editor,
                 });
             }
         },
@@ -72,8 +164,16 @@ fn explicit_choice(request: &logic::CreateRequest) -> Result<Option<Selection>, 
         if request.sdk_version.is_some() {
             return Err("Choose either the latest SDK or the tested fallback, not both.".into());
         }
+        if request.editor_version.as_deref().is_some_and(|v| v != logic::EDITOR_VERSION) {
+            return Err(format!("The tested fallback uses Unity {}. Review it again.", logic::EDITOR_VERSION));
+        }
         return Ok(Some(Selection {
             version: logic::CREATOR_SDK_VERSION.into(),
+            editor_version: logic::EDITOR_VERSION.into(),
+            editor_changeset: logic::EDITOR_CHANGESET.into(),
+            editor_source: "tested-fallback",
+            urp_version: logic::URP_VERSION.into(),
+            input_system_version: logic::INPUT_SYSTEM_VERSION.into(),
             registry_scopes: sdk_requirements::REGISTRY_SCOPES.iter().map(|s| s.to_string()).collect(),
             visual_scripting_version: "1.9.1".into(),
             declared_urp_version: Some(logic::SDK_DECLARED_URP_VERSION.into()),
@@ -90,21 +190,43 @@ fn explicit_choice(request: &logic::CreateRequest) -> Result<Option<Selection>, 
 
 fn verify_registry_selection(
     request: &logic::CreateRequest,
-    lookup: impl FnOnce(Option<&str>) -> Result<sdk_requirements::Requirements, String>,
-) -> Result<Selection, String> {
-    let metadata = lookup(request.sdk_version.as_deref())
+    latest: impl FnOnce() -> Result<sdk_requirements::Requirements, String>,
+    exact: impl FnOnce(&str) -> Result<sdk_requirements::Requirements, String>,
+    resolve_editor: impl FnOnce() -> Result<EditorPolicy, String>,
+    scopes: impl FnOnce(&sdk_requirements::Requirements) -> Result<Vec<String>, String>,
+) -> Result<Selection, Refusal> {
+    let newest = latest()
         .map_err(|error| format!("The selected stable SDK could not be verified. {error}"))?;
-    stable(&metadata.version)?;
-    if request
-        .sdk_version
-        .as_ref()
-        .is_some_and(|version| version != &metadata.version)
-    {
-        return Err(
-            "The registry returned a different SDK version. Check again before creating a project."
-                .into(),
-        );
+    stable(&newest.version)?;
+    if let Some(reviewed) = request.sdk_version.as_ref().filter(|v| **v != newest.version) {
+        return Err(Refusal {
+            reason: "sdkChanged",
+            message: format!("The latest stable SDK is now {}, not the reviewed {reviewed}. Review the change first.", newest.version),
+            sdk: Some(newest.version),
+            editor: None,
+        });
     }
+    let metadata = confirm_exact(newest, exact)?;
+    let editor = resolve_editor()?;
+    // An unreviewed request may only use the Editor this Hub was tested with.
+    let reviewed = request.editor_version.as_deref().unwrap_or(logic::EDITOR_VERSION);
+    if reviewed != editor.version {
+        return Err(Refusal {
+            reason: "editorChanged",
+            message: format!("New projects now use Unity {}, not the reviewed {reviewed}. Review the change first.", editor.version),
+            sdk: None,
+            editor: Some(editor.version),
+        });
+    }
+    build_selection(metadata, editor, scopes).map_err(Refusal::from)
+}
+
+/// The one place that turns SDK metadata and an Editor into planned tool versions.
+fn build_selection(
+    metadata: sdk_requirements::Requirements,
+    editor: EditorPolicy,
+    scopes: impl FnOnce(&sdk_requirements::Requirements) -> Result<Vec<String>, String>,
+) -> Result<Selection, String> {
     if let Some(minimum) = &metadata.unity_version {
         let full = if minimum.split('.').count() == 2 {
             format!("{minimum}.0f0")
@@ -113,13 +235,14 @@ fn verify_registry_selection(
         };
         let required = crate::repair::unity_version(&full)
             .ok_or("The SDK's Unity requirement could not be verified.")?;
-        let selected = crate::repair::unity_version(logic::EDITOR_VERSION)
+        let selected = crate::repair::unity_version(&editor.version)
             .ok_or("The creation Editor version could not be verified.")?;
         if selected < required {
             return Err(format!(
                 "SDK {} requires Unity {minimum} or newer; this creation recipe uses Unity {}.",
-                metadata.version, logic::EDITOR_VERSION
-            ));
+                metadata.version, editor.version
+            )
+            .into());
         }
     }
     let vs = metadata.dependencies.get("com.unity.visualscripting")
@@ -132,11 +255,18 @@ fn verify_registry_selection(
     let input = metadata.dependencies.get("com.unity.inputsystem").ok_or(
         "The SDK does not declare an exact Input System dependency.",
     )?;
-    let compatibility_overrides = validate_tool_versions(urp, input)?;
-    let registry_scopes = sdk_requirements::creation_scopes(&metadata)?;
+    let (urp_version, input_system_version, mut compatibility_overrides) =
+        select_tools(&editor.version, urp, input)?;
+    compatibility_overrides.extend(editor.notice);
+    let registry_scopes = scopes(&metadata)?;
     Ok(Selection {
-        version: metadata.version,
+        version: metadata.version.clone(),
         registry_scopes,
+        editor_version: editor.version,
+        editor_changeset: editor.changeset,
+        editor_source: editor.source,
+        urp_version,
+        input_system_version,
         visual_scripting_version: vs.into(),
         declared_urp_version: Some(urp.clone()),
         declared_input_version: input.clone(),
@@ -152,7 +282,18 @@ fn resolve_with(
 ) -> Result<Selection, String> {
     match explicit_choice(request)? {
         Some(tested) => Ok(tested),
-        None => verify_registry_selection(request, lookup),
+        None => {
+            let metadata = lookup(request.sdk_version.as_deref());
+            let editor = EditorPolicy { notice: None, ..editor_policy::tested("") };
+            verify_registry_selection(
+                request,
+                || metadata.clone(),
+                |_| metadata.clone(),
+                || Ok(editor),
+                sdk_requirements::creation_scopes,
+            )
+            .map_err(|refusal| refusal.message)
+        }
     }
 }
 
@@ -165,20 +306,100 @@ pub(crate) fn is_creation_urp_trial(editor: &str, declared: &str, selected: &str
     (editor, declared, selected) == ("6000.3.21f1", "17.4.0", "17.3.0")
 }
 
-fn validate_tool_versions(urp: &str, input: &str) -> Result<Vec<String>, String> {
+/// Response for the version readout and the New Project recommendation.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LatestSdk {
+    #[serde(flatten)]
+    requirements: sdk_requirements::Requirements,
+    recommended_editor_version: Option<String>,
+    /// Its recipe holds the exact planned Editor, SDK, URP and Input versions.
+    recommended_environment: Option<logic::EnvironmentReport>,
+    recommendation_warning: Option<String>,
+    creation_problem: Option<String>,
+}
+
+/// Advisory only. Create repeats every check and also verifies dependency scopes.
+pub(crate) fn latest_preview() -> Result<LatestSdk, String> {
+    let (requirements, editor) = std::thread::scope(|scope| {
+        let editor = scope.spawn(editor_policy::resolve);
+        let requirements = sdk_requirements::latest();
+        let editor = editor
+            .join()
+            .unwrap_or_else(|_| Err("The Unity recommendation check could not finish.".into()));
+        (requirements, editor)
+    });
+    Ok(preview_with(requirements?, editor, logic::probe_environment_for))
+}
+
+fn preview_with(
+    requirements: sdk_requirements::Requirements,
+    editor: Result<EditorPolicy, String>,
+    probe: impl FnOnce(&logic::Recipe) -> logic::EnvironmentReport,
+) -> LatestSdk {
+    let known = editor.as_ref().ok();
+    let recommended_editor_version = known.map(|editor| editor.version.clone());
+    let recommendation_warning = known.and_then(|editor| editor.notice.clone());
+    let planned = stable(&requirements.version)
+        .and_then(|_| editor)
+        .and_then(|editor| {
+            build_selection(requirements.clone(), editor, |sdk| {
+                if sdk.unresolved_dependencies.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Err(format!(
+                        "The SDK uses dependency versions Hub cannot verify: {}.",
+                        sdk.unresolved_dependencies.join(", ")
+                    ))
+                }
+            })
+        });
+    let (recommended_environment, creation_problem) = match planned {
+        Ok(selection) => (Some(probe(&selection.recipe())), None),
+        Err(problem) => (None, Some(problem)),
+    };
+    LatestSdk {
+        requirements,
+        recommended_editor_version,
+        recommended_environment,
+        recommendation_warning,
+        creation_problem,
+    }
+}
+
+/// Raise a tool within its tested major when the SDK needs it; never lower one.
+fn raise(declared: &str, tested: &str) -> Result<String, String> {
+    let (required, known) = (stable(declared)?, stable(tested)?);
+    let raised = required.major == known.major && required > known;
+    Ok(if raised { declared } else { tested }.to_owned())
+}
+
+pub(crate) fn select_tools(
+    editor: &str,
+    urp: &str,
+    input: &str,
+) -> Result<(String, String, Vec<String>), String> {
+    // URP is tied to the Editor's minor release, so the tested stream keeps its tested URP.
+    let urp_version = if editor_policy::same_stream(editor, logic::EDITOR_VERSION) {
+        logic::URP_VERSION.to_owned()
+    } else {
+        raise(urp, logic::URP_VERSION)?
+    };
+    let input_version = raise(input, logic::INPUT_SYSTEM_VERSION)?;
     let mut overrides = Vec::new();
     for (name, declared, selected) in [
-        ("URP", urp, logic::URP_VERSION),
-        ("Input System", input, logic::INPUT_SYSTEM_VERSION),
+        ("URP", urp, urp_version.as_str()),
+        ("Input System", input, input_version.as_str()),
     ] {
         let required = stable(declared)?;
         let installed = stable(selected)?;
-        // Trial the documented Editor/URP combination in new projects only.
-        // Exact SDK/node/pipeline validation in two Unity processes must pass;
-        // this does not qualify arbitrary SDKs or downgrade existing projects.
-        let validate_urp_in_new_project = name == "URP"
-            && is_creation_urp_trial(logic::EDITOR_VERSION, declared, selected);
-        if (required.major != installed.major || required > installed) && !validate_urp_in_new_project {
+        // Trial this exact Editor/URP combination for new projects and first SDK additions.
+        // Create must then pass validation in two Unity processes. Repair only writes metadata,
+        // so it must disclose the unvalidated trial before approval. Neither one downgrades
+        // an existing project or qualifies other SDKs.
+        let is_urp_trial = name == "URP"
+            && is_creation_urp_trial(editor, declared, selected);
+        if (required.major != installed.major || required > installed) && !is_urp_trial {
             return Err(format!("The SDK requires {name} {declared}; this creation recipe uses {selected}."));
         }
         if declared != selected {
@@ -187,12 +408,16 @@ fn validate_tool_versions(urp: &str, input: &str) -> Result<Vec<String>, String>
             ));
         }
     }
-    Ok(overrides)
+    Ok((urp_version, input_version, overrides))
 }
 
 impl Selection {
     pub fn recipe(&self) -> logic::Recipe {
         let mut recipe = logic::recipe();
+        recipe.editor_version = self.editor_version.clone();
+        recipe.editor_changeset = self.editor_changeset.clone();
+        recipe.urp_version = self.urp_version.clone();
+        recipe.input_system_version = self.input_system_version.clone();
         recipe.creator_sdk_version = self.version.clone();
         if let Some(urp) = &self.declared_urp_version {
             recipe.sdk_declared_urp_version = urp.clone();
@@ -202,14 +427,14 @@ impl Selection {
 
     pub fn validation_script(&self) -> String {
         let script = include_str!("ProjectSetupValidator.cs")
-            .replace("@@EDITOR_VERSION@@", logic::EDITOR_VERSION)
+            .replace("@@EDITOR_VERSION@@", &self.editor_version)
             .replace("@@CREATOR_SDK_VERSION@@", &self.version)
             .replace(
                 "@@VISUAL_SCRIPTING_VERSION@@",
                 &self.visual_scripting_version,
             )
-            .replace("@@URP_VERSION@@", logic::URP_VERSION)
-            .replace("@@INPUT_SYSTEM_VERSION@@", logic::INPUT_SYSTEM_VERSION);
+            .replace("@@URP_VERSION@@", &self.urp_version)
+            .replace("@@INPUT_SYSTEM_VERSION@@", &self.input_system_version);
         if stable(&self.version).is_ok_and(|version| version >= semver::Version::new(4, 0, 22)) {
             format!("#define CREATOR_SETUP_NEW_PROJECT\n#define CREATOR_SETUP_SDK4022_VS1912_CANDIDATE\n{script}")
         } else {
@@ -221,9 +446,9 @@ impl Selection {
         value["success"] == true
             && value["creatorSdkVersion"] == self.version
             && value["visualScriptingVersion"] == self.visual_scripting_version
-            && value["unityVersion"] == logic::EDITOR_VERSION
-            && value["urpVersion"] == logic::URP_VERSION
-            && value["inputSystemVersion"] == logic::INPUT_SYSTEM_VERSION
+            && value["unityVersion"] == self.editor_version
+            && value["urpVersion"] == self.urp_version
+            && value["inputSystemVersion"] == self.input_system_version
     }
 }
 
@@ -242,6 +467,94 @@ mod tests {
             "unity":"6000.3", "unityRelease":"21f1",
             "dependencies":{"com.unity.visualscripting":"1.9.1", "com.unity.render-pipelines.universal":"17.4.0", "com.unity.inputsystem":"1.4.4"}
         })).unwrap()).unwrap()
+    }
+
+    fn editor(version: &str) -> Result<EditorPolicy, String> {
+        Ok(EditorPolicy { version: version.into(), ..editor_policy::tested("") })
+    }
+
+    #[test]
+    #[ignore = "Read-only HTTPS checks against the official SDK, docs and Unity services"]
+    fn live_reviewed_selection_has_matching_recipe_and_dependencies() {
+        let parent = tempfile::tempdir().unwrap();
+        let mut reviewed = request();
+        reviewed.parent_directory = parent.path().display().to_string();
+        let policy = editor_policy::resolve().unwrap();
+        assert_eq!(policy.source, "official-docs");
+        assert_eq!(policy.notice, None);
+        reviewed.editor_version = Some(policy.version.clone());
+        reviewed.sdk_version = Some(sdk_requirements::latest().unwrap().version);
+        let result = checked_create(reviewed, registry_lookup, |r, selected| {
+            let recipe = selected.recipe();
+            assert_eq!(recipe.editor_version, policy.version);
+            assert_eq!(recipe.editor_changeset, policy.changeset);
+            assert_eq!(Some(recipe.creator_sdk_version), r.sdk_version);
+            assert_eq!(recipe.urp_version, selected.urp_version);
+            assert_eq!(recipe.input_system_version, selected.input_system_version);
+            println!("SDK {} / Unity {} ({}) / URP {} / Input {} / {} scopes",
+                selected.version, policy.version, policy.changeset, recipe.urp_version,
+                recipe.input_system_version, selected.registry_scopes.len());
+            Err("stop before bootstrap".into())
+        });
+        assert_eq!(result.unwrap_err(), "stop before bootstrap");
+        assert_eq!(parent.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn changes_after_review_refuse_before_writes() {
+        let parent = tempfile::tempdir().unwrap();
+        let mut reviewed = request();
+        reviewed.parent_directory = parent.path().display().to_string();
+        reviewed.sdk_version = Some("4.0.48".into());
+        for (latest, unity, reason, field, current) in [
+            ("5.0.0", "6000.3.21f1", "sdkChanged", "currentSdkVersion", "5.0.0"),
+            ("4.0.48", "6000.3.22f1", "editorChanged", "currentEditorVersion", "6000.3.22f1"),
+        ] {
+            let outcome = create_with(reviewed.clone(), || Ok(metadata(latest)), |v| Ok(metadata(v)),
+                || editor(unity), |_| panic!("refuse first"), |_, _| panic!("no writes")).unwrap();
+            let wire = serde_json::to_value(outcome).unwrap();
+            assert_eq!(wire["reason"], reason);
+            assert_eq!(wire[field], current);
+        }
+    }
+
+    #[test]
+    fn latest_preview_is_flat_and_shows_the_planned_recipe() {
+        let preview = preview_with(metadata("4.0.48"), editor(logic::EDITOR_VERSION), logic::probe_environment_for);
+        let wire = serde_json::to_value(preview).unwrap();
+        assert_eq!(wire["version"], "4.0.48");
+        assert_eq!(wire["dependencies"]["com.unity.render-pipelines.universal"], "17.4.0");
+        assert_eq!(wire["recommendedEditorVersion"], logic::EDITOR_VERSION);
+        assert_eq!(wire["recommendedEnvironment"]["recipe"]["creatorSdkVersion"], "4.0.48");
+        assert_eq!(wire["recommendedEnvironment"]["recipe"]["urpVersion"], logic::URP_VERSION);
+        assert!(wire["creationProblem"].is_null());
+    }
+
+    #[test]
+    fn version_advice_survives_creation_problems() {
+        let mut without_vs = metadata("5.0.0");
+        without_vs.dependencies.remove("com.unity.visualscripting");
+        for (sdk, unity, problem) in [
+            (without_vs, editor(logic::EDITOR_VERSION), "Visual Scripting"),
+            (metadata("5.0.0"), Err("conflicting docs".into()), "conflicting docs"),
+        ] {
+            let preview = preview_with(sdk, unity, |_| panic!("no probe without a plan"));
+            let wire = serde_json::to_value(preview).unwrap();
+            assert_eq!(wire["version"], "5.0.0");
+            assert!(wire["creationProblem"].as_str().unwrap().contains(problem));
+            assert!(wire["recommendedEnvironment"].is_null());
+        }
+    }
+
+    #[test]
+    fn tool_versions_only_rise_within_safe_bounds() {
+        let tested = logic::EDITOR_VERSION;
+        assert_eq!(select_tools(tested, "17.4.0", "1.4.4").unwrap().0, logic::URP_VERSION);
+        assert!(select_tools(tested, "17.5.0", "1.4.4").is_err());
+        assert!(select_tools(tested, "17.4.0", "2.0.0").is_err());
+        // The trial exception stays exact until its real Unity gate passes.
+        assert!(select_tools("6000.3.22f1", "17.4.0", "1.4.4").is_err());
+        assert_eq!(select_tools("6000.4.1f1", "17.4.0", "1.4.4").unwrap().0, "17.4.0");
     }
 
     #[test]
@@ -279,10 +592,12 @@ mod tests {
             (Ok(incompatible), "requires URP 18.0.0"),
             (Err("Incomplete exact-version metadata.".into()), "Incomplete exact-version metadata"),
         ] {
-            let outcome = checked_create(request.clone(), |version| {
-                assert_eq!(version, Some("5.0.0"));
+            let newest = lookup.clone();
+            let outcome = create_with(request.clone(), || newest, |version| {
+                assert_eq!(version, "5.0.0");
                 lookup
-            }, |_, _| panic!("refusal must precede bootstrap and writes")).unwrap();
+            }, || editor(logic::EDITOR_VERSION), sdk_requirements::creation_scopes,
+                |_, _| panic!("refusal must precede bootstrap and writes")).unwrap();
             let wire = serde_json::to_value(outcome).unwrap();
             assert_eq!(wire["success"], false);
             assert_eq!(wire["failureCode"], "sdkPrecreationRefused");
@@ -296,7 +611,8 @@ mod tests {
         assert!(checked_create(invalid, |_| panic!("conflicting choice"),
             |_, _| panic!("invalid request")).unwrap_err().contains("not both"));
 
-        let late_error = checked_create(request.clone(), |_| Ok(metadata("5.0.0")), |_, sdk| {
+        let late_error = create_with(request.clone(), || Ok(metadata("5.0.0")), |_| Ok(metadata("5.0.0")),
+            || editor(logic::EDITOR_VERSION), sdk_requirements::creation_scopes, |_, sdk| {
             assert_eq!(sdk.version, "5.0.0");
             std::fs::create_dir(&target).unwrap();
             Err("SDK verification failed during Unity validation.".into())
@@ -387,14 +703,13 @@ mod tests {
 
     #[test]
     fn newer_dependency_requirements_are_not_silently_downgraded() {
-        assert!(validate_tool_versions("17.4.0", "1.4.4").is_ok());
+        assert_eq!(select_tools(logic::EDITOR_VERSION, "17.4.0", "1.21.0").unwrap().1, "1.21.0");
         for (urp, input) in [
             ("18.0.0", "1.4.4"),
             ("17.5.0", "1.4.4"),
-            ("17.4.0", "1.21.0"),
             ("17.4.0", "2.0.0"),
         ] {
-            assert!(validate_tool_versions(urp, input).is_err());
+            assert!(select_tools(logic::EDITOR_VERSION, urp, input).is_err());
         }
     }
 

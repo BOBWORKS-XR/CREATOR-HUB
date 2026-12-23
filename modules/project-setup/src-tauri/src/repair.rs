@@ -1,7 +1,8 @@
 use crate::community_project::EditorLockState;
+use crate::creation_sdk::{self, VerifiedSdk};
 use crate::hub::unique_id;
 use crate::logic::{self, SetupProgress};
-use crate::sdk_requirements::REGISTRY_SCOPES;
+use crate::sdk_requirements::{Requirements, PACKAGE_NAME, REGISTRY_SCOPES};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -10,6 +11,8 @@ use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 const VALIDATOR: &str = "Assets/Editor/CreatorProjectSetupValidator.cs";
+const URP: &str = "com.unity.render-pipelines.universal";
+const INPUT_SYSTEM: &str = "com.unity.inputsystem";
 const VALIDATOR_META: &str = "Assets/Editor/CreatorProjectSetupValidator.cs.meta";
 const EXISTING_REQUEST: &str = ".creator-project-setup/existing-request.json";
 const VS_SETTINGS: &str = "ProjectSettings/VisualScriptingSettings.asset";
@@ -114,6 +117,8 @@ pub struct Inspection {
     manifest_changed: bool,
     #[serde(skip)]
     configure_vs: bool,
+    #[serde(skip)]
+    registry: RegistryState,
 }
 
 #[derive(Debug, Deserialize)]
@@ -327,6 +332,10 @@ fn package_plan(manifest: &Value) -> Result<(Value, Vec<String>, Vec<Finding>), 
     ] {
         match dependencies.get(name).and_then(Value::as_str) {
             Some(actual) if actual == version => findings.push(finding("pass", title, format!("Tested version {version}; existing package kept."))),
+            // Never pick a compiled-in SDK. The partial plan may add a verified latest one.
+            None if name == PACKAGE_NAME && !dependencies.contains_key(name) => {
+                findings.push(unqualified_version(title, "No SDK version is selected."));
+            }
             None if !dependencies.contains_key(name) => {
                 dependencies.insert(name.into(), json!(version));
                 changes.push(format!("Add {name} {version}."));
@@ -371,7 +380,7 @@ fn package_plan(manifest: &Value) -> Result<(Value, Vec<String>, Vec<Finding>), 
             ),
         ));
     }
-    repair_registries(&mut updated, &mut changes, &mut findings, None)?;
+    repair_registries(&mut updated, &mut changes, &mut findings, None, None)?;
     Ok((updated, changes, findings))
 }
 
@@ -380,6 +389,7 @@ fn repair_registries(
     changes: &mut Vec<String>,
     findings: &mut Vec<Finding>,
     installed: Option<&crate::sdk_requirements::Requirements>,
+    verified: Option<&VerifiedSdk>,
 ) -> Result<(), String> {
     let registries = updated
         .as_object_mut()
@@ -392,10 +402,38 @@ fn repair_registries(
     // Offline inspection must not grant an arbitrary registry scope based on
     // untrusted project metadata. These dependencies are hosted by Greenfield.
     let optional = ["com.sidequest.flexabody", "com.gator-dragon-games.jigglephysics"];
-    let extra = optional.iter().filter(|name| {
-        installed.is_some_and(|sdk| sdk.dependencies.contains_key(**name))
-    });
-    for required in REGISTRY_SCOPES.iter().chain(extra) {
+    // Metadata can be absent or a scope-only snapshot, so always protect this known child.
+    let sdk_packages: Vec<&str> = installed
+        .into_iter()
+        .flat_map(|sdk| sdk.dependencies.keys().map(String::as_str))
+        .chain(verified.into_iter().flat_map(|sdk| sdk.packages.iter().map(String::as_str)))
+        .chain(["com.sidequest.creator-sdk.ui-kit"])
+        .collect();
+    let mut required_scopes: Vec<String> =
+        REGISTRY_SCOPES.iter().map(|scope| scope.to_string()).collect();
+    if let Some(sdk) = verified {
+        for scope in &sdk.registry_scopes {
+            if !required_scopes.contains(scope) {
+                required_scopes.push(scope.clone());
+            }
+        }
+    } else if let Some(sdk) = installed {
+        required_scopes.extend(
+            optional
+                .iter()
+                .filter(|name| sdk.dependencies.contains_key(**name))
+                .map(|name| name.to_string()),
+        );
+        for name in sdk.dependencies.keys().filter(|name| !name.starts_with("com.unity.")) {
+            if !required_scopes
+                .iter()
+                .any(|scope| name == scope || name.starts_with(&format!("{scope}.")))
+            {
+                findings.push(finding("check", "SDK dependency source", format!("{name} is declared by local SDK metadata, but its registry is not verified. No scope was added for it.")));
+            }
+        }
+    }
+    for required in &required_scopes {
         let mut covered = false;
         for registry in registries.iter() {
             let scopes = registry["scopes"]
@@ -403,13 +441,23 @@ fn repair_registries(
                 .ok_or("A scoped registry has no scopes array.")?;
             for scope in scopes {
                 let scope = scope.as_str().ok_or("Invalid registry scope.")?;
-                if *required == scope || required.starts_with(&format!("{scope}.")) {
+                let owns = required.as_str() == scope || required.starts_with(&format!("{scope}."));
+                // Unity prefers the most specific scope, so a foreign child takes that package.
+                let child = scope.starts_with(&format!("{required}."));
+                if owns || child {
                     if registry["url"].as_str().map(|u| u.trim_end_matches('/'))
                         == Some(logic::REGISTRY_URL)
                     {
-                        covered = true;
+                        covered |= owns;
+                    } else if child
+                        && !sdk_packages.iter().any(|name| {
+                            *name == scope || name.starts_with(&format!("{scope}."))
+                        })
+                    {
+                        findings.push(finding("check", "Separate package registry", format!("{scope} uses another registry. The known SDK dependencies do not need it, so it is kept.")));
                     } else {
-                        findings.push(finding("blocked", "Registry conflict", format!("{required} is owned by another scoped registry. It will not be replaced.")));
+                        let name = if child { scope } else { required.as_str() };
+                        findings.push(finding("blocked", "Registry conflict", format!("{name} is owned by another scoped registry. It will not be replaced.")));
                     }
                 }
             }
@@ -448,6 +496,542 @@ struct PartialPlan {
     metadata: Value,
 }
 
+type SdkLookup<'a> = &'a dyn Fn(Option<&str>) -> Result<VerifiedSdk, String>;
+
+/// What local evidence permits Hub to ask the official registry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum RegistryNeed {
+    #[default]
+    NotNeeded,
+    Latest { locked: Option<String> },
+    Exact(String),
+    /// An installed official SDK that is not a clean cache miss; no lookup is needed.
+    Cached,
+    Blocked(String),
+}
+
+/// One lookup, pinned for the review. `result` is None when offline or not needed.
+#[derive(Debug, Clone, Default)]
+struct RegistryState {
+    need: RegistryNeed,
+    result: Option<Result<VerifiedSdk, String>>,
+}
+
+fn mentions_sdk(value: &str) -> bool {
+    let value = value.to_ascii_lowercase();
+    ["banter", "creatorsdk", "creator-sdk"].iter().any(|hint| value.contains(hint))
+}
+
+fn official_url(value: &Value) -> bool {
+    value["url"].as_str().map(|url| url.trim_end_matches('/')) == Some(logic::REGISTRY_URL)
+}
+
+fn official_lock_entry(entry: &Value) -> bool {
+    entry["source"] == "registry"
+        && official_url(entry)
+        && entry["version"].as_str().is_some_and(|version| numeric_version(version).is_some())
+}
+
+/// Unreadable registry settings count as foreign: they cannot justify an official lookup.
+fn sdk_registry_is_foreign(manifest: &Value) -> bool {
+    let registries = match manifest.get("scopedRegistries") {
+        None => return false,
+        Some(Value::Array(registries)) => registries,
+        Some(_) => return true,
+    };
+    registries.iter().filter(|registry| !official_url(registry)).any(|registry| {
+        registry["scopes"].as_array().map_or(true, |scopes| {
+            scopes.iter().any(|scope| {
+                scope.as_str().map_or(true, |scope| {
+                    PACKAGE_NAME == scope || PACKAGE_NAME.starts_with(&format!("{scope}."))
+                })
+            })
+        })
+    })
+}
+
+/// Local files only; safe to repeat while the manifest is held.
+fn registry_need(
+    root: &Path,
+    manifest: &Value,
+    held_manifest: Option<&[u8]>,
+    embedded: Option<EmbeddedSdk>,
+) -> Result<RegistryNeed, String> {
+    if embedded.is_some() {
+        return Ok(RegistryNeed::NotNeeded);
+    }
+    match manifest["dependencies"].get(PACKAGE_NAME) {
+        None => missing_sdk_need(root, manifest),
+        Some(Value::String(version)) if numeric_version(version).is_some() => {
+            let official = match read(root, "Packages/packages-lock.json")? {
+                None => true,
+                Some(bytes) => serde_json::from_slice::<Value>(&bytes).is_ok_and(|lock| {
+                    lock["dependencies"].get(PACKAGE_NAME).map_or(true, official_lock_entry)
+                }),
+            };
+            if !official || sdk_registry_is_foreign(manifest) {
+                return Ok(RegistryNeed::NotNeeded);
+            }
+            // Unsafe local metadata is reported by the plan, never replaced from the network.
+            Ok(match crate::sdk_requirements::clean_cache_miss(root, version, held_manifest) {
+                Ok(true) => RegistryNeed::Exact(version.clone()),
+                Ok(false) => RegistryNeed::Cached,
+                Err(_) => RegistryNeed::NotNeeded,
+            })
+        }
+        Some(_) => Ok(RegistryNeed::NotNeeded),
+    }
+}
+
+fn missing_sdk_need(root: &Path, manifest: &Value) -> Result<RegistryNeed, String> {
+    let blocked = |reason: &str| {
+        Ok(RegistryNeed::Blocked(format!("{reason} Review it before adding the Creator SDK. Nothing was replaced.")))
+    };
+    if manifest["dependencies"].as_object().into_iter().flatten().any(|(name, value)| {
+        name.to_ascii_lowercase().contains("banter") || value.as_str().is_some_and(mentions_sdk)
+    }) {
+        return blocked("The manifest has a legacy or custom SDK reference.");
+    }
+    if sdk_registry_is_foreign(manifest) {
+        return blocked("Another or unreadable scoped registry covers the Creator SDK.");
+    }
+    // embedded_sdk has already bounded this folder and refused links.
+    let packages = checked_path(root, "Packages")?;
+    for entry in fs::read_dir(packages).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let folder = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let name = crate::sdk_requirements::embedded_package_name(&path)?;
+        if mentions_sdk(&folder) || name.as_deref().is_some_and(mentions_sdk) {
+            return blocked("The Packages folder has a possible local or legacy SDK copy.");
+        }
+    }
+    let Some(bytes) = read(root, "Packages/packages-lock.json")? else {
+        return Ok(RegistryNeed::Latest { locked: None });
+    };
+    let Ok(lock) = serde_json::from_slice::<Value>(&bytes) else {
+        return blocked("The package lock could not be read.");
+    };
+    if lock.get("dependencies").map_or(!lock.is_object(), |entries| {
+        !entries.as_object().is_some_and(|entries| entries.values().all(Value::is_object))
+    }) {
+        return blocked("The package lock is malformed.");
+    }
+    let mut locked = None;
+    for (name, entry) in lock["dependencies"].as_object().into_iter().flatten() {
+        let version = entry["version"].as_str().unwrap_or("");
+        if name == PACKAGE_NAME {
+            if !official_lock_entry(entry) {
+                return blocked("The package lock has a custom or unverified SDK source.");
+            }
+            locked = Some(version.to_owned());
+        } else if name.to_ascii_lowercase().contains("banter") || mentions_sdk(version) {
+            return blocked("The package lock has a legacy or custom SDK reference.");
+        }
+    }
+    Ok(RegistryNeed::Latest { locked })
+}
+
+/// The only network step. It runs before any project file is held or written.
+fn resolve_registry(
+    root: &Path,
+    manifest: &Value,
+    manifest_bytes: &[u8],
+    embedded: Option<EmbeddedSdk>,
+    lookup: Option<SdkLookup>,
+) -> Result<RegistryState, String> {
+    let need = registry_need(root, manifest, None, embedded)?;
+    let query = match &need {
+        RegistryNeed::Latest { .. } => Some(None),
+        RegistryNeed::Exact(version) => Some(Some(version.as_str())),
+        _ => None,
+    };
+    let result = lookup.zip(query).map(|(lookup, version)| lookup(version));
+    if result.is_some()
+        && (read(root, "Packages/manifest.json")?.as_deref() != Some(manifest_bytes)
+            || registry_need(root, manifest, None, embedded_sdk(root)?)? != need)
+    {
+        return Err("The project changed while the SDK was being checked. Inspect it again.".into());
+    }
+    Ok(RegistryState { need, result })
+}
+
+fn check_addable(editor: &str, verified: &VerifiedSdk, locked: Option<&str>) -> Result<(), String> {
+    let sdk = &verified.requirements;
+    // The policy is either confirmed by the docs and Unity, or the labelled tested fallback.
+    let policy = verified.editor.as_ref().ok_or("The recommended Unity version is unknown.")?;
+    if editor != policy.version {
+        return Err(format!("The SDK setup needs exactly Unity {}. This project uses {editor}, and Hub does not change it.", policy.version));
+    }
+    if let Some(minimum) = &sdk.unity_version {
+        let full = if minimum.split('.').count() == 2 { format!("{minimum}.0f0") } else { minimum.clone() };
+        if !unity_version(editor).zip(unity_version(&full)).is_some_and(|(have, need)| have >= need) {
+            return Err(format!("It requires Unity {minimum} or newer."));
+        }
+    }
+    if locked.is_some_and(|locked| newer_package(locked, &sdk.version)) {
+        return Err("The package lock names a newer SDK, and Hub does not downgrade it.".into());
+    }
+    let declared = |name: &str| sdk.dependencies.get(name).map_or("", String::as_str);
+    if !numeric_version(declared("com.unity.visualscripting")).is_some_and(|v| v.pre.is_empty()) {
+        return Err("It does not declare an exact Visual Scripting version.".into());
+    }
+    creation_sdk::select_tools(editor, declared(URP), declared(INPUT_SYSTEM)).map(|_| ())
+}
+
+/// A first SDK addition uses Create's URP and Input choices. An installed official SDK keeps its
+/// declared versions, except that a missing or known-broken Input gets the tested floor on the
+/// tested Editor. Cold and cached metadata both come through here.
+fn setup_requirements(manifest: &Value, editor: &str, sdk: &Requirements) -> Requirements {
+    let mut adapted = sdk.clone();
+    let first_install = manifest["dependencies"].get(PACKAGE_NAME).is_none();
+    if !first_install {
+        if editor == logic::EDITOR_VERSION
+            && matches!(manifest["dependencies"][INPUT_SYSTEM].as_str(), None | Some("1.12.0"))
+        {
+            if let Some(input) = adapted.dependencies.get_mut(INPUT_SYSTEM) {
+                if !newer_package(input, logic::INPUT_SYSTEM_VERSION) {
+                    *input = logic::INPUT_SYSTEM_VERSION.into();
+                }
+            }
+        }
+        return adapted;
+    }
+    let declared = |name: &str| sdk.dependencies.get(name).map_or("", String::as_str);
+    match creation_sdk::select_tools(editor, declared(URP), declared(INPUT_SYSTEM)) {
+        Ok((urp, input, _)) => {
+            adapted.dependencies.insert(URP.into(), urp);
+            adapted.dependencies.insert(INPUT_SYSTEM.into(), input);
+        }
+        Err(_) => {
+            adapted.dependencies.remove(URP);
+            adapted.dependencies.remove(INPUT_SYSTEM);
+        }
+    }
+    adapted
+}
+
+#[cfg(test)]
+mod registry_tests {
+    //! Included by repair.rs; no test here uses the network.
+    use super::*;
+
+    pub(super) fn sdk(version: &str) -> VerifiedSdk {
+        let requirements = crate::sdk_requirements::parse(&serde_json::to_vec(&json!({
+            "name":PACKAGE_NAME, "version":version, "unity":"6000.3", "unityRelease":"21f1",
+            "dependencies":{"com.unity.visualscripting":"1.9.1", URP:"17.4.0", INPUT_SYSTEM:"1.4.4", "com.example.future":"1.0.0"}
+        })).unwrap()).unwrap();
+        let mut registry_scopes: Vec<_> = REGISTRY_SCOPES.iter().map(|s| s.to_string()).collect();
+        registry_scopes.push("com.example.future".into());
+        let editor = crate::editor_policy::EditorPolicy {
+            notice: None,
+            ..crate::editor_policy::tested("")
+        };
+        let packages = ["com.example.future".to_owned()].into();
+        VerifiedSdk { requirements, registry_scopes, packages, editor: Some(editor) }
+    }
+
+    fn project(dependencies: Value) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        for folder in ["Assets", "Packages", "ProjectSettings"] {
+            fs::create_dir(root.path().join(folder)).unwrap();
+        }
+        fs::write(root.path().join("ProjectSettings/ProjectVersion.txt"),
+            format!("m_EditorVersion: {}\n", logic::EDITOR_VERSION)).unwrap();
+        fs::write(root.path().join("ProjectSettings/GraphicsSettings.asset"),
+            "m_CustomRenderPipeline: {fileID: 11400000, guid: 11111111111111111111111111111111, type: 2}\n").unwrap();
+        fs::write(root.path().join("Packages/manifest.json"),
+            json!({"dependencies":dependencies}).to_string()).unwrap();
+        root
+    }
+
+    #[test]
+    fn first_sdk_addition_discloses_the_urp_trial() {
+        for current in [None, Some(logic::URP_VERSION)] {
+            let mut dependencies = json!({"com.unity.visualscripting":"1.9.1"});
+            if let Some(version) = current {
+                dependencies[URP] = json!(version);
+            }
+            let root = project(dependencies);
+            let lookup = |_: Option<&str>| -> Result<VerifiedSdk, String> { Ok(sdk("4.0.48")) };
+            let inspection = inspect_with(root.path(), Some(&lookup)).unwrap();
+            assert!(inspection.can_repair && inspection.partial_repair && !inspection.can_validate, "{:?}", inspection.findings);
+            let urp = inspection.findings.iter().find(|f| f.title == "URP package").unwrap();
+            for part in ["SDK 4.0.48 declares URP 17.4.0", logic::URP_VERSION, logic::EDITOR_VERSION,
+                "unvalidated trial", "does not run Unity"] {
+                assert!(urp.detail.contains(part), "{part}: {}", urp.detail);
+            }
+            assert!(!urp.detail.contains("verified"));
+            let change = inspection.proposed_changes.iter().find(|c| c.contains(URP));
+            assert_eq!(change.is_some(), current.is_none());
+            if let Some(change) = change {
+                assert!(change.contains("unvalidated trial") && change.contains("17.4.0"), "{change}");
+                assert!(!change.contains("verified"));
+            }
+            let request = ExistingRequest {
+                project_path: inspection.project_path, fingerprint: inspection.fingerprint,
+                repair: true, approved: true,
+            };
+            let result = run_with(request, Some(&lookup), |_| {}).unwrap();
+            assert!(result.success && !result.validated, "{}", result.message);
+            let written: Value = serde_json::from_slice(
+                &fs::read(root.path().join("Packages/manifest.json")).unwrap()).unwrap();
+            assert_eq!(written["dependencies"][URP], logic::URP_VERSION);
+        }
+    }
+
+    #[test]
+    fn first_sdk_addition_never_claims_a_trial_for_other_urp_choices() {
+        for (current, status) in [
+            ("17.4.0", "check"),
+            ("17.5.0", "check"),
+            ("17.2.0", "blocked"),
+            ("file:../authored-urp", "blocked"),
+        ] {
+            let root = project(json!({URP:current, "com.unity.visualscripting":"1.9.1"}));
+            let lookup = |_: Option<&str>| -> Result<VerifiedSdk, String> { Ok(sdk("4.0.48")) };
+            let inspection = inspect_with(root.path(), Some(&lookup)).unwrap();
+            assert_eq!(inspection.manifest["dependencies"][URP], current);
+            assert_eq!(inspection.can_repair, status == "check", "{:?}", inspection.findings);
+            let urp: Vec<_> = inspection.findings.iter().filter(|f| f.title == "URP package").collect();
+            assert!(urp.iter().any(|f| f.status == status), "{urp:?}");
+            assert!(!urp.iter().any(|f| f.detail.contains("trial") || f.detail.contains("verified")), "{urp:?}");
+            assert!(!inspection.proposed_changes.iter().any(|c| c.contains(URP)));
+        }
+    }
+
+    #[test]
+    fn cold_and_cached_installed_sdk_treat_urp_alike() {
+        for current in [None, Some("17.2.0"), Some("17.3.0"), Some("17.5.0")] {
+            let mut dependencies = json!({PACKAGE_NAME:"4.0.49", "com.unity.visualscripting":"1.9.1"});
+            if let Some(version) = current {
+                dependencies[URP] = json!(version);
+            }
+            let cold = project(dependencies.clone());
+            let exact = |version: Option<&str>| -> Result<VerifiedSdk, String> {
+                assert_eq!(version, Some("4.0.49"));
+                Ok(sdk("4.0.49"))
+            };
+            let cached = project(dependencies.clone());
+            let folder = cached.path().join("Library/PackageCache/com.sidequest.creator-sdk@4.0.49");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("package.json"), json!({
+                "name":PACKAGE_NAME, "version":"4.0.49", "unity":"6000.3", "unityRelease":"21f1",
+                "dependencies":sdk("4.0.49").requirements.dependencies
+            }).to_string()).unwrap();
+            let forbidden = |_: Option<&str>| -> Result<VerifiedSdk, String> { panic!("cached metadata needs no lookup") };
+
+            let cold = inspect_with(cold.path(), Some(&exact)).unwrap();
+            let cached = inspect_with(cached.path(), Some(&forbidden)).unwrap();
+            let urp = |inspection: &Inspection| -> Vec<(String, String)> {
+                inspection.findings.iter().filter(|f| f.title == "URP package")
+                    .map(|f| (f.status.clone(), f.detail.clone())).collect()
+            };
+            assert_eq!(urp(&cold), urp(&cached));
+            for inspection in [&cold, &cached] {
+                assert_eq!(inspection.manifest["dependencies"].get(URP), dependencies.get(URP));
+                assert!(!inspection.proposed_changes.iter().any(|c| c.contains(URP)));
+            }
+        }
+    }
+
+    fn sdk_with_input(version: &str, input: &str) -> VerifiedSdk {
+        let mut verified = sdk(version);
+        verified.requirements.dependencies.insert(INPUT_SYSTEM.into(), input.into());
+        verified
+    }
+
+    fn installed_project(input: Option<&str>) -> tempfile::TempDir {
+        let mut dependencies = json!({PACKAGE_NAME:"4.0.49", URP:logic::URP_VERSION, "com.unity.visualscripting":"1.9.1"});
+        if let Some(version) = input {
+            dependencies[INPUT_SYSTEM] = json!(version);
+        }
+        project(dependencies)
+    }
+
+    fn write_sdk_metadata(folder: &Path, input: &str) {
+        fs::create_dir_all(folder).unwrap();
+        fs::write(folder.join("package.json"), json!({
+            "name":PACKAGE_NAME, "version":"4.0.49", "unity":"6000.3", "unityRelease":"21f1",
+            "dependencies":sdk_with_input("4.0.49", input).requirements.dependencies
+        }).to_string()).unwrap();
+    }
+
+    /// The same project and SDK requirements, first with a cold cache and then a filled one.
+    fn inspect_cold_and_cached(current: Option<&str>, declared: &str, editor: &str) -> [Inspection; 2] {
+        let roots = [installed_project(current), installed_project(current)];
+        for root in &roots {
+            fs::write(root.path().join("ProjectSettings/ProjectVersion.txt"),
+                format!("m_EditorVersion: {editor}\n")).unwrap();
+        }
+        write_sdk_metadata(&roots[1].path().join("Library/PackageCache/com.sidequest.creator-sdk@4.0.49"), declared);
+        let exact = |version: Option<&str>| -> Result<VerifiedSdk, String> {
+            assert_eq!(version, Some("4.0.49"));
+            Ok(sdk_with_input("4.0.49", declared))
+        };
+        let forbidden = |_: Option<&str>| -> Result<VerifiedSdk, String> { panic!("cached metadata needs no lookup") };
+        [
+            inspect_with(roots[0].path(), Some(&exact)).unwrap(),
+            inspect_with(roots[1].path(), Some(&forbidden)).unwrap(),
+        ]
+    }
+
+    #[test]
+    fn cold_and_cached_installed_sdk_choose_the_same_input() {
+        let tested = logic::INPUT_SYSTEM_VERSION;
+        for (current, declared, expected) in [
+            (None, "1.4.4", tested),
+            (Some("1.12.0"), "1.4.4", tested),
+            (None, "1.99.0", "1.99.0"),
+            (Some("1.12.0"), "1.99.0", "1.99.0"),
+            (Some("1.11.0"), "1.4.4", "1.11.0"),
+            (Some("1.98.0"), "1.4.4", "1.98.0"),
+        ] {
+            let pair = inspect_cold_and_cached(current, declared, logic::EDITOR_VERSION);
+            assert_eq!(pair[0].manifest["dependencies"][INPUT_SYSTEM], pair[1].manifest["dependencies"][INPUT_SYSTEM]);
+            for inspection in pair {
+                assert_eq!(inspection.manifest["dependencies"][INPUT_SYSTEM], expected,
+                    "current {current:?}, declared {declared}");
+                let change = inspection.proposed_changes.iter().find(|c| c.contains(INPUT_SYSTEM));
+                assert_eq!(change.is_some(), current != Some(expected));
+                if expected == tested {
+                    let change = change.unwrap();
+                    assert!(change.contains("Hub's setup version") && change.contains("SDK declares 1.4.4"), "{change}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn installed_input_floor_is_limited_to_the_tested_editor_and_official_sdk() {
+        for inspection in inspect_cold_and_cached(None, "1.4.4", "6000.3.27f1") {
+            assert_eq!(inspection.manifest["dependencies"][INPUT_SYSTEM], "1.4.4");
+        }
+        let forbidden = |_: Option<&str>| -> Result<VerifiedSdk, String> { panic!("custom SDK needs no lookup") };
+        for (current, expected) in [(None, "1.4.4"), (Some("1.12.0"), "1.12.0")] {
+            let root = installed_project(current);
+            write_sdk_metadata(&root.path().join("Packages/com.sidequest.creator-sdk"), "1.4.4");
+            let inspection = inspect_with(root.path(), Some(&forbidden)).unwrap();
+            assert!(inspection.sdk_embedded);
+            assert_eq!(inspection.manifest["dependencies"][INPUT_SYSTEM], expected);
+        }
+    }
+
+    #[test]
+    fn first_sdk_addition_names_input_as_hubs_choice() {
+        for (current, status) in [
+            (None, "repair"),
+            (Some("1.12.0"), "repair"),
+            (Some(logic::INPUT_SYSTEM_VERSION), "check"),
+            (Some("1.11.0"), "blocked"),
+        ] {
+            let mut dependencies = json!({"com.unity.visualscripting":"1.9.1"});
+            if let Some(version) = current {
+                dependencies[INPUT_SYSTEM] = json!(version);
+            }
+            let root = project(dependencies);
+            let lookup = |_: Option<&str>| -> Result<VerifiedSdk, String> { Ok(sdk("4.0.48")) };
+            let inspection = inspect_with(root.path(), Some(&lookup)).unwrap();
+            let input = inspection.findings.iter().find(|f| f.title == "Input System").unwrap();
+            assert_eq!(input.status, status);
+            assert!(input.detail.contains("SDK declares Input System 1.4.4"), "{}", input.detail);
+            assert!(!input.detail.contains("verified"), "{}", input.detail);
+            let change = inspection.proposed_changes.iter().find(|c| c.contains(INPUT_SYSTEM));
+            assert_eq!(change.is_some(), status == "repair");
+            assert!(change.map_or(true, |c| c.contains("Hub's setup version") && !c.contains("verified")));
+        }
+    }
+
+    #[test]
+    fn missing_sdk_adds_only_the_verified_latest() {
+        let root = project(json!({"com.unity.visualscripting":"1.9.12"}));
+        let lookup = |version: Option<&str>| -> Result<VerifiedSdk, String> {
+            assert_eq!(version, None);
+            Ok(sdk("4.0.48"))
+        };
+        let online = inspect_with(root.path(), Some(&lookup)).unwrap();
+        assert!(online.can_repair && online.partial_repair && !online.can_validate);
+        assert!(online.proposed_changes.iter().any(|c| c.contains("Add com.sidequest.creator-sdk 4.0.48")));
+        let dependencies = &online.manifest["dependencies"];
+        assert_eq!(dependencies[PACKAGE_NAME], "4.0.48");
+        assert_eq!(dependencies[URP], logic::URP_VERSION);
+        assert_eq!(dependencies["com.unity.visualscripting"], "1.9.12");
+        assert!(online.manifest["scopedRegistries"][0]["scopes"].as_array().unwrap().contains(&json!("com.example.future")));
+
+        let failed = |_: Option<&str>| -> Result<VerifiedSdk, String> { Err("offline.".into()) };
+        for inspection in [inspect(root.path()).unwrap(), inspect_with(root.path(), Some(&failed)).unwrap()] {
+            assert!(inspection.manifest["dependencies"].get(PACKAGE_NAME).is_none());
+        }
+    }
+
+    #[test]
+    fn a_new_latest_after_review_refuses_before_writes() {
+        let root = project(json!({}));
+        let before = fs::read(root.path().join("Packages/manifest.json")).unwrap();
+        let reviewed = |_: Option<&str>| -> Result<VerifiedSdk, String> { Ok(sdk("4.0.48")) };
+        let changed = |_: Option<&str>| -> Result<VerifiedSdk, String> { Ok(sdk("5.0.0")) };
+        let inspection = inspect_with(root.path(), Some(&reviewed)).unwrap();
+        let request = ExistingRequest {
+            project_path: inspection.project_path, fingerprint: inspection.fingerprint,
+            repair: true, approved: true,
+        };
+        let error = run_with(request, Some(&changed), |_| {}).unwrap_err();
+        assert!(error.contains("changed since inspection"));
+        assert_eq!(fs::read(root.path().join("Packages/manifest.json")).unwrap(), before);
+        assert!(!root.path().join(".creator-project-setup").exists());
+    }
+
+    #[test]
+    fn custom_or_ambiguous_sources_never_reach_the_registry() {
+        let forbidden = |_: Option<&str>| -> Result<VerifiedSdk, String> { panic!("no lookup") };
+        let referenced = project(json!({"com.example.tools":"file:../CreatorSDK"}));
+        let locked = project(json!({}));
+        fs::write(locked.path().join("Packages/packages-lock.json"),
+            json!({"dependencies":{PACKAGE_NAME:{"version":"https://example.com/x.git","source":"git"}}}).to_string()).unwrap();
+        let embedded = project(json!({}));
+        fs::create_dir(embedded.path().join("Packages/renamed")).unwrap();
+        fs::write(embedded.path().join("Packages/renamed/package.json"),
+            json!({"name":PACKAGE_NAME,"version":"4.0.1"}).to_string()).unwrap();
+        for root in [referenced, locked, embedded] {
+            let inspection = inspect_with(root.path(), Some(&forbidden)).unwrap();
+            assert!(!inspection.can_repair);
+        }
+    }
+
+    #[test]
+    fn cache_miss_uses_exact_and_a_later_cache_change_is_refused() {
+        let root = project(json!({PACKAGE_NAME:"4.0.49"}));
+        let lookup = |version: Option<&str>| -> Result<VerifiedSdk, String> {
+            assert_eq!(version, Some("4.0.49"));
+            Ok(sdk("4.0.49"))
+        };
+        let inspection = inspect_with(root.path(), Some(&lookup)).unwrap();
+        assert_eq!(inspection.manifest["dependencies"][PACKAGE_NAME], "4.0.49");
+        let canonical = fs::canonicalize(root.path()).unwrap();
+        review_unchanged(&canonical, &inspection).unwrap();
+        let cache = root.path().join("Library/PackageCache/com.sidequest.creator-sdk@4.0.49");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("package.json"), json!({"name":PACKAGE_NAME,"version":"4.0.49"}).to_string()).unwrap();
+        assert!(review_unchanged(&canonical, &inspection).unwrap_err().contains("cache changed"));
+    }
+
+    #[test]
+    fn foreign_child_scope_conflicts_in_either_order() {
+        let official = json!({"name":"g","url":logic::REGISTRY_URL,"scopes":REGISTRY_SCOPES});
+        let foreign = json!({"name":"x","url":"https://example.com","scopes":["com.sidequest.creator-sdk.ui-kit"]});
+        for registries in [json!([official, foreign]), json!([foreign, official])] {
+            let mut manifest = json!({"dependencies":{},"scopedRegistries":registries});
+            let before = manifest.clone();
+            let (mut changes, mut findings) = (Vec::new(), Vec::new());
+            repair_registries(&mut manifest, &mut changes, &mut findings, None, None).unwrap();
+            assert!(findings.iter().any(|f| f.status == "blocked" && f.detail.contains("ui-kit")));
+            assert_eq!(manifest, before);
+        }
+    }
+}
+
 fn installed_requirements(
     root: &Path,
     manifest: &Value,
@@ -469,10 +1053,20 @@ fn installed_requirements(
     }
 }
 
+#[cfg(test)]
 fn partial_package_plan(
     manifest: &Value,
     editor_version: &str,
     metadata: Result<Option<crate::sdk_requirements::Requirements>, String>,
+) -> Result<PartialPlan, String> {
+    partial_package_plan_with(manifest, editor_version, metadata, &RegistryState::default())
+}
+
+fn partial_package_plan_with(
+    manifest: &Value,
+    editor_version: &str,
+    metadata: Result<Option<Requirements>, String>,
+    registry: &RegistryState,
 ) -> Result<PartialPlan, String> {
     let mut plan = PartialPlan {
         manifest: manifest.clone(),
@@ -492,12 +1086,58 @@ fn partial_package_plan(
             None
         }
     };
-    plan.metadata = serde_json::to_value(&requirements).map_err(|e| e.to_string())?;
+    let mut pinned = None;
+    match (&registry.need, &registry.result) {
+        (RegistryNeed::Blocked(reason), _) => {
+            plan.findings.push(finding("blocked", "Creator SDK source", reason.clone()));
+        }
+        (_, Some(Err(error))) => plan.findings.push(finding("check", "Official SDK lookup", format!("The SDK could not be verified: {error} No other SDK version was chosen. Check your connection and inspect again."))),
+        (RegistryNeed::Latest { locked }, Some(Ok(sdk))) => {
+            match check_addable(editor_version, sdk, locked.as_deref()) {
+                Ok(()) => pinned = Some(sdk),
+                Err(reason) => plan.findings.push(finding("check", "Official SDK lookup", format!("Latest SDK {} was not added. {reason}", sdk.requirements.version))),
+            }
+        }
+        (RegistryNeed::Exact(_), Some(Ok(sdk))) => pinned = Some(sdk),
+        _ => {}
+    }
+    let adding = pinned.filter(|_| matches!(registry.need, RegistryNeed::Latest { .. }));
+    if let Some(notice) = adding
+        .and_then(|sdk| sdk.editor.as_ref())
+        .and_then(|editor| editor.notice.as_ref())
+    {
+        plan.findings.push(finding("check", "Unity recommendation", notice.clone()));
+    }
+    if adding.is_some()
+        && manifest["dependencies"].get("com.unity.render-pipelines.high-definition").is_some()
+    {
+        plan.findings.push(finding("blocked", "Render pipeline", "This project uses the High Definition Render Pipeline. Hub will not add URP or convert it."));
+    }
+    plan.metadata = match pinned {
+        Some(sdk) => serde_json::to_value(sdk),
+        None => serde_json::to_value(&requirements),
+    }
+    .map_err(|e| e.to_string())?;
+    // Keep what the SDK declares separate from what Hub chooses.
+    let declared_sdk = match pinned {
+        Some(sdk) => Some(sdk.requirements.clone()),
+        None => requirements,
+    };
+    let requirements = if pinned.is_some() || registry.need == RegistryNeed::Cached {
+        declared_sdk.as_ref().map(|sdk| setup_requirements(manifest, editor_version, sdk))
+    } else {
+        declared_sdk.clone()
+    };
+    let basis = if pinned.is_some() {
+        "verified SDK setup requirements"
+    } else {
+        "installed SDK metadata"
+    };
     if let Some(required_editor) = requirements
         .as_ref()
         .and_then(|value| value.unity_version.as_ref())
     {
-        plan.findings.push(finding("check", "SDK Unity requirement", format!("Installed SDK metadata names Unity {required_editor}. Keep project Editor {editor_version}; runtime compatibility is not validated by this metadata repair.")));
+        plan.findings.push(finding("check", "SDK Unity requirement", format!("SDK metadata names Unity {required_editor}. Keep project Editor {editor_version}; runtime compatibility is not validated by this metadata repair.")));
     }
     let (tested_sdk, _) = logic::existing_package_versions(manifest);
     let dependencies = plan
@@ -522,9 +1162,16 @@ fn partial_package_plan(
             plan.findings.push(unqualified_version("Creator SDK", format!("Keep installed SDK {actual}. This combination has not been runtime validated; only supported metadata repairs are offered.")));
         }
         None if !dependencies.contains_key("com.sidequest.creator-sdk") => {
-            plan.skipped_checks
-                .push("Adding Creator SDK: no reviewed installed SDK version".into());
-            plan.findings.push(finding("check", "Creator SDK", "No SDK version is selected. Install the desired SDK in Unity Package Manager; this partial repair will not select a static version."));
+            if let Some(sdk) = adding {
+                let version = &sdk.requirements.version;
+                dependencies.insert(PACKAGE_NAME.into(), json!(version));
+                plan.changes.push(format!("Add {PACKAGE_NAME} {version} (latest stable, verified in the official registry)."));
+                plan.findings.push(finding("repair", "Creator SDK", format!("Missing. SDK {version} can be added. Open the project in Unity afterwards to check that it compiles.")));
+            } else {
+                plan.skipped_checks
+                    .push("Adding Creator SDK: no reviewed installed SDK version".into());
+                plan.findings.push(finding("check", "Creator SDK", "No SDK version is selected. Install the desired SDK in Unity Package Manager; this partial repair will not select a static version."));
+            }
         }
         _ => plan.findings.push(finding(
             "blocked",
@@ -559,6 +1206,60 @@ fn partial_package_plan(
             continue;
         };
         let current = current.and_then(Value::as_str);
+        // On a first addition `required` is Hub's choice, which can differ from the SDK's.
+        let differing_urp = adding.filter(|_| name == URP).and_then(|sdk| {
+            let declared = sdk.requirements.dependencies.get(URP)?;
+            (declared != required).then_some((&sdk.requirements.version, declared))
+        });
+        if let Some((sdk_version, declared)) = differing_urp {
+            let declares = format!("SDK {sdk_version} declares URP {declared}.");
+            let trial = format!("with Unity {editor_version} as an unvalidated trial. This repair does not run Unity.");
+            match current.and_then(numeric_version) {
+                None => {
+                    dependencies.insert(name.into(), json!(required));
+                    plan.changes.push(format!("Add {name} {required} as an unvalidated trial. {declares}"));
+                    plan.findings.push(finding("repair", title, format!("{declares} Hub will add {required} {trial}")));
+                }
+                Some(actual) if actual.cmp_precedence(&required_version).is_lt() => {
+                    plan.findings.push(finding("blocked", title, format!("{declares} This project has the older {actual}, so Hub will not add the SDK. Review URP in Unity; it was not replaced.")));
+                }
+                Some(actual) if actual.cmp_precedence(&required_version).is_eq() => {
+                    plan.findings.push(finding("check", title, format!("{declares} Hub will keep this project's {actual} {trial}")));
+                }
+                Some(actual) => {
+                    plan.findings.push(finding("check", title, format!("{declares} Hub will keep this project's {actual}. It has not checked this combination in Unity.")));
+                }
+            }
+            continue;
+        }
+        let differing_input = declared_sdk
+            .as_ref()
+            .filter(|_| name == INPUT_SYSTEM)
+            .and_then(|sdk| sdk.dependencies.get(INPUT_SYSTEM))
+            .filter(|declared| *declared != required);
+        if let Some(declared) = differing_input {
+            let declares = format!("The SDK declares Input System {declared}.");
+            let known_broken = current == Some("1.12.0");
+            match current.and_then(numeric_version) {
+                None => {
+                    dependencies.insert(name.into(), json!(required));
+                    plan.changes.push(format!("Add {name} {required}, Hub's setup version. The SDK declares {declared}."));
+                    plan.findings.push(finding("repair", title, format!("{declares} Hub will add its setup version, {required}. This repair does not run Unity.")));
+                }
+                Some(actual) if known_broken && actual.cmp_precedence(&required_version).is_lt() => {
+                    dependencies.insert(name.into(), json!(required));
+                    plan.changes.push(format!("Upgrade {name} {actual} to {required}, Hub's setup version. The SDK declares {declared}."));
+                    plan.findings.push(finding("repair", title, format!("{declares} {actual} failed to compile in Hub's tested setup, so Hub will use {required}. This repair does not run Unity.")));
+                }
+                Some(actual) if actual.cmp_precedence(&required_version).is_lt() => {
+                    plan.findings.push(finding("blocked", title, format!("{declares} Hub's setup uses {required}, but this project has the older {actual}. Review it in Unity; it was not replaced.")));
+                }
+                Some(actual) => {
+                    plan.findings.push(finding("check", title, format!("{declares} Hub will keep this project's {actual}. This repair does not run Unity.")));
+                }
+            }
+            continue;
+        }
         if let Some(version) = current.filter(|version| {
             name == "com.unity.render-pipelines.universal"
                 && crate::creation_sdk::is_creation_urp_trial(editor_version, required, version)
@@ -568,18 +1269,34 @@ fn partial_package_plan(
             )));
             continue;
         }
+        // Later release lines may use a later URP. This tested line may not.
+        if name == URP
+            && crate::editor_policy::same_stream(editor_version, logic::EDITOR_VERSION)
+            && newer_package(required, logic::URP_VERSION)
+        {
+            plan.findings.push(finding("check", title, format!("The SDK declares URP {required}, but Hub has not verified it with Unity {editor_version}. URP was not changed.")));
+            continue;
+        }
         match current.and_then(numeric_version) {
             None => {
                 dependencies.insert(name.into(), json!(required));
-                plan.changes.push(format!("Add {name} {required} from installed SDK metadata."));
-                plan.findings.push(finding("repair", title, "Missing dependency declared by the installed SDK."));
+                plan.changes.push(format!("Add {name} {required} from {basis}."));
+                plan.findings.push(finding("repair", title, "Missing dependency required by the SDK."));
+            }
+            // A first install never upgrades authored packages, except the known broken Input build.
+            Some(actual)
+                if adding.is_some()
+                    && actual.cmp_precedence(&required_version).is_lt()
+                    && !(name == INPUT_SYSTEM && current == Some("1.12.0")) =>
+            {
+                plan.findings.push(finding("blocked", title, format!("Installed {actual} is older than the {required} needed to add the SDK. Review it in Unity; it was not replaced.")));
             }
             Some(actual) if actual.cmp_precedence(&required_version).is_lt() => {
                 dependencies.insert(name.into(), json!(required));
-                plan.changes.push(format!("Upgrade {name} {actual} to {required} from installed SDK metadata."));
-                plan.findings.push(finding("repair", title, "Upgrade to the installed SDK's exact dependency requirement."));
+                plan.changes.push(format!("Upgrade {name} {actual} to {required} from {basis}."));
+                plan.findings.push(finding("repair", title, "Upgrade to the SDK's exact dependency requirement."));
             }
-            Some(actual) => plan.findings.push(finding("check", title, format!("Keep {actual}; installed SDK requirement is {required}. No downgrade or runtime-validation claim."))),
+            Some(actual) => plan.findings.push(finding("check", title, format!("Keep {actual}; {basis}: {required}. No downgrade or runtime-validation claim."))),
         }
     }
     if editor_version == logic::EDITOR_VERSION {
@@ -627,7 +1344,14 @@ fn partial_package_plan(
         &mut plan.changes,
         &mut plan.findings,
         requirements.as_ref(),
+        pinned,
     )?;
+    if adding.is_none() && manifest["dependencies"].get(PACKAGE_NAME).is_none() {
+        // Without a verified SDK to add, partial setup changes would have no reviewed basis.
+        plan.manifest = manifest.clone();
+        plan.changes.clear();
+        plan.findings.retain(|finding| finding.status != "repair");
+    }
     Ok(plan)
 }
 
@@ -715,7 +1439,17 @@ fn embedded_sdk(root: &Path) -> Result<Option<EmbeddedSdk>, String> {
     Ok(locked.then_some(EmbeddedSdk::Renamed))
 }
 
+/// Offline inspection. It never proposes adding an SDK.
 pub fn inspect(path: &Path) -> Result<Inspection, String> {
+    inspect_with(path, None)
+}
+
+/// Production inspection. May contact the official registry; call off the UI thread.
+pub fn inspect_current(path: &Path) -> Result<Inspection, String> {
+    inspect_with(path, Some(&creation_sdk::verified_sdk))
+}
+
+fn inspect_with(path: &Path, lookup: Option<SdkLookup>) -> Result<Inspection, String> {
     let root = fs::canonicalize(path).map_err(|_| "Choose an existing Unity project folder.")?;
     if !checked_path(&root, "Assets")?.is_dir() {
         return Err("This folder has no Unity Assets directory.".into());
@@ -740,19 +1474,38 @@ pub fn inspect(path: &Path) -> Result<Inspection, String> {
         || findings
             .iter()
             .any(|finding| finding.qualification_required);
+    let registry = if partial_repair {
+        resolve_registry(&root, &manifest, &manifest_bytes, embedded, lookup)?
+    } else {
+        RegistryState::default()
+    };
     let partial_plan = if partial_repair {
-        Some(partial_package_plan(
+        Some(partial_package_plan_with(
             &manifest,
             &version,
             installed_requirements(&root, &manifest, None, embedded),
+            &registry,
         )?)
     } else {
         None
     };
     let skipped_checks = if let Some(plan) = &partial_plan {
+        let safeguards: Vec<_> = findings
+            .iter()
+            .filter(|f| f.status == "blocked" && f.title != "Built-in module")
+            .cloned()
+            .collect();
         updated = plan.manifest.clone();
         changes = plan.changes.clone();
         findings = plan.findings.clone();
+        if manifest["dependencies"].get(PACKAGE_NAME).is_none() {
+            // First installs keep the full plan's refusals, even when the lookup failed.
+            for safeguard in safeguards {
+                if !findings.iter().any(|f| f.status == "blocked" && f.title == safeguard.title) {
+                    findings.push(safeguard);
+                }
+            }
+        }
         plan.skipped_checks.clone()
     } else {
         Vec::new()
@@ -862,12 +1615,14 @@ pub fn inspect(path: &Path) -> Result<Inspection, String> {
             },
         ));
     }
+    // A metadata-only first install cannot rely on Unity to reject a non-URP project later.
+    let pipeline_status = if partial_repair && !sdk_added { "check" } else { "blocked" };
     match read(&root, "ProjectSettings/GraphicsSettings.asset")? {
-        None => findings.push(finding(if partial_repair { "check" } else { "blocked" }, "Render pipeline", "GraphicsSettings.asset is missing. Automatic pipeline reconstruction is outside this preview.")),
+        None => findings.push(finding(pipeline_status, "Render pipeline", "GraphicsSettings.asset is missing. Automatic pipeline reconstruction is outside this preview.")),
         Some(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
             if text.lines().any(|line| line.trim() == "m_CustomRenderPipeline: {fileID: 0}") {
-                findings.push(finding(if partial_repair { "check" } else { "blocked" }, "Render pipeline", "No default render pipeline is assigned. Select a URP asset in Unity; this tool will not convert your materials."));
+                findings.push(finding(pipeline_status, "Render pipeline", "No default render pipeline is assigned. Select a URP asset in Unity; this tool will not convert your materials."));
             } else { findings.push(finding("check", "Render pipeline", if partial_repair { "Render pipeline validation is skipped; existing assets are preserved." } else { "Unity validation will check that the assigned pipeline is URP." })); }
         }
     }
@@ -897,6 +1652,7 @@ pub fn inspect(path: &Path) -> Result<Inspection, String> {
         manifest_before: manifest_bytes,
         manifest_changed,
         configure_vs,
+        registry,
     })
 }
 
@@ -1052,10 +1808,15 @@ fn review_unchanged_with_manifest(
             ),
         };
         let manifest: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        let plan = partial_package_plan(
+        // Recheck local evidence against the pinned result; never use the network here.
+        if registry_need(root, &manifest, held_manifest, embedded)? != inspection.registry.need {
+            return Err("The project's SDK source or package cache changed after review. Inspect again; later edits were kept.".into());
+        }
+        let plan = partial_package_plan_with(
             &manifest,
             &inspection.editor_version,
             installed_requirements(root, &manifest, held_manifest, embedded),
+            &inspection.registry,
         )?;
         partial_fingerprint(root, &plan)?
     } else {
@@ -1229,14 +1990,30 @@ fn acquire_operation_lock(path: &Path) -> Result<OperationLock, String> {
     Ok(OperationLock(path.to_owned()))
 }
 
+/// Offline counterpart of `run_current`.
 pub fn run(
     request: ExistingRequest,
+    progress: impl Fn(SetupProgress),
+) -> Result<ExistingResult, String> {
+    run_with(request, None, progress)
+}
+
+pub fn run_current(
+    request: ExistingRequest,
+    progress: impl Fn(SetupProgress),
+) -> Result<ExistingResult, String> {
+    run_with(request, Some(&creation_sdk::verified_sdk), progress)
+}
+
+fn run_with(
+    request: ExistingRequest,
+    lookup: Option<SdkLookup>,
     progress: impl Fn(SetupProgress),
 ) -> Result<ExistingResult, String> {
     if !request.approved {
         return Err("Review and approve the backup and operation first.".into());
     }
-    let inspection = inspect(Path::new(&request.project_path))?;
+    let inspection = inspect_with(Path::new(&request.project_path), lookup)?;
     if inspection.fingerprint != request.fingerprint {
         return Err(
             "Project configuration changed since inspection. Inspect again before continuing."
@@ -1561,8 +2338,14 @@ mod tests {
                 .unwrap()
                 .remove(missing);
             let (updated, changes, findings) = package_plan(&source).unwrap();
-            assert_eq!(updated, complete);
-            assert_eq!(changes.len(), 1);
+            if missing == PACKAGE_NAME {
+                assert_eq!(updated, source, "A compiled-in SDK must never be selected");
+                assert!(changes.is_empty());
+                assert!(findings.iter().any(|f| f.title == "Creator SDK" && f.qualification_required));
+            } else {
+                assert_eq!(updated, complete);
+                assert_eq!(changes.len(), 1);
+            }
             assert!(
                 !findings.iter().any(|f| f.status == "blocked"),
                 "{findings:?}"
@@ -1900,21 +2683,33 @@ mod tests {
     #[test]
     fn partial_repair_urp_exception_requires_the_exact_creation_combination() {
         let urp = "com.unity.render-pipelines.universal";
-        for (editor, current, declared) in [
-            ("6000.3.27f1", "17.3.0", "17.4.0"),
-            ("6000.3.21f1", "17.3.0", "17.5.0"),
-            ("6000.3.21f1", "17.2.0", "17.4.0"),
+        // Near misses do not get the exception's wording, and local metadata cannot raise URP
+        // on the tested line. A later release line still follows the SDK's declared version.
+        for (editor, current, declared, expected) in [
+            ("6000.3.27f1", "17.3.0", "17.4.0", "17.3.0"),
+            ("6000.3.21f1", "17.3.0", "17.5.0", "17.3.0"),
+            ("6000.3.21f1", "17.2.0", "17.4.0", "17.2.0"),
+            ("6000.4.1f1", "17.3.0", "17.4.0", "17.4.0"),
         ] {
             let mut source = manifest();
             source["dependencies"]["com.sidequest.creator-sdk"] = json!("4.0.25");
             source["dependencies"][urp] = json!(current);
             let sdk = crate::sdk_requirements::Requirements {
+                unresolved_dependencies: Vec::new(),
                 version: "4.0.25".into(),
                 unity_version: None,
                 dependencies: [(urp.into(), declared.into())].into(),
             };
             let plan = partial_package_plan(&source, editor, Ok(Some(sdk))).unwrap();
-            assert_eq!(plan.manifest["dependencies"][urp], declared);
+            assert_eq!(plan.manifest["dependencies"][urp], expected);
+            assert!(!plan.findings.iter().any(|f| f.detail.contains("Create tests")));
+            if expected == current {
+                assert!(plan.findings.iter().any(|f| {
+                    f.title == "URP package"
+                        && f.detail.contains(declared)
+                        && f.detail.contains("URP was not changed")
+                }));
+            }
         }
     }
 
@@ -2267,6 +3062,141 @@ mod tests {
         inspection
     }
 
+    fn inspect_latest_with(root: &Path, verified: VerifiedSdk) -> Inspection {
+        let lookup = |version: Option<&str>| -> Result<VerifiedSdk, String> {
+            assert_eq!(version, None);
+            Ok(verified.clone())
+        };
+        let before = project_snapshot(root);
+        let inspection = inspect_with(root, Some(&lookup)).unwrap();
+        assert_eq!(project_snapshot(root), before, "Inspection must not change the project");
+        inspection
+    }
+
+    fn inspect_latest(root: &Path) -> Inspection {
+        inspect_latest_with(root, super::registry_tests::sdk("4.0.48"))
+    }
+
+    #[test]
+    fn first_install_run_changes_only_the_reviewed_manifest() {
+        let temp = existing_urp_without_sdk();
+        let inspection = inspect_latest(temp.path());
+        assert!(inspection.can_repair, "{:?}", inspection.findings);
+        let expected = serde_json::to_vec_pretty(&inspection.manifest).unwrap();
+        let mut before = project_snapshot(temp.path());
+        let lookup = |_: Option<&str>| -> Result<VerifiedSdk, String> {
+            Ok(super::registry_tests::sdk("4.0.48"))
+        };
+        let result = run_with(
+            ExistingRequest {
+                project_path: inspection.project_path,
+                fingerprint: inspection.fingerprint,
+                repair: true,
+                approved: true,
+            },
+            Some(&lookup),
+            |_| {},
+        )
+        .unwrap();
+        assert!(result.success && result.partial_repair && !result.validated, "{}", result.message);
+        assert!(result.validation.is_none() && !result.skipped_checks.is_empty());
+
+        let manifest_path = PathBuf::from("Packages/manifest.json");
+        let mut after = project_snapshot(temp.path());
+        for snapshot in [&mut before, &mut after] {
+            snapshot.retain(|path, _| !path.starts_with(".creator-project-setup"));
+        }
+        let original = before.remove(&manifest_path).unwrap().unwrap();
+        assert_eq!(after.remove(&manifest_path).unwrap().unwrap(), expected);
+        assert_eq!(after, before, "Everything except the manifest must be preserved");
+        let backup = Path::new(&result.backup_path).join("Packages/manifest.json");
+        assert_eq!(fs::read(backup).unwrap(), original);
+    }
+
+    #[test]
+    fn missing_sdk_without_a_verified_latest_changes_nothing() {
+        let temp = existing_urp_without_sdk();
+        let offline = |_: Option<&str>| -> Result<VerifiedSdk, String> { Err("offline.".into()) };
+        for inspection in [
+            inspect_unchanged(temp.path()),
+            inspect_with(temp.path(), Some(&offline)).unwrap(),
+        ] {
+            assert!(!inspection.can_repair && !inspection.manifest_changed);
+            assert!(inspection.proposed_changes.is_empty());
+        }
+    }
+
+    #[test]
+    fn first_install_needs_the_exact_recommended_editor_in_any_stream() {
+        let temp = existing_urp_without_sdk();
+        let path = temp.path().join("Packages/manifest.json");
+        let mut source: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        source["dependencies"][URP] = json!("17.4.0");
+        write_json(&path, &source).unwrap();
+        fs::write(temp.path().join("ProjectSettings/ProjectVersion.txt"), "m_EditorVersion: 6000.4.1f1\n").unwrap();
+        for (recommended, allowed) in [("6000.4.1f1", true), ("6000.4.2f1", false), (logic::EDITOR_VERSION, false)] {
+            let mut verified = super::registry_tests::sdk("5.0.0");
+            verified.editor.as_mut().unwrap().version = recommended.into();
+            let inspection = inspect_latest_with(temp.path(), verified);
+            assert_eq!(inspection.can_repair, allowed, "{:?}", inspection.findings);
+            assert_eq!(inspection.manifest_changed, allowed);
+            assert_eq!(inspection.manifest["dependencies"][URP], "17.4.0");
+            assert_eq!(inspection.editor_version, "6000.4.1f1");
+        }
+    }
+
+    #[test]
+    fn foreign_or_malformed_sources_never_contact_the_official_registry() {
+        let forbidden = |_: Option<&str>| -> Result<VerifiedSdk, String> { panic!("no lookup") };
+        for installed in [None, Some("4.0.49")] {
+            for foreign in [true, false] {
+                let temp = existing_urp_without_sdk();
+                let path = temp.path().join("Packages/manifest.json");
+                let mut source: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                if let Some(version) = installed {
+                    source["dependencies"][PACKAGE_NAME] = json!(version);
+                }
+                if foreign {
+                    source["scopedRegistries"].as_array_mut().unwrap().push(
+                        json!({"name":"x","url":"https://example.invalid/sdk","scopes":["com.sidequest"]}));
+                } else {
+                    let lock = json!({"dependencies":{PACKAGE_NAME:{"version":"4.0.49","source":"registry"}}});
+                    fs::write(temp.path().join("Packages/packages-lock.json"), lock.to_string()).unwrap();
+                }
+                write_json(&path, &source).unwrap();
+                inspect_with(temp.path(), Some(&forbidden)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn unrelated_child_registry_is_kept_without_refusal() {
+        let mut source = manifest();
+        source["scopedRegistries"].as_array_mut().unwrap().push(
+            json!({"name":"x","url":"https://example.invalid","scopes":["com.sidequest.creator-sdk.authored-tool"]}));
+        let before = source["scopedRegistries"][1].clone();
+        let (mut changes, mut findings) = (Vec::new(), Vec::new());
+        repair_registries(&mut source, &mut changes, &mut findings, None, None).unwrap();
+        assert!(!findings.iter().any(|f| f.status == "blocked"), "{findings:?}");
+        assert_eq!(source["scopedRegistries"][1], before);
+    }
+
+    #[test]
+    fn cached_metadata_cannot_raise_urp_on_the_tested_line() {
+        for current in [None, Some("17.2.0"), Some(logic::URP_VERSION)] {
+            let mut source = manifest();
+            source["dependencies"][PACKAGE_NAME] = json!("4.0.48");
+            let dependencies = source["dependencies"].as_object_mut().unwrap();
+            dependencies.remove(URP);
+            if let Some(version) = current {
+                dependencies.insert(URP.into(), json!(version));
+            }
+            let metadata = super::registry_tests::sdk("4.0.48").requirements;
+            let plan = partial_package_plan(&source, logic::EDITOR_VERSION, Ok(Some(metadata))).unwrap();
+            assert_eq!(plan.manifest["dependencies"].get(URP), source["dependencies"].get(URP));
+        }
+    }
+
     fn assert_refused(inspection: &Inspection, title: &str) {
         assert!(
             inspection
@@ -2298,6 +3228,150 @@ mod tests {
             assert_refused(&custom, "Creator SDK (Custom)");
             assert!(custom.proposed_changes.is_empty());
         }
+    }
+
+    /// Installed tested SDK with ordinary damage: this must use the static, Unity-validated plan.
+    fn static_repair_fixture() -> tempfile::TempDir {
+        let temp = existing_urp_without_sdk();
+        let path = temp.path().join("Packages/manifest.json");
+        let mut source: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        source["dependencies"][PACKAGE_NAME] = json!(logic::CREATOR_SDK_VERSION);
+        source["dependencies"].as_object_mut().unwrap().remove("com.unity.modules.cloth").unwrap();
+        source["scopedRegistries"]
+            .as_array_mut()
+            .unwrap()
+            .push(manifest()["scopedRegistries"][0].clone());
+        write_json(&path, &source).unwrap();
+        fs::remove_file(temp.path().join(VS_DATABASE)).unwrap();
+        temp
+    }
+
+    #[test]
+    fn static_repair_fixture_keeps_the_full_reviewed_plan() {
+        let temp = static_repair_fixture();
+        let inspection = inspect_unchanged(temp.path());
+        assert!(!inspection.partial_repair && inspection.configure_vs && inspection.manifest_changed);
+        assert_eq!(inspection.manifest["dependencies"][PACKAGE_NAME], logic::CREATOR_SDK_VERSION);
+        assert_eq!(inspection.manifest["dependencies"]["com.unity.modules.cloth"], "1.0.0");
+    }
+
+    #[test]
+    fn first_install_run_keeps_a_late_manifest_edit() {
+        let temp = existing_urp_without_sdk();
+        let path = temp.path().join("Packages/manifest.json");
+        let original = fs::read(&path).unwrap();
+        let mut late = original.clone();
+        late.push(b'\n');
+        let inspection = inspect_latest(temp.path());
+        let lookup = |_: Option<&str>| -> Result<VerifiedSdk, String> {
+            Ok(super::registry_tests::sdk("4.0.48"))
+        };
+        let result = run_with(
+            ExistingRequest {
+                project_path: inspection.project_path,
+                fingerprint: inspection.fingerprint,
+                repair: true,
+                approved: true,
+            },
+            Some(&lookup),
+            |progress| {
+                assert!(progress.step < 3, "A metadata-only repair has no Unity stage");
+                if progress.step == 2 {
+                    fs::write(&path, &late).unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert!(!result.success && !result.validated);
+        assert_eq!(fs::read(&path).unwrap(), late);
+        let backup = Path::new(&result.backup_path).join("Packages/manifest.json");
+        assert_eq!(fs::read(backup).unwrap(), original);
+    }
+
+    #[test]
+    fn verified_nested_child_conflicts_but_local_metadata_grants_no_scope() {
+        let child = "com.basis.sdk.nested";
+        for (needed, expected) in [(true, "blocked"), (false, "check")] {
+            let mut verified = super::registry_tests::sdk("4.0.48");
+            if needed {
+                verified.packages.insert(child.into());
+            }
+            let mut source = manifest();
+            source["scopedRegistries"].as_array_mut().unwrap().push(
+                json!({"name":"x","url":"https://example.invalid","scopes":[child]}));
+            let (mut changes, mut findings) = (Vec::new(), Vec::new());
+            repair_registries(&mut source, &mut changes, &mut findings,
+                Some(&verified.requirements), Some(&verified)).unwrap();
+            assert!(findings.iter().any(|f| f.status == expected && f.detail.contains(child)), "{findings:?}");
+            assert_eq!(findings.iter().any(|f| f.status == "blocked"), needed);
+        }
+
+        let local = super::registry_tests::sdk("4.0.48").requirements;
+        let mut source = manifest();
+        let before = source.clone();
+        let (mut changes, mut findings) = (Vec::new(), Vec::new());
+        repair_registries(&mut source, &mut changes, &mut findings, Some(&local), None).unwrap();
+        assert_eq!(source, before);
+        assert!(changes.is_empty());
+        assert!(findings.iter().any(|f| f.title == "SDK dependency source" && f.detail.contains("com.example.future")));
+    }
+
+    #[test]
+    #[ignore = "opt-in: reads official metadata and writes only a temporary fixture; never starts Unity"]
+    fn live_metadata_first_install_smoke() {
+        assert_eq!(
+            std::env::var("CREATOR_SETUP_LIVE_METADATA_SMOKE").as_deref(),
+            Ok("1"),
+            "Set CREATOR_SETUP_LIVE_METADATA_SMOKE=1 to allow official metadata requests"
+        );
+        let temp = existing_urp_without_sdk();
+        let mut before = project_snapshot(temp.path());
+        let inspection = inspect_current(temp.path()).unwrap();
+        assert_eq!(project_snapshot(temp.path()), before, "Inspection must not write");
+        let Some(Ok(verified)) = inspection.registry.result.clone() else {
+            panic!("Official metadata was not verified: {:?}", inspection.findings);
+        };
+        let editor = verified.editor.as_ref().unwrap();
+        assert_eq!(editor.source, "official-docs", "{:?}", editor.notice);
+        assert_eq!(editor.version, inspection.editor_version,
+            "The docs now name another Editor. Review the fixture and recipe before changing this test.");
+        // Only the metadata path may continue. The static path could start Unity.
+        assert!(inspection.partial_repair && !inspection.can_validate && !inspection.configure_vs);
+        assert!(inspection.can_repair, "{:?}", inspection.findings);
+        let expected = serde_json::to_vec_pretty(&inspection.manifest).unwrap();
+        let version = verified.requirements.version.clone();
+        let result = run_current(
+            ExistingRequest {
+                project_path: inspection.project_path,
+                fingerprint: inspection.fingerprint,
+                repair: true,
+                approved: true,
+            },
+            |progress| assert!(progress.step < 3, "Unity must never be reached"),
+        )
+        .unwrap();
+        assert!(result.success && result.partial_repair && !result.validated, "{}", result.message);
+        assert!(result.validation.is_none());
+
+        let manifest_path = PathBuf::from("Packages/manifest.json");
+        let mut after = project_snapshot(temp.path());
+        for snapshot in [&mut before, &mut after] {
+            snapshot.retain(|path, _| !path.starts_with(".creator-project-setup"));
+        }
+        let original = before.remove(&manifest_path).unwrap().unwrap();
+        assert_eq!(after.remove(&manifest_path).unwrap().unwrap(), expected);
+        assert_eq!(after, before, "Only the manifest may change");
+        let backup = Path::new(&result.backup_path).join("Packages/manifest.json");
+        assert_eq!(fs::read(backup).unwrap(), original);
+
+        // Reuse the verified result: a second inspection asks for that exact SDK and changes nothing.
+        let pinned = |requested: Option<&str>| -> Result<VerifiedSdk, String> {
+            assert_eq!(requested, Some(version.as_str()));
+            Ok(verified.clone())
+        };
+        let repeated = inspect_with(temp.path(), Some(&pinned)).unwrap();
+        assert!(!repeated.manifest_changed, "{:?}", repeated.proposed_changes);
+        println!("Verified metadata-only install of Creator SDK {version}; Unity was not started.");
     }
 
     fn registry_4048_manifest() -> Value {
@@ -2462,13 +3536,26 @@ mod tests {
         .unwrap();
         add_renamed_sdk(&unrelated);
         assert!(!inspect_unchanged(root).sdk_embedded);
-        installed_metadata(root, "4.0.48", "17.5.0");
+        // Visual Scripting shows which copy supplied the metadata without relying on a URP change.
+        let package = |visual_scripting: &str| {
+            json!({"name":PACKAGE_NAME, "version":"4.0.48", "dependencies":{
+                URP:"17.5.0", INPUT_SYSTEM:"1.4.4", "com.unity.visualscripting":visual_scripting
+            }})
+        };
+        let canonical = installed_metadata(root, "4.0.48", "17.5.0");
+        write_json(&canonical, &package("1.9.7")).unwrap();
+        let cached = root.join("Library/PackageCache/com.sidequest.creator-sdk@4.0.48");
+        fs::create_dir_all(&cached).unwrap();
+        write_json(&cached.join("package.json"), &package("1.9.9")).unwrap();
         let reviewed = inspect_unchanged(root);
         assert!(reviewed.sdk_embedded && reviewed.can_repair);
+        assert_eq!(reviewed.manifest["dependencies"]["com.unity.visualscripting"], "1.9.7");
         assert_eq!(
-            reviewed.manifest["dependencies"]["com.unity.render-pipelines.universal"],
-            "17.5.0"
+            reviewed.manifest["dependencies"][URP],
+            registry_4048_manifest()["dependencies"][URP],
+            "Local metadata cannot raise URP on the tested release line"
         );
+        assert!(reviewed.findings.iter().any(|f| f.title == "URP package" && f.detail.contains("17.5.0")));
     }
 
     #[test]
@@ -2602,30 +3689,26 @@ mod tests {
         let mut expected: Value =
             serde_json::from_slice(&fs::read(temp.path().join("Packages/manifest.json")).unwrap())
                 .unwrap();
-        expected["dependencies"]["com.sidequest.creator-sdk"] = json!(logic::CREATOR_SDK_VERSION);
+        expected["dependencies"]["com.sidequest.creator-sdk"] = json!("4.0.48");
         expected["scopedRegistries"]
             .as_array_mut()
             .unwrap()
             .push(json!({
                 "name": "Greenfield-registry.sdq.st",
                 "url": logic::REGISTRY_URL,
-                "scopes": REGISTRY_SCOPES
+                "scopes": super::registry_tests::sdk("4.0.48").registry_scopes
             }));
-        let inspection = inspect_unchanged(temp.path());
+        let inspection = inspect_latest(temp.path());
         assert_eq!(
             inspection.manifest, expected,
             "Only the SDK and its missing registry may be added to the preview"
         );
         assert!(inspection.manifest_changed);
-        assert!(inspection.configure_vs);
+        assert!(inspection.partial_repair && !inspection.configure_vs);
         assert!(inspection
             .proposed_changes
             .iter()
-            .any(|change| change.starts_with("Initialize Creator Visual Scripting")));
-        assert!(inspection.proposed_changes.contains(&format!(
-            "Add com.sidequest.creator-sdk {}.",
-            logic::CREATOR_SDK_VERSION
-        )));
+            .any(|change| change.starts_with("Add com.sidequest.creator-sdk 4.0.48 ")));
         assert!(inspection
             .findings
             .iter()
@@ -2663,17 +3746,16 @@ mod tests {
             .unwrap()
             .push(manifest()["scopedRegistries"][0].clone());
         write_json(&temp.path().join("Packages/manifest.json"), &source).unwrap();
-        let inspection = inspect_unchanged(temp.path());
+        let mut verified = super::registry_tests::sdk("4.0.48");
+        verified.registry_scopes.pop();
+        let inspection = inspect_latest_with(temp.path(), verified);
         let mut expected = source;
-        expected["dependencies"]["com.sidequest.creator-sdk"] = json!(logic::CREATOR_SDK_VERSION);
+        expected["dependencies"]["com.sidequest.creator-sdk"] = json!("4.0.48");
         assert_eq!(inspection.manifest, expected);
-        assert!(inspection.configure_vs);
+        assert!(!inspection.configure_vs);
         assert_eq!(
             inspection.proposed_changes,
-            vec![
-                format!("Add com.sidequest.creator-sdk {}.", logic::CREATOR_SDK_VERSION),
-                "Initialize Creator Visual Scripting and rebuild its node database; retain existing type selections.".into(),
-            ]
+            vec!["Add com.sidequest.creator-sdk 4.0.48 (latest stable, verified in the official registry)."]
         );
     }
 
@@ -2715,11 +3797,11 @@ mod tests {
             .unwrap()
             .remove("com.unity.visualscripting");
         write_json(&temp.path().join("Packages/manifest.json"), &source).unwrap();
-        let inspection = inspect_unchanged(temp.path());
-        assert!(inspection.configure_vs);
+        let inspection = inspect_latest(temp.path());
+        assert!(!inspection.configure_vs);
         assert_eq!(
             inspection.manifest["dependencies"]["com.sidequest.creator-sdk"],
-            logic::CREATOR_SDK_VERSION
+            "4.0.48"
         );
         assert_eq!(
             inspection.manifest["dependencies"]["com.unity.visualscripting"],
@@ -2727,11 +3809,7 @@ mod tests {
         );
         assert!(inspection
             .proposed_changes
-            .contains(&"Add com.unity.visualscripting 1.9.1.".to_owned()));
-        assert!(inspection
-            .proposed_changes
-            .iter()
-            .any(|change| change.starts_with("Initialize Creator Visual Scripting")));
+            .contains(&"Add com.unity.visualscripting 1.9.1 from verified SDK setup requirements.".to_owned()));
     }
 
     #[test]
@@ -2742,10 +3820,10 @@ mod tests {
             "m_EditorVersion: 2022.3.1f1\n",
         )
         .unwrap();
-        let inspection = inspect_unchanged(temp.path());
+        let inspection = inspect_latest(temp.path());
         assert_refused(&inspection, "Unity version");
         assert_eq!(inspection.editor_version, "2022.3.1f1");
-        assert!(inspection.configure_vs);
+        assert!(!inspection.manifest_changed && !inspection.configure_vs);
     }
 
     fn inspect_package_mismatch(package: &str, version: &str, title: &str) {
@@ -2755,12 +3833,15 @@ mod tests {
                 .unwrap();
         source["dependencies"][package] = json!(version);
         write_json(&temp.path().join("Packages/manifest.json"), &source).unwrap();
-        let inspection = inspect_unchanged(temp.path());
+        let inspection = if package == PACKAGE_NAME {
+            inspect_unchanged(temp.path())
+        } else {
+            // The refusal must hold both offline and with a verified SDK.
+            assert_refused(&inspect_unchanged(temp.path()), title);
+            inspect_latest(temp.path())
+        };
         assert_refused(&inspection, title);
-        assert_eq!(
-            inspection.configure_vs,
-            package != "com.sidequest.creator-sdk"
-        );
+        assert!(!inspection.can_repair && !inspection.configure_vs);
         assert_eq!(
             inspection.manifest["dependencies"][package], version,
             "Mismatched references cannot be silently replaced"
@@ -2811,7 +3892,7 @@ mod tests {
         let inspection = inspect_unchanged(temp.path());
         assert_refused(&inspection, "Registry conflict");
         assert_eq!(inspection.manifest["scopedRegistries"][1], foreign);
-        assert!(inspection.configure_vs);
+        assert!(!inspection.can_repair && !inspection.configure_vs);
     }
 
     #[test]
@@ -2822,9 +3903,9 @@ mod tests {
             "m_CustomRenderPipeline: {fileID: 0}\n",
         )
         .unwrap();
-        let inspection = inspect_unchanged(temp.path());
+        let inspection = inspect_latest(temp.path());
         assert_refused(&inspection, "Render pipeline");
-        assert!(inspection.configure_vs);
+        assert!(!inspection.can_repair && !inspection.configure_vs);
     }
 
     #[test]
@@ -2952,9 +4033,9 @@ mod tests {
     #[test]
     fn manifest_publication_keeps_late_byte_edits() {
         let temp = existing_urp_without_sdk();
-        let inspection = inspect_unchanged(temp.path());
+        let inspection = inspect_latest(temp.path());
         let root = fs::canonicalize(temp.path()).unwrap();
-        assert_eq!(fingerprint(&root).unwrap(), inspection.fingerprint);
+        review_unchanged(&root, &inspection).unwrap();
         let mut late_bytes = inspection.manifest_before.clone();
         late_bytes.push(b'\n');
         fs::write(temp.path().join("Packages/manifest.json"), &late_bytes).unwrap();
@@ -2968,9 +4049,10 @@ mod tests {
     #[test]
     fn manifest_publication_writes_only_the_reviewed_plan() {
         let temp = existing_urp_without_sdk();
-        let inspection = inspect_unchanged(temp.path());
+        let inspection = inspect_latest(temp.path());
         let root = fs::canonicalize(temp.path()).unwrap();
-        assert_eq!(fingerprint(&root).unwrap(), inspection.fingerprint);
+        review_unchanged(&root, &inspection).unwrap();
+        assert!(inspection.manifest_changed);
         let before = inspection.manifest_before.clone();
         publish_manifest(&root, &inspection).unwrap();
         assert_eq!(
@@ -2994,13 +4076,14 @@ mod tests {
     fn pre_unity_repair_write_boundary_audit() {
         let environment = logic::probe_environment();
         assert!(environment.ready, "{:?}", environment.blockers);
-        let temp = existing_urp_without_sdk();
+        let temp = static_repair_fixture();
         let manifest_path = temp.path().join("Packages/manifest.json");
         let original_manifest = fs::read(&manifest_path).unwrap();
         let mut late_manifest: Value = serde_json::from_slice(&original_manifest).unwrap();
         late_manifest["authoredAfterBackup"] = json!(true);
         let inspection = inspect_unchanged(temp.path());
         assert!(inspection.can_repair, "{:?}", inspection.findings);
+        assert!(!inspection.partial_repair && inspection.manifest_changed && inspection.configure_vs);
         let request_path = temp
             .path()
             .join(".creator-project-setup/existing-request.json");
@@ -3086,9 +4169,10 @@ mod tests {
             "Assets/Editor/CreatorProjectSetupValidator.cs.meta",
             ".creator-project-setup/existing-request.json",
         ] {
-            let temp = existing_urp_without_sdk();
+            let temp = static_repair_fixture();
             let inspection = inspect_unchanged(temp.path());
             assert!(inspection.can_repair);
+            assert!(!inspection.partial_repair && inspection.manifest_changed && inspection.configure_vs);
             let manifest_path = temp.path().join("Packages/manifest.json");
             let before = fs::read(&manifest_path).unwrap();
             let foreign = b"foreign file appeared after backup";
@@ -3412,6 +4496,11 @@ mod tests {
     #[test]
     #[ignore = "creates and repairs only a named disposable copy using the real Unity Editor"]
     fn unity_existing_repair_smoke() {
+        assert_eq!(
+            std::env::var("CREATOR_SETUP_ALLOW_UNITY_SMOKE").as_deref(),
+            Ok("1"),
+            "This test starts Unity. Set CREATOR_SETUP_ALLOW_UNITY_SMOKE=1 only for a disposable project"
+        );
         let source = PathBuf::from(
             std::env::var("CREATOR_SETUP_REPAIR_SMOKE_SOURCE")
                 .expect("select source disposable project"),
@@ -3420,6 +4509,14 @@ mod tests {
             .expect("select new disposable project name");
         assert!(name.starts_with("CreatorSetupRepair-") && !name.contains(['/', '\\']));
         assert!(!source.join("Temp/UnityLockfile").exists());
+        // Refuse before copying or starting Unity: newer or missing SDKs use the metadata-only path.
+        let eligible = inspect(&source).unwrap();
+        assert!(
+            !eligible.partial_repair && !eligible.sdk_embedded && eligible.sdk_version.is_some(),
+            "The source must contain the tested SDK pair: {:?}",
+            eligible.findings
+        );
+        assert!(!eligible.findings.iter().any(|f| f.status == "blocked"), "{:?}", eligible.findings);
         let target = source.parent().unwrap().join(name);
         fs::create_dir(&target).expect("test never overwrites an existing directory");
         for folder in ["Assets", "Packages", "ProjectSettings"] {
@@ -3468,6 +4565,7 @@ mod tests {
         let manifest_before = fs::read(target.join("Packages/manifest.json")).unwrap();
         let inspected = inspect(&target).unwrap();
         assert!(inspected.can_repair, "{:?}", inspected.findings);
+        assert!(!inspected.partial_repair, "This smoke covers the Unity-validated repair path");
         let result = run(
             ExistingRequest {
                 project_path: display_path(&target),

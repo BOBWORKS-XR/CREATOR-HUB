@@ -242,6 +242,9 @@ test('timed-out metadata cannot restore a choice during retry, and fresh latest 
   await openSetup(page, { hold: 'latest_sdk_requirements' }); await waitPending(page, 'latest_sdk_requirements');
   await field(page, 'name').fill('Keep through retry'); await field(page, 'parent').fill('/keep/retry');
   await page.clock.fastForward(20001);
+  await expect(field(page, 'sdk-error')).toBeHidden();
+  await expect(field(page, 'create')).toBeDisabled();
+  await page.clock.fastForward(10000);
   await expect(field(page, 'sdk-error')).toContainText('timed out'); await expect(field(page, 'create')).toBeDisabled();
   await field(page, 'sdk-tested').click(); await expect(field(page, 'create')).toBeEnabled();
   await page.evaluate(() => {
@@ -291,7 +294,8 @@ test('licence opener failure preserves the selected SDK and retries only on an e
   expect((await calls(page, 'open_official_url')).map(call => call.args.args)).toEqual(Array(2).fill({ url: 'https://developer.android.com/studio/terms' }));
   await expect(field(page, 'name')).toHaveValue('Keep licence draft'); await expect(field(page, 'parent')).toHaveValue('/keep/licence');
   expect(await calls(page, 'create_project')).toEqual([]);
-  expect(await calls(page, 'latest_sdk_requirements')).toHaveLength(1);
+  // Returning rechecks the default SDK once. It never repeats the licence action.
+  expect(await calls(page, 'latest_sdk_requirements')).toHaveLength(2);
 });
 
 for (const [label, latest] of [
@@ -876,6 +880,8 @@ test('latest lookup is time bounded and a late response does not silently replac
   await field(page, 'existing-path').fill('/projects/While lookup waits'); await field(page, 'inspect').click();
   await expect(field(page, 'inspection-summary')).toContainText('Inspection complete');
   await page.clock.fastForward(20001);
+  await expect(field(page, 'latest-error')).toBeHidden();
+  await page.clock.fastForward(10000);
   await expect(field(page, 'latest-error')).toContainText('timed out');
   await expect(field(page, 'inspect')).toBeEnabled();
   await expect(field(page, 'error')).toBeHidden();

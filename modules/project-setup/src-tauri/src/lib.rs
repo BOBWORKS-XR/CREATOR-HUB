@@ -16,6 +16,7 @@ mod hub_restart;
 mod lifecycle;
 mod logic;
 mod creation_sdk;
+mod editor_policy;
 #[path = "../../../../native/plugins_retirement.rs"]
 mod plugins_retirement;
 mod repair;
@@ -52,11 +53,11 @@ fn probe_environment() -> Result<EnvironmentReport, String> {
 }
 
 #[tauri::command]
-async fn latest_sdk_requirements() -> Result<sdk_requirements::Requirements, String> {
+async fn latest_sdk_requirements() -> Result<creation_sdk::LatestSdk, String> {
     let operation = lifecycle::LIFECYCLE.command()?;
     tauri::async_runtime::spawn_blocking(move || {
         let _operation = operation;
-        sdk_requirements::latest()
+        creation_sdk::latest_preview()
     })
     .await
     .map_err(|_| "The SDK version check could not finish. Try checking again.".to_string())?
@@ -94,14 +95,16 @@ fn create_verified_project(
     request: CreateRequest,
     sdk: creation_sdk::Selection,
 ) -> Result<CreationResult, String> {
+    let recipe = sdk.recipe();
     bootstrap::ensure(
         &request,
+        &recipe,
         |plan| approve_installation(app, plan),
         |progress| hosted::emit(app, "requirements-progress", progress),
     )?;
     if !bootstrap::licence_ready(|progress| hosted::emit(app, "requirements-progress", progress))? {
         if !logic::probe_environment().hub_installed {
-            bootstrap::ensure_activation_hub(&request,
+            bootstrap::ensure_activation_hub(&request, &recipe,
                 |plan| approve_installation(app, plan),
                 |progress| hosted::emit(app, "requirements-progress", progress))?;
         }
@@ -174,7 +177,7 @@ async fn inspect_project(path: String) -> Result<repair::Inspection, String> {
     let operation = lifecycle::LIFECYCLE.command()?;
     tauri::async_runtime::spawn_blocking(move || {
         let _operation = operation;
-        repair::inspect(std::path::Path::new(&path))
+        repair::inspect_current(std::path::Path::new(&path))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -189,7 +192,7 @@ async fn run_existing_project(
     tauri::async_runtime::spawn_blocking(move || {
         let _operation = operation;
         let _exclusive = setup_operation(&bootstrap::OPERATION)?;
-        repair::run(request, |progress| {
+        repair::run_current(request, |progress| {
             hosted::emit(&app, "existing-progress", progress);
         })
     })

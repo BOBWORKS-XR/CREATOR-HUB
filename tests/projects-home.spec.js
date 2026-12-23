@@ -205,7 +205,9 @@ test('suite Home returns to Projects and preserves project filters and Setup dra
   await page.locator('#suite-menu [data-view="setup"]').click();
   await expect(name).toHaveValue('Retained draft');
   expect(state.calls.filter(call => call.command === 'project_inventory')).toHaveLength(1);
-  expect(state.calls.filter(call => call.command === 'feature_call').map(call => call.args.command)).toEqual(['probe_environment', 'latest_sdk_requirements']);
+  // Returning refreshes the latest SDK without reloading the project or discarding the draft.
+  await expect.poll(() => state.calls.filter(call => call.command === 'feature_call').map(call => call.args.command))
+    .toEqual(['probe_environment', 'latest_sdk_requirements', 'latest_sdk_requirements']);
 });
 
 for (const width of [1280, 940, 390, 320]) test(`direct home has one updater above project controls and list at ${width}px`, async ({ page }, testInfo) => {

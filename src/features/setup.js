@@ -6,9 +6,35 @@ const licenceUrls = {
   openjdk: 'https://openjdk.org/legal/gplv2+ce.html',
 };
 const sdkGuideUrl = 'https://altvr.app/docs/';
-const latestSdkTimeoutMs = 20000;
+// The backend may make two sequential 10-second requests, then checks local Editors.
+const latestSdkTimeoutMs = 30000;
 const stableSdkVersion = value => typeof value === 'string' && value.length <= 128
   && /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(value);
+const finalUnityVersion = value => typeof value === 'string' && value.length <= 32 && /^\d+\.\d+\.\d+f[1-9]\d*$/.test(value);
+const environmentComplete = value => Boolean(value?.recipe) && Array.isArray(value.editors) && Array.isArray(value.blockers);
+const toolPackages = [
+  ['com.unity.render-pipelines.universal', 'URP'],
+  ['com.unity.inputsystem', 'Input System'],
+  ['com.unity.visualscripting', 'Visual Scripting'],
+];
+
+// A readable latest version is not automatically one that can create a project.
+function creationPlan(value) {
+  // Older Hub backends send none of these fields and choose their own Editor.
+  const recommends = ['recommendedEditorVersion', 'recommendedEnvironment', 'creationProblem'].some(name => value[name] !== undefined);
+  const missing = toolPackages.filter(([name]) => !value.dependencies[name]).map(([, label]) => label);
+  const planned = value.recommendedEnvironment;
+  if (value.creationProblem) return { problem: text(value.creationProblem) };
+  if (missing.length) return { problem: `Its metadata is incomplete: no exact version for ${missing.join(', ')}.` };
+  if (recommends && !(finalUnityVersion(value.recommendedEditorVersion) && environmentComplete(planned)
+    && planned.recipe.editorVersion === value.recommendedEditorVersion && planned.recipe.creatorSdkVersion === value.version)) {
+    return { problem: 'Its recommended Unity setup could not be confirmed.' };
+  }
+  return { selection: {
+    version: value.version, tested: false, declaredUrp: value.dependencies['com.unity.render-pipelines.universal'],
+    ...(recommends ? { editorVersion: value.recommendedEditorVersion, environment: planned, warning: value.recommendationWarning ? text(value.recommendationWarning) : '' } : {}),
+  } };
+}
 
 function sdkAdvice(project, latest) {
   if (project?.sdkEmbedded) return 'Custom SDK: Unity uses the copy in this project. See the Creator SDK finding below before switching to registry updates.';
@@ -97,6 +123,9 @@ export function mount(root, api) {
   let latestPending = false;
   let latestTimer;
   let selectedSdk = null;
+  // The last latest-SDK choice shown to the user, kept only to explain a changed choice.
+  let reviewedSdk = null;
+  let changeMessage = '';
   let sdkSelectionError = null;
   let sdkRefusalOnly = false;
   let disposed = false;
@@ -118,11 +147,28 @@ export function mount(root, api) {
     $('error').hidden = true;
     $('status').textContent = 'Ready';
   }
+  // `environment` always keeps the original probe's recipe, which defines the tested fallback.
+  function newEnvironment() {
+    const planned = selectedSdk?.environment;
+    if (!planned || !environment) return environment;
+    // The local probe is newer, but its readiness only applies to its own Editor version.
+    return planned.recipe.editorVersion === environment.recipe.editorVersion
+      ? { ...environment, recipe: planned.recipe } : planned;
+  }
+  function sdkChangeNotice() {
+    if (!reviewedSdk || !selectedSdk || selectedSdk.tested) return '';
+    const editor = choice => choice.editorVersion || environment?.recipe?.editorVersion;
+    const changes = [];
+    if (reviewedSdk.version !== selectedSdk.version) changes.push(`Creator SDK ${reviewedSdk.version} to ${selectedSdk.version}`);
+    if (editor(reviewedSdk) !== editor(selectedSdk)) changes.push(`Unity ${editor(reviewedSdk)} to ${editor(selectedSdk)}`);
+    return changes.length ? `Changed since your last check: ${changes.join('; ')}. Review this before creating a project.` : '';
+  }
   function controls() {
     $('home').disabled = page.busy();
     const partial = inspection?.partialRepair === true;
-    const canBootstrap = ['windows', 'linux'].includes(environment?.platform);
-    $('create').disabled = Boolean(created) || !environment || (!environment.ready && !canBootstrap) || !selectedSdk;
+    const target = newEnvironment();
+    const canBootstrap = ['windows', 'linux'].includes(target?.platform);
+    $('create').disabled = Boolean(created) || !target || (!target.ready && !canBootstrap) || !selectedSdk;
     $('name').disabled = $('parent').disabled = $('browse').disabled = Boolean(created);
     $('open').hidden = $('another').hidden = !created;
     $('inspect').disabled = !$('existing-path').value.trim();
@@ -131,7 +177,10 @@ export function mount(root, api) {
     $('repair').hidden = !inspection?.canRepair;
     $('validate').hidden = partial || !inspection?.canValidate;
     $('approval').parentElement.hidden = !inspection?.canRepair && (partial || !inspection?.canValidate);
-    $('approval-label').textContent = partial ? 'Back up and apply supported repairs' : 'Back up settings and allow Unity to import and validate this project.';
+    const sdkAddition = partial && inspection?.canRepair && !inspection.sdkVersion
+      ? inspection.proposedChanges?.find(change => text(change).startsWith('Add com.sidequest.creator-sdk ')) : null;
+    $('approval-label').textContent = sdkAddition ? `Back up and apply all listed changes, including: ${sdkAddition}`
+      : partial ? 'Back up and apply supported repairs' : 'Back up settings and allow Unity to import and validate this project.';
     $('repair').textContent = partial ? 'Back up and apply supported repairs' : 'Back up and apply repairs';
     $('review-hub').hidden = !inspection?.findings.some(finding => finding.status === 'blocked');
     $('open-existing').hidden = !inspectedProjectPath;
@@ -148,10 +197,13 @@ export function mount(root, api) {
       : selectedSdk ? `Selected: Creator SDK ${selectedSdk.version} (${sdkLabel}).`
       : 'No SDK selected.';
     const declaredUrp = selectedSdk?.declaredUrp;
-    const urpOverride = declaredUrp && environment?.recipe?.urpVersion && declaredUrp !== environment.recipe.urpVersion;
-    $('sdk-package-plan').hidden = !urpOverride;
-    $('sdk-package-plan').textContent = urpOverride
-      ? `URP ${environment.recipe.urpVersion} will be validated with this SDK; its metadata declares ${declaredUrp}. The project is not ready until Unity validation passes.` : '';
+    const urpVersion = target?.recipe?.urpVersion;
+    const planNotes = created ? [] : [changeMessage, sdkChangeNotice(), selectedSdk?.warning].filter(Boolean);
+    if (declaredUrp && urpVersion && declaredUrp !== urpVersion) {
+      planNotes.push(`URP ${urpVersion} will be validated with this SDK; its metadata declares ${declaredUrp}. The project is not ready until Unity validation passes.`);
+    }
+    $('sdk-package-plan').hidden = planNotes.length === 0;
+    $('sdk-package-plan').textContent = planNotes.join(' ');
     $('sdk-error').hidden = !sdkSelectionError || Boolean(created);
     $('sdk-error').textContent = sdkSelectionError ? `${sdkSelectionError} Retry the latest SDK lookup or explicitly choose the tested fallback.` : '';
     $('register').hidden = !created || Boolean(hub?.registered);
@@ -161,6 +213,7 @@ export function mount(root, api) {
     if (disposed || operation === 'create' || (latestPending && !chooseLatest)) return;
     // Existing-project refreshes must not undo a refusal or an explicit tested choice.
     if (!created && (chooseLatest || !(selectedSdk && (selectedSdk.tested || sdkSelectionError)))) {
+      if (selectedSdk && !selectedSdk.tested) reviewedSdk ||= selectedSdk;
       selectedSdk = null;
       clearSdkError();
     }
@@ -180,20 +233,19 @@ export function mount(root, api) {
         || (value.unityVersion != null && (typeof value.unityVersion !== 'string' || !value.unityVersion.trim() || value.unityVersion.length > 100))
         || !value.dependencies || typeof value.dependencies !== 'object' || Array.isArray(value.dependencies)
         || Object.entries(value.dependencies).length > 128
-        || ['com.unity.visualscripting', 'com.unity.render-pipelines.universal', 'com.unity.inputsystem'].some(name => !stableSdkVersion(value.dependencies[name]))
+        || toolPackages.some(([name]) => value.dependencies[name] !== undefined && !stableSdkVersion(value.dependencies[name]))
         || Object.entries(value.dependencies).some(([name, version]) => !name.trim() || name.length > 200 || typeof version !== 'string' || !version.trim() || version.length > 200)) {
         throw new Error('Latest SDK requirements were incomplete.');
       }
       latestSdk = value;
-      if (!created && !selectedSdk) selectedSdk = {
-        version: value.version, tested: false, declaredUrp: value.dependencies['com.unity.render-pipelines.universal'],
-      };
-      $('latest-status').textContent = `Latest Creator SDK: ${value.version}. ${value.unityVersion ? `Unity requirement: ${value.unityVersion}.` : 'No minimum Unity version declared.'}`;
-      $('latest-dependencies').textContent = [
-        ['com.unity.render-pipelines.universal', 'URP'],
-        ['com.unity.inputsystem', 'Input System'],
-        ['com.unity.visualscripting', 'Visual Scripting'],
-      ].filter(([name]) => value.dependencies[name]).map(([name, label]) => `${label}: ${value.dependencies[name]}`).join(' · ');
+      if (!created && !selectedSdk) {
+        const plan = creationPlan(value);
+        if (plan.problem) sdkSelectionError = `Creator SDK ${value.version} cannot be used for a new project yet. ${plan.problem}`;
+        else selectedSdk = plan.selection;
+      }
+      $('latest-status').textContent = `Latest Creator SDK: ${value.version}. ${value.unityVersion ? `Unity requirement: ${value.unityVersion}.` : 'No minimum Unity version declared.'}${finalUnityVersion(value.recommendedEditorVersion) ? ` New projects use Unity ${value.recommendedEditorVersion}.` : ''}`;
+      $('latest-dependencies').textContent = toolPackages
+        .filter(([name]) => value.dependencies[name]).map(([name, label]) => `${label}: ${value.dependencies[name]}`).join(' · ');
     } catch (error) {
       if (disposed) return;
       if (!created && !selectedSdk) sdkSelectionError = `Latest SDK unavailable. ${text(error)}`;
@@ -202,26 +254,36 @@ export function mount(root, api) {
       $('latest-error').hidden = false;
     } finally {
       clearTimeout(latestTimer); latestPending = false;
-      if (!disposed) controls();
+      if (!disposed) { renderRequirements(); controls(); }
     }
   }
   function renderEnvironment(value) {
-    if (!value?.recipe || !Array.isArray(value.editors) || !Array.isArray(value.blockers)) throw new Error('Requirements response is incomplete. Check again.');
+    if (!environmentComplete(value)) throw new Error('Requirements response is incomplete. Check again.');
     environment = value;
     if (!$('parent').value) $('parent').value = value.suggestedProjectParent || '';
-    const recipe = value.recipe;
     $('platform').textContent = text(value.platform);
-    $('recipe').textContent = `Unity and build tools: Unity ${recipe.editorVersion} · URP ${recipe.urpVersion} · Input ${recipe.inputSystemVersion}`;
+    renderRequirements();
+    controls();
+  }
+  // Progress reports the selected recipe. It must not redefine the tested fallback.
+  function renderProgressEnvironment(value) {
+    if (!environmentComplete(value)) throw new Error('Requirements response is incomplete. Check again.');
+    if (!environment) { renderEnvironment(value); return; }
+    if (selectedSdk?.environment) selectedSdk.environment = value;
+    if (value.recipe.editorVersion === environment.recipe.editorVersion) environment = { ...value, recipe: environment.recipe };
     renderRequirements();
     controls();
   }
   function renderRequirements() {
     if (!environment) return;
-    const value = environment;
     const existing = !root.querySelector('#feature-setup-existing').hidden;
+    const target = newEnvironment();
+    const value = existing ? environment : target;
+    const recipe = target.recipe;
+    $('recipe').textContent = `Unity and build tools: Unity ${recipe.editorVersion} · URP ${recipe.urpVersion} · Input ${recipe.inputSystemVersion}`;
     $('requirements-title').textContent = existing ? 'Existing-project requirements' : 'New-project requirements';
     const version = existing ? inspection?.editorVersion : value.recipe.editorVersion;
-    const editor = version ? value.editors.find(item => item.version === version || (!existing && item.exactRecipe)) : null;
+    const editor = version ? value.editors.find(item => item.version === version || (!existing && !item.version && item.exactRecipe)) : null;
     const rows = [
       ['Unity Hub or Unity CLI', value.hubInstalled ? `Hub ${value.hubVersion || 'detected'}` : value.unityCliInstalled ? 'CLI detected' : 'Missing', value.hubInstalled || value.unityCliInstalled],
       [version ? `Unity ${version}` : 'Project Unity version', editor ? 'Installed' : version ? 'Missing' : 'Inspect project first', Boolean(editor)],
@@ -275,6 +337,8 @@ export function mount(root, api) {
   page.on($('refresh'), 'click', () => {
     if (page.busy()) return;
     if (!root.querySelector('#feature-setup-existing').hidden) void refreshLatestSdk();
+    // This is an explicit retry of a default choice, but never of the chosen fallback.
+    else if (!created) void refreshLatestSdk(!selectedSdk?.tested);
     return run(async () => { renderEnvironment(await page.call('probe_environment')); }, 'Checking requirements');
   });
   page.on($('latest-refresh'), 'click', () => { if (!page.busy()) void refreshLatestSdk(); });
@@ -282,7 +346,10 @@ export function mount(root, api) {
   page.on($('sdk-tested'), 'click', () => {
     if (page.busy() || created || !sdkSelectionError || !stableSdkVersion(environment?.recipe?.creatorSdkVersion)) return;
     selectedSdk = { version: environment.recipe.creatorSdkVersion, tested: true };
+    reviewedSdk = null;
+    changeMessage = '';
     clearSdkError();
+    renderRequirements();
     controls();
   });
   page.on($('sdk-guide'), 'click', () => run(() => page.call('open_official_url', { url: sdkGuideUrl }), 'Opening SDK guide'));
@@ -300,18 +367,30 @@ export function mount(root, api) {
     }
   });
   for (const [name, url] of Object.entries(licenceUrls)) page.on($(`licence-${name}`), 'click', () => run(() => page.call('open_official_url', { url }), 'Opening licence terms'));
-  page.on($('create'), 'click', () => run(async () => {
+  page.on($('create'), 'click', async () => {
+    let choiceChanged = false;
+    await run(async () => {
     if (created || !environment || !$('name').value.trim() || !$('parent').value.trim()) throw new Error('Enter a project name and folder.');
     if (!selectedSdk) throw new Error('Wait for the latest SDK lookup, retry it, or explicitly choose the tested SDK before creating a project.');
+    const choice = selectedSdk;
     startActivity('create', 'Creating project', 'Checking project path and Unity requirements.'); $('created').replaceChildren();
     sdkSelectionError = null;
+    reviewedSdk = null;
+    changeMessage = '';
     controls();
     let creationError;
     try {
-      const sdkChoice = selectedSdk.tested ? { useTestedSdk: true } : { sdkVersion: selectedSdk.version };
+      const sdkChoice = choice.tested ? { useTestedSdk: true }
+        : { sdkVersion: choice.version, ...(choice.editorVersion ? { editorVersion: choice.editorVersion } : {}) };
       const value = await page.call('create_project', { request: { projectName: $('name').value, parentDirectory: $('parent').value, ...sdkChoice } });
-      if (!selectedSdk.tested && value?.success === false && value.failureCode === 'sdkPrecreationRefused') {
-        sdkSelectionError = `SDK ${selectedSdk.version} was refused before project creation. ${value.message}`;
+      if (!choice.tested && value?.success === false && value.failureCode === 'sdkPrecreationRefused') {
+        if (['sdkChanged', 'editorChanged'].includes(value.reason)) {
+          // The backend already checked again. Drop the stale choice and show the new one for review.
+          choiceChanged = true; reviewedSdk = choice; selectedSdk = null;
+          changeMessage = 'The recommended SDK or Unity version changed before creation started. No project files were created. Check the updated selection, then choose Create again.';
+          return;
+        }
+        sdkSelectionError = `SDK ${choice.version} was refused before project creation. ${value.message}`;
         sdkRefusalOnly = true;
         throw new Error(value.message);
       }
@@ -328,9 +407,14 @@ export function mount(root, api) {
         throw new Error([creationError?.message || text(creationError), issue].filter(Boolean).join('\n'));
       }
     }
-  }, 'Creating project'));
+    }, 'Creating project');
+    if (!choiceChanged || disposed) return;
+    // A failed requirements probe is still a real error and keeps its own status.
+    if ($('error').hidden) $('status').textContent = 'Review changes';
+    await refreshLatestSdk(true);
+  });
   page.on($('open'), 'click', () => { if (created) return run(() => page.call('open_project', { path: created }), 'Opening project'); });
-  page.on($('another'), 'click', () => { if (page.busy()) return; created = null; hub = null; $('created').replaceChildren(); $('hub-result').textContent = ''; void refreshLatestSdk(true); $('name').focus(); });
+  page.on($('another'), 'click', () => { if (page.busy()) return; created = null; hub = null; selectedSdk = null; reviewedSdk = null; changeMessage = ''; $('created').replaceChildren(); $('hub-result').textContent = ''; void refreshLatestSdk(true); $('name').focus(); });
   page.on($('register'), 'click', () => run(async () => showHub(await page.call('register_project', { path: created })), 'Adding to Unity Hub'));
   page.on($('restart'), 'click', () => run(async () => { if (await page.call('restart_hub')) showHub({ ...hub, refreshPending: false, message: 'Unity Hub restarted. Check its Projects list.' }); }, 'Restarting Unity Hub'));
   page.on($('existing-path'), 'input', clearInspection);
@@ -421,14 +505,17 @@ export function mount(root, api) {
   const hide = page.hide.bind(page);
   const dispose = page.dispose.bind(page);
   const visibility = new MutationObserver(() => {
-    if (refreshLatestOnShow && !root.hidden) {
+    // The shell marks the page initialized only after startup, terms and feature checks pass.
+    if (refreshLatestOnShow && !root.hidden && page.initialized === true && !document.querySelector('#usage-terms-dialog')?.open) {
       refreshLatestOnShow = false;
-      if (!page.busy() && !root.querySelector('#feature-setup-existing').hidden) void refreshLatestSdk();
+      const existingVisible = !root.querySelector('#feature-setup-existing').hidden;
+      // Returning never rechecks an explicitly chosen fallback or a finished project.
+      if (!page.busy() && (existingVisible || (!created && !selectedSdk?.tested))) void refreshLatestSdk();
     }
   });
   visibility.observe(root, { attributes: true, attributeFilter: ['hidden'] });
   return Object.assign(page, {
-    hide() { refreshLatestOnShow = true; hide(); },
+    hide() { if (page.initialized === true) refreshLatestOnShow = true; hide(); },
     dispose() { const result = dispose(); if (result) { disposed = true; clearTimeout(latestTimer); visibility.disconnect(); } return result; },
     initialize: () => run(async () => { renderEnvironment(await page.call('probe_environment')); void refreshLatestSdk(); }, 'Checking requirements'),
     event(name, value) {
@@ -439,7 +526,7 @@ export function mount(root, api) {
         if (!Number.isInteger(value.step) || value.step < stage || value.step < 1 || value.step > 7) return;
         stage = value.step; $('stage').textContent = `Stage ${stage} of 7`;
         $('progress').value = (stage - 1) / 7 * 100;
-        if (value.environment) renderEnvironment(value.environment);
+        if (value.environment) renderProgressEnvironment(value.environment);
       } else {
         $('stage').textContent = text(value.stage || (operation === 'existing' ? 'Working in Unity' : 'Installing requirements'));
         if (typeof value.percent === 'number' && Number.isFinite(value.percent) && value.percent >= 0 && value.percent <= 100) $('progress').value = value.percent;

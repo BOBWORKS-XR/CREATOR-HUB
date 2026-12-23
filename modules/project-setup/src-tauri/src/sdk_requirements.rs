@@ -32,6 +32,9 @@ pub struct Requirements {
     pub unity_version: Option<String>,
     /// Only exact SemVer dependencies are actionable. Missing entries must be preserved.
     pub dependencies: BTreeMap<String, String>,
+    /// Names only: a non-exact value may be a URL containing credentials.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_dependencies: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -187,6 +190,7 @@ fn parse_document(bytes: &[u8]) -> Result<Requirements, MetadataError> {
         return Err(MetadataError::Unsafe("too many SDK dependencies.".into()));
     }
     let mut dependencies = BTreeMap::new();
+    let mut unresolved_dependencies = Vec::new();
     for (name, value) in doc.dependencies {
         if !safe_name(&name) || value.len() > 2048 {
             return Err(MetadataError::Unsafe(
@@ -195,6 +199,8 @@ fn parse_document(bytes: &[u8]) -> Result<Requirements, MetadataError> {
         }
         if let Ok(version) = exact_version(&value) {
             dependencies.insert(name, version);
+        } else {
+            unresolved_dependencies.push(name);
         }
     }
     Ok(Requirements {
@@ -202,6 +208,7 @@ fn parse_document(bytes: &[u8]) -> Result<Requirements, MetadataError> {
         unity_version: unity_minimum(doc.unity.as_deref(), doc.unity_release.as_deref())
             .map_err(MetadataError::Unknown)?,
         dependencies,
+        unresolved_dependencies,
     })
 }
 
@@ -546,10 +553,32 @@ fn local_inspection_result(
     }
 }
 
+/// True only when an official registry reference has no cached metadata at all.
+/// Unreadable, conflicting, embedded or custom sources are not clean misses.
+pub(crate) fn clean_cache_miss(
+    root: &Path,
+    expected_version: &str,
+    manifest_bytes: Option<&[u8]>,
+) -> Result<bool, String> {
+    let miss = std::cell::Cell::new(false);
+    local_inspection_result(inspect_installed(root, expected_version, manifest_bytes, &miss))?;
+    Ok(miss.get())
+}
+
 fn installed_inner(
     root: &Path,
     expected_version: &str,
     provided_manifest: Option<&[u8]>,
+) -> Result<Option<Requirements>, MetadataError> {
+    let miss = std::cell::Cell::new(false);
+    inspect_installed(root, expected_version, provided_manifest, &miss)
+}
+
+fn inspect_installed(
+    root: &Path,
+    expected_version: &str,
+    provided_manifest: Option<&[u8]>,
+    clean_miss: &std::cell::Cell<bool>,
 ) -> Result<Option<Requirements>, MetadataError> {
     let Ok(expected) = exact_version(expected_version) else {
         return Ok(None);
@@ -604,7 +633,7 @@ fn installed_inner(
     // Greenfield /com.sidequest.creator-sdk/4.0.48 declares these two packages.
     // Only fill a clean cache miss, never override local metadata or infer Unity pins.
     let uncached = || {
-        if expected != "4.0.48" || references[0].is_none() {
+        if references[0].is_none() {
             return None;
         }
         if let Some(url) = references[1].as_ref().and_then(|r| r.registry_url.as_deref()) {
@@ -612,8 +641,13 @@ fn installed_inner(
                 return None;
             }
         }
+        clean_miss.set(true);
+        if expected != "4.0.48" {
+            return None;
+        }
         Some(Requirements {
             version: expected.clone(),
+            unresolved_dependencies: Vec::new(),
             unity_version: None,
             dependencies: BTreeMap::from([
                 ("com.sidequest.flexabody".into(), "0.0.39".into()),
@@ -773,19 +807,41 @@ fn fetch(version: Option<&str>) -> Result<Requirements, String> {
 
 // Unity's automatic SDK scope repair does not run during batch creation. Follow
 // only exact dependencies hosted by the SDK registry; never redirect Unity packages.
+#[cfg(test)]
 fn discover_scopes(
     sdk: &Requirements,
-    mut lookup: impl FnMut(&str, &str) -> Result<Option<Vec<u8>>, String>,
+    lookup: impl FnMut(&str, &str) -> Result<Option<Vec<u8>>, String>,
 ) -> Result<Vec<String>, String> {
+    discover_packages(sdk, lookup).map(|(scopes, _)| scopes)
+}
+
+/// Returns the scopes to add and every non-Unity package the official registry confirmed,
+/// including children already covered by a broader scope.
+fn discover_packages(
+    sdk: &Requirements,
+    mut lookup: impl FnMut(&str, &str) -> Result<Option<Vec<u8>>, String>,
+) -> Result<(Vec<String>, BTreeSet<String>), String> {
+    if !sdk.unresolved_dependencies.is_empty() {
+        return Err(format!(
+            "The SDK uses dependency versions Hub cannot verify: {}.",
+            sdk.unresolved_dependencies.join(", ")
+        ));
+    }
+    let mut unverified = Vec::new();
     let mut scopes: Vec<_> = REGISTRY_SCOPES.iter().map(|s| s.to_string()).collect();
     let mut queue: VecDeque<_> = sdk.dependencies.clone().into_iter().collect();
     let mut seen = BTreeSet::new();
     while let Some((name, version)) = queue.pop_front() {
-        if name == "com.unity" || name.starts_with("com.unity.") || name == PACKAGE_NAME {
+        if (name == "com.unity" || name.starts_with("com.unity.") || name == PACKAGE_NAME)
+            && exact_version(&version).is_ok()
+        {
             continue;
         }
-        if !safe_name(&name) || name.split('.').count() < 3 || exact_version(&version).is_err() {
+        if !safe_name(&name) || name.split('.').count() < 3 {
             return Err("The SDK has a package reference that Hub cannot verify.".into());
+        }
+        if exact_version(&version).is_err() {
+            return Err(format!("The SDK uses dependency versions Hub cannot verify: {name}."));
         }
         if !seen.insert((name.clone(), version.clone())) {
             continue;
@@ -794,7 +850,8 @@ fn discover_scopes(
             return Err("The SDK needs more registry checks than Hub supports.".into());
         }
         let Some(bytes) = lookup(&name, &version)? else {
-            continue; // Another registry may own this package.
+            unverified.push(format!("{name} {version}"));
+            continue; // Report every unowned name together.
         };
         bounded(&bytes)?;
         let package: Document = serde_json::from_slice(&bytes)
@@ -813,13 +870,25 @@ fn discover_scopes(
         }
         queue.extend(package.dependencies);
     }
-    Ok(scopes)
+    if !unverified.is_empty() {
+        return Err(format!(
+            "The official registry does not provide these SDK dependencies, so their source is unverified: {}.",
+            unverified.join(", ")
+        ));
+    }
+    Ok((scopes, seen.into_iter().map(|(name, _)| name).collect()))
 }
 
 pub(crate) fn creation_scopes(sdk: &Requirements) -> Result<Vec<String>, String> {
+    creation_packages(sdk).map(|(scopes, _)| scopes)
+}
+
+pub(crate) fn creation_packages(
+    sdk: &Requirements,
+) -> Result<(Vec<String>, BTreeSet<String>), String> {
     let client = registry_client()?;
     let deadline = Instant::now() + Duration::from_secs(15);
-    discover_scopes(sdk, |name, version| {
+    discover_packages(sdk, |name, version| {
         let timeout = deadline
             .checked_duration_since(Instant::now())
             .filter(|value| !value.is_zero())
@@ -838,13 +907,42 @@ pub(crate) fn exact(version: &str) -> Result<Requirements, String> {
 }
 
 #[cfg(test)]
+mod creation_dependency_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn document(name: &str, dependencies: serde_json::Value) -> Vec<u8> {
+        serde_json::to_vec(&json!({"name":name,"version":"1.0.0","dependencies":dependencies})).unwrap()
+    }
+
+    #[test]
+    fn non_exact_direct_dependency_is_advisory_but_blocks_creation() {
+        let sdk = parse(&document(PACKAGE_NAME, json!({"com.example.tool":"https://user:secret@example.com/a.git"}))).unwrap();
+        assert_eq!(sdk.version, "1.0.0");
+        let error = discover_scopes(&sdk, |_, _| panic!("must stop first")).unwrap_err();
+        assert!(error.contains("com.example.tool") && !error.contains("secret"));
+    }
+
+    #[test]
+    fn missing_and_non_exact_nested_dependencies_are_named() {
+        let sdk = parse(&document(PACKAGE_NAME, json!({"com.example.root":"1.0.0"}))).unwrap();
+        for (nested, version) in [("com.example.missing", "1.0.0"), ("com.example.range", "^1.0.0")] {
+            let error = discover_scopes(&sdk, |name, _| {
+                Ok((name == "com.example.root").then(|| document(name, json!({nested: version}))))
+            }).unwrap_err();
+            assert!(error.contains(nested), "{error}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
     #[test]
     fn new_project_follows_hosted_sdk_packages_without_widening_registry_ownership() {
-        let sdk = parse(&serde_json::to_vec(&json!({
+        let mut sdk = parse(&serde_json::to_vec(&json!({
             "name": PACKAGE_NAME, "version": "4.0.45",
             "dependencies": {
                 "com.sidequest.flexabody": "0.0.36",
@@ -854,19 +952,18 @@ mod tests {
                 "com.other.unhosted": "1.0.0"
             }
         })).unwrap()).unwrap();
+        assert!(discover_scopes(&sdk, |_, _| Ok(None)).unwrap_err().contains("com.other.unhosted"));
+        sdk.dependencies.remove("com.other.unhosted");
         let mut calls = Vec::new();
         let scopes = discover_scopes(&sdk, |name, version| {
             assert!(!name.starts_with("com.unity."));
             calls.push(name.to_string());
-            if name == "com.other.unhosted" {
-                return Ok(None);
-            }
             Ok(Some(serde_json::to_vec(&json!({
                 "name": name, "version": version,
                 "dependencies": {"org.future.package": "1.0.0", "com.unity.core": "3.0.0"}
             })).unwrap()))
         }).unwrap();
-        assert_eq!(calls.len(), 5);
+        assert_eq!(calls.len(), 4);
         assert_eq!(&scopes[REGISTRY_SCOPES.len()..], [
             "com.gator-dragon-games.jigglephysics", "com.sidequest.flexabody", "org.future.package"
         ]);

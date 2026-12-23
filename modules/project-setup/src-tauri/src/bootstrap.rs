@@ -1,5 +1,5 @@
 //! Explicitly approved prerequisite installs using the pinned official Unity CLI.
-use crate::logic::{self, EditorInstallation, EDITOR_CHANGESET, EDITOR_VERSION};
+use crate::logic::{self, EditorInstallation, Recipe, EDITOR_CHANGESET, EDITOR_VERSION};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -51,6 +51,8 @@ enum Action {
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
     action: Action,
+    /// The exact Editor being approved; rechecks and installation use this copy.
+    pub recipe: Recipe,
     pub install_hub: bool,
     pub editor_root: PathBuf,
     pub cache_root: PathBuf,
@@ -65,8 +67,15 @@ impl Plan {
         if self.action == Action::None && self.install_hub {
             return "Install Unity Hub so you can activate Unity?\n\nYour existing Editor and build tools will be reused. Unity's official signed Hub installer will be downloaded.\n\nBy selecting Accept and install, you agree to the linked Unity terms. Windows may ask for administrator approval. You will complete sign-in and licence activation in Unity Hub. Existing projects and Editor versions will not be removed.".into();
         }
+        let mut editor = self.recipe.editor_version.clone();
+        if !is_pinned(&self.recipe) {
+            editor.push_str(&format!(
+                " (revision {}; named by the official docs, but not the version Hub was tested with)",
+                self.recipe.editor_changeset
+            ));
+        }
         format!(
-            "Install the missing Unity requirements, then create your project?\n\nUnity {EDITOR_VERSION}; Android SDK, NDK and OpenJDK; Windows support.{}\nEditor: {}\nDownload cache: {}\nEditor/modules download: {:.1} GB.{}\nConservative free-space reserve: {:.1} GB (not an exact installed size).\n\nBy selecting Accept and install, you agree to the Unity Software Terms and the Android SDK/NDK and OpenJDK licences linked in Setup. Unity/Windows may still ask for sign-in, activation or administrator approval.\n\nExisting projects and other Editor versions will not be removed. Installers must finish before Setup can close.",
+            "Install the missing Unity requirements, then create your project?\n\nUnity {editor}; Android SDK, NDK and OpenJDK; Windows support.{}\nEditor: {}\nDownload cache: {}\nEditor/modules download: {:.1} GB.{}\nConservative free-space reserve: {:.1} GB (not an exact installed size).\n\nBy selecting Accept and install, you agree to the Unity Software Terms and the Android SDK/NDK and OpenJDK licences linked in Setup. Unity/Windows may still ask for sign-in, activation or administrator approval.\n\nExisting projects and other Editor versions will not be removed. Installers must finish before Setup can close.",
             if self.install_hub { " Unity Hub will also be installed." } else { "" },
             self.editor_root.display(), self.cache_root.display(),
             self.download_bytes as f64 / 1_000_000_000.0,
@@ -185,10 +194,75 @@ fn module_selection_for(
     Ok((Action::AddModules, modules))
 }
 
+fn is_pinned(recipe: &Recipe) -> bool {
+    recipe.editor_version == EDITOR_VERSION && recipe.editor_changeset == EDITOR_CHANGESET
+}
+
+/// Refuse any Editor identity Unity reports that contradicts the selected recipe.
+fn check_identity(value: &Value, recipe: &Recipe) -> Result<(), String> {
+    match value {
+        Value::Array(items) => items.iter().try_for_each(|item| check_identity(item, recipe)),
+        Value::Object(fields) => fields.iter().try_for_each(|(key, value)| {
+            let matches = match (key.as_str(), value.as_str()) {
+                (_, None | Some("")) => true,
+                // Unity may report a full hash; the recipe holds its first 12 characters.
+                ("changeset" | "shortRevision", Some(actual)) => {
+                    (actual.len() == 12 || actual.len() == 40)
+                        && actual.bytes().all(|b| b.is_ascii_hexdigit())
+                        && actual.starts_with(recipe.editor_changeset.as_str())
+                }
+                ("editorVersion", Some(actual)) => actual == recipe.editor_version.as_str(),
+                _ => true,
+            };
+            if !matches {
+                return Err(format!(
+                    "Unity reported a different {key} from the selected Editor {} ({}). Nothing was installed.",
+                    recipe.editor_version, recipe.editor_changeset
+                ));
+            }
+            check_identity(value, recipe)
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Module IDs are verified for the pinned release. Other releases must confirm each one.
+fn check_preview(preview: &Value, modules: &[String], recipe: &Recipe) -> Result<(), String> {
+    check_identity(preview, recipe)?;
+    let version = &preview["editor"]["version"];
+    if (!version.is_null() || !is_pinned(recipe)) && version != recipe.editor_version.as_str() {
+        return Err(format!("Unity did not confirm the requested Editor {}. Check the version in Unity Hub and retry.", recipe.editor_version));
+    }
+    if !is_pinned(recipe) {
+        if let Some(module) = modules.iter().find(|module| {
+            !preview["modules"].as_array().is_some_and(|items| {
+                items.iter().any(|item| item["id"] == module.as_str())
+            })
+        }) {
+            return Err(format!(
+                "Unity did not confirm module {module} for Editor {}. Nothing was installed. Install that Editor with Android, OpenJDK and Windows build support in Unity Hub, then check again.",
+                recipe.editor_version
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn arguments(action: &Action, modules: &[String], preview: bool) -> Vec<String> {
+    arguments_for(&logic::recipe(), action, modules, preview)
+}
+
+fn arguments_for(
+    recipe: &Recipe,
+    action: &Action,
+    modules: &[String],
+    preview: bool,
+) -> Vec<String> {
+    let (version, changeset) = (recipe.editor_version.as_str(), recipe.editor_changeset.as_str());
     let mut args: Vec<String> = match action {
-        Action::InstallEditor => vec!["install", EDITOR_VERSION, "--changeset", EDITOR_CHANGESET],
-        Action::AddModules => vec!["install-modules", "--editor-version", EDITOR_VERSION],
+        Action::InstallEditor => vec!["install", version, "--changeset", changeset],
+        Action::AddModules => vec!["install-modules", "--editor-version", version],
         Action::None => vec![],
     }
     .into_iter()
@@ -366,7 +440,7 @@ fn require_editor_closed(executable: &Path) -> Result<(), String> {
                             .zip(fs::canonicalize(executable).ok())
                             .is_some_and(|(a, b)| a == b)
                     {
-                        return Err(format!("Unity {EDITOR_VERSION} is running. Save your work and close its Editor windows before adding modules. Nothing was force-closed."));
+                        return Err("The selected Unity Editor is running. Save your work and close its windows before adding modules. Nothing was force-closed.".into());
                     }
                 }
                 more = Process32NextW(snapshot, &mut entry);
@@ -725,13 +799,16 @@ fn registered_executable(location: PathBuf, host: &str) -> PathBuf {
     }
 }
 
-fn registered_editor(data: &Value) -> Result<Option<EditorInstallation>, String> {
+fn registered_editor_for(
+    data: &Value,
+    recipe: &Recipe,
+) -> Result<Option<EditorInstallation>, String> {
     let editors = data
         .as_array()
         .ok_or("Unity did not return its Editor inventory.")?;
     let matches: Vec<_> = editors
         .iter()
-        .filter(|e| e["version"] == EDITOR_VERSION)
+        .filter(|e| e["version"] == recipe.editor_version.as_str())
         .collect();
     if matches.len() > 1 {
         return Err("Multiple matching Editor installations were found. Resolve the ambiguity in Unity Hub before installing modules.".into());
@@ -739,11 +816,12 @@ fn registered_editor(data: &Value) -> Result<Option<EditorInstallation>, String>
     let Some(entry) = matches.first() else {
         return Ok(None);
     };
+    check_identity(entry, recipe)?;
     let executable = registered_executable(absolute_path(entry, "location")?, std::env::consts::OS);
     let root = editor_root_for(&executable, std::env::consts::OS)?;
-    let editor = logic::inspect_editor(root).ok_or("The registered Editor is missing or incomplete. Review its installation in Unity Hub before retrying.")?;
+    let editor = logic::inspect_editor_for(root, &recipe.editor_version).ok_or("The registered Editor is missing or incomplete. Review its installation in Unity Hub before retrying.")?;
     if !editor.exact_recipe || Path::new(&editor.executable) != executable {
-        return Err("Unity's registered Editor location does not match the pinned recipe.".into());
+        return Err("Unity's registered Editor location does not match the selected recipe.".into());
     }
     Ok(Some(editor))
 }
@@ -763,11 +841,11 @@ fn check_local_inventory(
 }
 
 fn check_plan_current(plan: &Plan, paths: &Value, editors: &Value) -> Result<(), String> {
-    let existing = registered_editor(editors)?;
+    let existing = registered_editor_for(editors, &plan.recipe)?;
     let root = existing
         .as_ref()
         .map(|e| PathBuf::from(&e.root))
-        .unwrap_or(absolute_path(paths, "editorInstallPath")?.join(EDITOR_VERSION));
+        .unwrap_or(absolute_path(paths, "editorInstallPath")?.join(&plan.recipe.editor_version));
     let (action, modules) = module_selection(existing.as_ref())?;
     if root != plan.editor_root
         || absolute_path(paths, "downloadCachePath")? != plan.cache_root
@@ -783,20 +861,75 @@ fn check_plan_current(plan: &Plan, paths: &Value, editors: &Value) -> Result<(),
     Ok(())
 }
 
+#[cfg(test)]
+mod selected_recipe_tests {
+    use super::*;
+
+    fn newer() -> Recipe {
+        Recipe {
+            editor_version: "6000.3.22f1".into(),
+            editor_changeset: "abcdef012345".into(),
+            ..logic::recipe()
+        }
+    }
+
+    #[test]
+    fn preview_and_install_name_the_same_selected_editor() {
+        for preview in [true, false] {
+            let args = arguments_for(&newer(), &Action::InstallEditor, &[], preview);
+            assert_eq!(args[..4], ["install", "6000.3.22f1", "--changeset", "abcdef012345"]);
+            assert_eq!(args.contains(&"--accept-eula".to_string()), !preview);
+        }
+    }
+
+    #[test]
+    fn contradictory_identity_is_refused_at_any_depth() {
+        for wrong in [
+            json!({"plan":[{"changeset":"c02631ffc030"}]}),
+            json!({"editorVersion":"6000.3.21f1"}),
+        ] {
+            assert!(check_preview(&wrong, &[], &newer()).is_err());
+        }
+        assert!(check_preview(&json!({"editor":{"version":"6000.3.22f1","changeset":"abcdef012345"}}), &[], &newer()).is_ok());
+    }
+
+    #[test]
+    fn preview_confirms_requested_fields_not_unrelated_text() {
+        let modules = ["android".to_string()];
+        for preview in [
+            json!({"editor":{"version":EDITOR_VERSION},"modules":[{"id":"android"}]}),
+            json!({"editor":{"version":"6000.3.22f1"},"notes":"android","modules":[]}),
+            json!({"editor":{"version":"6000.3.22f1"},"modules":[{"id":"other","description":"android"}]}),
+        ] {
+            assert!(check_preview(&preview, &modules, &newer()).is_err());
+        }
+    }
+
+    #[test]
+    fn unpinned_editor_needs_every_module_confirmed() {
+        let modules = [OPENJDK_MODULE.to_string()];
+        assert!(check_preview(&json!({}), &modules, &newer()).is_err());
+        assert!(check_preview(&json!({"editor":{"version":"6000.3.22f1"},"modules":[{"id":OPENJDK_MODULE}]}), &modules, &newer()).is_ok());
+        assert!(check_preview(&json!({}), &modules, &logic::recipe()).is_ok());
+    }
+}
+
 pub fn ensure(
     request: &logic::CreateRequest,
+    recipe: &Recipe,
     approve: impl Fn(&Plan) -> bool,
     emit: impl Fn(Progress),
 ) -> Result<(), String> {
-    ensure_inner(request, false, approve, emit)
+    ensure_inner(request, recipe, false, approve, emit)
 }
 
 pub fn ensure_activation_hub(
     request: &logic::CreateRequest,
+    recipe: &Recipe,
     approve: impl Fn(&Plan) -> bool,
     emit: impl Fn(Progress),
 ) -> Result<(), String> {
-    ensure_inner(request, true, approve, emit)
+    ensure_inner(request, recipe, true, approve, emit)
 }
 
 fn can_reuse(ready: bool, hub_installed: bool, require_hub: bool) -> bool {
@@ -805,12 +938,13 @@ fn can_reuse(ready: bool, hub_installed: bool, require_hub: bool) -> bool {
 
 fn ensure_inner(
     request: &logic::CreateRequest,
+    recipe: &Recipe,
     require_hub: bool,
     approve: impl Fn(&Plan) -> bool,
     emit: impl Fn(Progress),
 ) -> Result<(), String> {
     let target = logic::creation_target(request)?;
-    let initial = logic::probe_environment();
+    let initial = logic::probe_environment_for(recipe);
     if can_reuse(initial.ready, initial.hub_installed, require_hub) {
         if free_space(target.parent().unwrap())? < 8 * GIB {
             return Err("Project creation needs an 8 GiB free-space reserve for package downloads and imports. Choose a location with more space before starting.".into());
@@ -841,7 +975,7 @@ fn ensure_inner(
             true,
             &emit,
         )?;
-        let existing = registered_editor(&editors)?;
+        let existing = registered_editor_for(&editors, recipe)?;
         check_local_inventory(&initial.editors, existing.as_ref())?;
         if let Some(editor) = &existing {
             remember_root(Path::new(&editor.root))?;
@@ -859,7 +993,7 @@ fn ensure_inner(
         let editor_root = existing
             .as_ref()
             .map(|e| PathBuf::from(&e.root))
-            .unwrap_or_else(|| install_parent.join(EDITOR_VERSION));
+            .unwrap_or_else(|| install_parent.join(&recipe.editor_version));
         if action == Action::InstallEditor && editor_root.exists() {
             return Err("The target Editor directory already exists but is not a verified registered installation. Setup will not overwrite it. Review the partial/manual installation in Unity Hub.".into());
         }
@@ -872,7 +1006,7 @@ fn ensure_inner(
             ));
             run_cli(
                 &helper,
-                &arguments(&action, &modules, true),
+                &arguments_for(recipe, &action, &modules, true),
                 "preview",
                 &logs,
                 true,
@@ -882,10 +1016,12 @@ fn ensure_inner(
         let download_bytes = if action == Action::None {
             0
         } else {
+            check_preview(&preview, &modules, recipe)?;
             preview_size(&preview)?
         };
         let plan = Plan {
             action,
+            recipe: recipe.clone(),
             install_hub: !initial.hub_installed,
             editor_root,
             cache_root,
@@ -954,23 +1090,26 @@ fn ensure_inner(
             emit(progress("Installing Unity requirements", "Unity is downloading and installing the approved components. Administrator prompts may appear."));
             run_cli_tracked(
                 &helper,
-                &arguments(&plan.action, &plan.modules, false),
+                &arguments_for(&plan.recipe, &plan.action, &plan.modules, false),
                 "install-editor",
                 &logs,
                 false,
                 &emit,
-                Some(crate::download_progress::CliDownloads::new(
-                    plan.cache_root.clone(),
-                    &preview,
-                    plan.download_bytes,
-                )),
+                // Byte telemetry is verified for the pinned release only.
+                is_pinned(&plan.recipe).then(|| {
+                    crate::download_progress::CliDownloads::new(
+                        plan.cache_root.clone(),
+                        &preview,
+                        plan.download_bytes,
+                    )
+                }),
             )?;
         }
         emit(progress(
             "Verifying Unity requirements",
             "Checking the installed Editor, Android tools, Windows support and URP template.",
         ));
-        let installed = logic::inspect_editor(plan.editor_root.clone())
+        let installed = logic::inspect_editor_for(plan.editor_root.clone(), &plan.recipe.editor_version)
             .ok_or("The required Editor executable is still missing after installation.")?;
         fs::write(
             logs.join("installed-requirements.json"),
@@ -981,12 +1120,12 @@ fn ensure_inner(
             return Err("Unity finished, but one or more required components are still missing. No project was created. Recheck before retrying; inspect the requirement logs.".into());
         }
         remember_root(&plan.editor_root)?;
-        if !logic::probe_environment().ready {
+        if !logic::probe_environment_for(&plan.recipe).ready {
             return Err("Requirement verification did not pass. No project was created.".into());
         }
         Ok(())
     })();
-    let receipt = json!({ "schemaVersion": 1, "setupVersion": env!("CARGO_PKG_VERSION"), "recordedAtUnixMs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(), "editorVersion": EDITOR_VERSION, "success": result.is_ok(), "error": result.as_ref().err(), "logDirectory": logs, "projectCreated": false });
+    let receipt = json!({ "schemaVersion": 1, "setupVersion": env!("CARGO_PKG_VERSION"), "recordedAtUnixMs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(), "editorVersion": recipe.editor_version, "editorChangeset": recipe.editor_changeset, "success": result.is_ok(), "error": result.as_ref().err(), "logDirectory": logs, "projectCreated": false });
     fs::write(
         logs.join("requirements-receipt.json"),
         serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string())?,
@@ -1081,6 +1220,7 @@ mod tests {
         assert!(can_reuse(true, true, true));
         assert!(!can_reuse(false, true, false));
         let plan = Plan {
+            recipe: logic::recipe(),
             action: Action::None,
             install_hub: true,
             editor_root: PathBuf::new(),
@@ -1292,6 +1432,7 @@ mod tests {
             project_name: "CreatorBootstrapSmoke".into(),
             parent_directory: parent.to_string_lossy().into(),
             sdk_version: None,
+            editor_version: None,
             use_tested_sdk: false,
         };
         let mut report = json!({"setupVersion":env!("CARGO_PKG_VERSION"), "editorVersion":EDITOR_VERSION,"prerequisitesVerified":false,"cancellationVerified":false,"existingInstallReused":false,"missingJdkRepaired":false,"activationHandoffRequired":false,"completed":false,"projectCreated":false,"unityAccountUsed":false,"licenseActivationTested":false});
@@ -1307,7 +1448,7 @@ mod tests {
         };
         checkpoint(&report);
         assert!(!parent.join(&request.project_name).exists());
-        let cancelled = ensure(&request, |_| false, |_| {}).unwrap_err();
+        let cancelled = ensure(&request, &logic::recipe(), |_| false, |_| {}).unwrap_err();
         assert!(
             cancelled.contains("cancelled before installation"),
             "Preflight did not reach cancellation: {cancelled}"
@@ -1322,6 +1463,7 @@ mod tests {
         checkpoint(&report);
         ensure(
             &request,
+            &logic::recipe(),
             |plan| {
                 println!(
                     "Approved disposable plan: {}",
@@ -1337,6 +1479,7 @@ mod tests {
         checkpoint(&report);
         ensure(
             &request,
+            &logic::recipe(),
             |_| panic!("A verified installation must be reused"),
             |_| {},
         )
@@ -1363,6 +1506,7 @@ mod tests {
         assert!(!logic::probe_environment().ready);
         ensure(
             &request,
+            &logic::recipe(),
             |plan| {
                 assert_eq!(plan.action, Action::AddModules);
                 assert_eq!(plan.modules, vec![OPENJDK_MODULE]);
@@ -1705,6 +1849,7 @@ mod tests {
     fn changed_install_paths_or_occupied_targets_reject_approved_plan() {
         let temp = tempfile::tempdir().unwrap();
         let plan = Plan {
+            recipe: logic::recipe(),
             action: Action::InstallEditor,
             install_hub: false,
             editor_root: temp.path().join(EDITOR_VERSION),

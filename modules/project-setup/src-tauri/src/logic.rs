@@ -108,6 +108,8 @@ pub struct CreateRequest {
     #[serde(default)]
     pub sdk_version: Option<String>,
     #[serde(default)]
+    pub editor_version: Option<String>,
+    #[serde(default)]
     pub use_tested_sdk: bool,
 }
 
@@ -318,6 +320,11 @@ fn find_unity_cli() -> Option<PathBuf> {
 }
 
 pub(crate) fn inspect_editor(root: PathBuf) -> Option<EditorInstallation> {
+    inspect_editor_for(root, EDITOR_VERSION)
+}
+
+/// `exact_recipe` and `ready` refer to the expected version, not always the compiled one.
+pub(crate) fn inspect_editor_for(root: PathBuf, expected: &str) -> Option<EditorInstallation> {
     let version = root.file_name()?.to_string_lossy().to_string();
     let executable = executable_for(&root);
     if !executable.is_file() {
@@ -365,7 +372,7 @@ pub(crate) fn inspect_editor(root: PathBuf) -> Option<EditorInstallation> {
         .is_file()
     });
     let template = find_urp_template(&editor_data(&root));
-    let exact_recipe = version == EDITOR_VERSION;
+    let exact_recipe = version == expected;
     let ready = exact_recipe
         && android.is_some()
         && android_sdk
@@ -398,6 +405,11 @@ fn versioned_tool(parent: &Path, tool: &str) -> bool {
 }
 
 pub fn probe_environment() -> EnvironmentReport {
+    probe_environment_for(&recipe())
+}
+
+/// Local disk checks only; the caller supplies an already verified recipe.
+pub(crate) fn probe_environment_for(selected: &Recipe) -> EnvironmentReport {
     let packaged = crate::hub::packaged_hub_version();
     let hub = if packaged.is_some() {
         None
@@ -416,7 +428,7 @@ pub fn probe_environment() -> EnvironmentReport {
                     .ok()?
                     .is_dir()
                     .then(|| entry.path())
-                    .and_then(inspect_editor)
+                    .and_then(|root| inspect_editor_for(root, &selected.editor_version))
             }));
         }
     }
@@ -424,7 +436,7 @@ pub fn probe_environment() -> EnvironmentReport {
     if let Some(config) = dirs::config_dir() {
         for root in crate::windows_editors::registered_roots(&config.join("UnityHub")) {
             if !editors.iter().any(|editor| Path::new(&editor.root) == root) {
-                editors.extend(inspect_editor(root));
+                editors.extend(inspect_editor_for(root, &selected.editor_version));
             }
         }
     }
@@ -437,7 +449,7 @@ pub fn probe_environment() -> EnvironmentReport {
             .push("Unity Hub or Unity CLI is required to manage the Editor and license.".into());
     }
     match exact {
-        None => blockers.push(format!("Unity Editor {EDITOR_VERSION} is not installed.")),
+        None => blockers.push(format!("Unity Editor {} is not installed.", selected.editor_version)),
         Some(editor) => {
             if !editor.android_player {
                 blockers.push("Android Build Support is missing.".into());
@@ -461,7 +473,7 @@ pub fn probe_environment() -> EnvironmentReport {
         hub_version,
         unity_cli_installed: unity_cli.is_some(),
         unity_cli_path: unity_cli.map(|path| path.to_string_lossy().to_string()),
-        recipe: recipe(),
+        recipe: selected.clone(),
         ready: blockers.is_empty() && exact.is_some_and(|editor| editor.ready),
         editors,
         blockers,
@@ -541,12 +553,12 @@ fn extract_project_template(template: &Path, target: &Path) -> Result<(), String
 
 #[cfg(test)]
 fn update_manifest(project: &Path) -> Result<(), String> {
-    update_manifest_sdk(project, CREATOR_SDK_VERSION, "1.9.1", crate::sdk_requirements::REGISTRY_SCOPES)
+    update_manifest_sdk(project, &recipe(), "1.9.1", crate::sdk_requirements::REGISTRY_SCOPES)
 }
 
 fn update_manifest_sdk(
     project: &Path,
-    sdk: &str,
+    selected: &Recipe,
     visual_scripting: &str,
     scopes: &[impl AsRef<str>],
 ) -> Result<(), String> {
@@ -564,16 +576,16 @@ fn update_manifest_sdk(
         dependencies.insert((*module).into(), json!("1.0.0"));
     }
     // The stock template's Input System 1.12.0 does not compile against the
-    // approved Unity 6000.3 line, so use the exact version from the passing smoke test.
-    dependencies.insert("com.unity.inputsystem".into(), json!(INPUT_SYSTEM_VERSION));
+    // approved Unity 6000.3 line, so use the exact version selected before creation.
+    dependencies.insert("com.unity.inputsystem".into(), json!(selected.input_system_version));
     dependencies.insert(
         "com.sidequest.creator-sdk".into(),
-        json!(sdk),
+        json!(selected.creator_sdk_version),
     );
     dependencies.insert("com.unity.visualscripting".into(), json!(visual_scripting));
     dependencies.insert(
         "com.unity.render-pipelines.universal".into(),
-        json!(URP_VERSION),
+        json!(selected.urp_version),
     );
     manifest["scopedRegistries"] = json!([{
         "name": "Greenfield-registry.sdq.st",
@@ -890,6 +902,44 @@ pub fn create_project(
     create_project_with_sdk(request, sdk, progress)
 }
 
+fn project_version_text(selected: &Recipe) -> String {
+    let (version, changeset) = (&selected.editor_version, &selected.editor_changeset);
+    format!("m_EditorVersion: {version}\nm_EditorVersionWithRevision: {version} ({changeset})\n")
+}
+
+#[cfg(test)]
+mod selected_recipe_tests {
+    use super::*;
+
+    #[test]
+    fn project_files_use_the_selected_recipe() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("Packages")).unwrap();
+        let path = root.path().join("Packages/manifest.json");
+        fs::write(&path, "{\"dependencies\":{}}").unwrap();
+        let selected = Recipe {
+            editor_version: "6000.4.1f1".into(),
+            editor_changeset: "abcdef012345".into(),
+            creator_sdk_version: "5.0.0".into(),
+            urp_version: "17.4.0".into(),
+            input_system_version: "1.99.0".into(),
+            ..recipe()
+        };
+        update_manifest_sdk(root.path(), &selected, "1.9.2", &["com.sidequest.creator-sdk"]).unwrap();
+        let manifest: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        for (name, version) in [
+            ("com.sidequest.creator-sdk", "5.0.0"),
+            ("com.unity.render-pipelines.universal", "17.4.0"),
+            ("com.unity.inputsystem", "1.99.0"),
+            ("com.unity.visualscripting", "1.9.2"),
+        ] {
+            assert_eq!(manifest["dependencies"][name], version);
+        }
+        assert_eq!(project_version_text(&selected),
+            "m_EditorVersion: 6000.4.1f1\nm_EditorVersionWithRevision: 6000.4.1f1 (abcdef012345)\n");
+    }
+}
+
 pub(crate) fn create_project_with_sdk(
     request: CreateRequest,
     sdk: crate::creation_sdk::Selection,
@@ -897,7 +947,8 @@ pub(crate) fn create_project_with_sdk(
 ) -> Result<CreationResult, String> {
     let target = creation_target(&request)?;
     let project_name = request.project_name.trim();
-    let environment = probe_environment();
+    let selected = sdk.recipe();
+    let environment = probe_environment_for(&selected);
     // The first project event also reaches Hub while create_project is running;
     // a separate probe command would queue behind it in the hosted transport.
     progress(SetupProgress::requirements_checked(environment.clone()));
@@ -928,12 +979,10 @@ pub(crate) fn create_project_with_sdk(
         extract_project_template(&template, &target)?;
         fs::write(
             target.join("ProjectSettings/ProjectVersion.txt"),
-            format!(
-                "m_EditorVersion: {EDITOR_VERSION}\nm_EditorVersionWithRevision: {EDITOR_VERSION} ({EDITOR_CHANGESET})\n"
-            ),
+            project_version_text(&selected),
         )
         .map_err(|error| format!("Cannot write ProjectVersion.txt: {error}"))?;
-        update_manifest_sdk(&target, &sdk.version, &sdk.visual_scripting_version, &sdk.registry_scopes)?;
+        update_manifest_sdk(&target, &selected, &sdk.visual_scripting_version, &sdk.registry_scopes)?;
         update_project_name(&target, project_name)?;
 
         let validator_dir = target.join("Assets/Editor");
@@ -2122,6 +2171,7 @@ mod tests {
             project_name: name,
             parent_directory: parent,
             sdk_version: Some(selected.version.clone()),
+            editor_version: Some(EDITOR_VERSION.into()),
             use_tested_sdk: false,
         };
         assert!(
@@ -2130,6 +2180,7 @@ mod tests {
         );
         crate::bootstrap::ensure(
             &request,
+            &recipe(),
             |_| panic!("No installation is allowed in this smoke"),
             |event| println!("{}", event.stage),
         )

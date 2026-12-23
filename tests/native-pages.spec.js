@@ -107,6 +107,7 @@ async function open(page, options = {}) {
             ].includes(fields.url)) throw new Error('Unexpected Setup licence URL request');
             return null;
           case 'create_project':
+            if (window.createOutcome) { const outcome = window.createOutcome; window.createOutcome = null; return structuredClone(outcome); }
             if (options.setupInstallBeforeCreate) window.setupEnvironment = structuredClone(readyEnvironment);
             if (options.setupProbeFailure) window.failNext = 'probe_environment';
             if (options.setupProbeIncomplete) window.incompleteNextProbe = true;
@@ -689,6 +690,154 @@ for (const width of [940, 390]) test(`Setup distinguishes selected SDK and decla
   await expect(field(page, 'setup', 'sdk-selection')).toHaveText('Selected: Creator SDK 4.0.14 (tested fallback, not latest).');
   await page.screenshot({ path: testInfo.outputPath('setup-tested-sdk.png'), fullPage: true });
   expect(await commands(page, 'create_project')).toEqual([]);
+});
+
+async function recommendLatest(page, version, editorVersion, extra = {}) {
+  await page.evaluate(({ version, editorVersion, extra }) => {
+    const environment = structuredClone(window.setupEnvironment);
+    environment.recipe = { ...environment.recipe, creatorSdkVersion: version, editorVersion };
+    environment.editors = environment.editors.map(editor => ({ ...editor, version: editorVersion }));
+    window.latestSdkRequirements = { ...window.latestSdkRequirements, version, recommendedEditorVersion: editorVersion,
+      recommendedEnvironment: environment, recommendationWarning: null, creationProblem: null, ...extra };
+  }, { version, editorVersion, extra });
+}
+
+test('Setup never checks the SDK on return before startup permission', async ({ page }) => {
+  await open(page);
+  const before = (await commands(page, 'latest_sdk_requirements')).length;
+  await page.evaluate(async () => {
+    for (let visit = 0; visit < 2; visit++) {
+      await CreatorFeaturePages.show('setup', { load: false });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      CreatorFeaturePages.hide();
+    }
+    await CreatorFeaturePages.show('setup', { load: false });
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+  expect(await commands(page, 'latest_sdk_requirements')).toHaveLength(before);
+  await page.evaluate(() => CreatorFeaturePages.show('setup', { load: true }));
+  await expect(field(page, 'setup', 'sdk-selection')).toContainText('4.0.25 (latest stable)');
+  expect(await commands(page, 'latest_sdk_requirements')).toHaveLength(before + 1);
+});
+
+for (const { reason, version, editor, notice } of [
+  { reason: 'sdkChanged', version: '5.0.0', editor: '6000.3.21f1', notice: 'Creator SDK 4.0.25 to 5.0.0' },
+  { reason: 'editorChanged', version: '4.0.25', editor: '6000.3.22f1', notice: 'Unity 6000.3.21f1 to 6000.3.22f1' },
+]) test(`Setup asks for review after a ${reason} refusal and never resubmits by itself`, async ({ page }) => {
+  await open(page); await recommendLatest(page, '4.0.25', '6000.3.21f1'); await show(page, 'setup');
+  await expect(field(page, 'setup', 'create')).toBeEnabled();
+  await field(page, 'setup', 'name').fill('Kept name'); await field(page, 'setup', 'parent').fill('/kept/parent');
+  await recommendLatest(page, version, editor);
+  await page.evaluate(reason => {
+    window.createOutcome = { success: false, failureCode: 'sdkPrecreationRefused', reason, message: 'The reviewed choice changed. No project files were created.' };
+    window.hold = 'latest_sdk_requirements';
+  }, reason);
+  const lookups = (await commands(page, 'latest_sdk_requirements')).length;
+  await field(page, 'setup', 'create').click();
+  await page.waitForFunction(() => pending.latest_sdk_requirements);
+  await expect(field(page, 'setup', 'create')).toBeDisabled();
+  await expect(field(page, 'setup', 'sdk-package-plan')).toContainText('No project files were created.');
+  await expect(field(page, 'setup', 'error')).toBeHidden();
+  await page.evaluate(() => { window.hold = null; pending.latest_sdk_requirements(); });
+  await expect(field(page, 'setup', 'sdk-package-plan')).toContainText(notice);
+  await expect(field(page, 'setup', 'sdk-package-plan')).toContainText('choose Create again');
+  await expect(field(page, 'setup', 'error')).toBeHidden();
+  await expect(field(page, 'setup', 'status')).toHaveText('Review changes');
+  await expect(field(page, 'setup', 'recipe')).toContainText(`Unity ${editor}`);
+  await expect(field(page, 'setup', 'name')).toHaveValue('Kept name');
+  await expect(field(page, 'setup', 'parent')).toHaveValue('/kept/parent');
+  expect(await commands(page, 'latest_sdk_requirements')).toHaveLength(lookups + 1);
+  expect(await commands(page, 'create_project')).toHaveLength(1);
+  await field(page, 'setup', 'create').click();
+  await expect(field(page, 'setup', 'created')).toContainText('Validated project');
+  const requests = (await commands(page, 'create_project')).map(call => call.args.args.request);
+  expect(requests).toEqual([
+    { projectName: 'Kept name', parentDirectory: '/kept/parent', sdkVersion: '4.0.25', editorVersion: '6000.3.21f1' },
+    { projectName: 'Kept name', parentDirectory: '/kept/parent', sdkVersion: version, editorVersion: editor },
+  ]);
+});
+
+test('Setup leaves no usable stale choice when the recheck after a change fails', async ({ page }) => {
+  await open(page); await show(page, 'setup'); await expect(field(page, 'setup', 'create')).toBeEnabled();
+  await field(page, 'setup', 'name').fill('Space');
+  await page.evaluate(() => {
+    window.createOutcome = { success: false, failureCode: 'sdkPrecreationRefused', reason: 'sdkChanged', message: 'Changed.' };
+    window.failNext = 'latest_sdk_requirements';
+  });
+  await field(page, 'setup', 'create').click();
+  await expect(field(page, 'setup', 'sdk-error')).toContainText('Latest SDK unavailable');
+  await expect(field(page, 'setup', 'sdk-package-plan')).toContainText('No project files were created.');
+  await expect(field(page, 'setup', 'sdk-selection')).toHaveText('No SDK selected.');
+  await expect(field(page, 'setup', 'create')).toBeDisabled();
+  await field(page, 'setup', 'sdk-retry').click();
+  await expect(field(page, 'setup', 'create')).toBeEnabled();
+});
+
+test('Setup shows a readable latest SDK that is not ready for creation', async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => { latestSdkRequirements.version = '5.0.0'; delete latestSdkRequirements.dependencies['com.unity.visualscripting']; });
+  await show(page, 'setup');
+  await expect(field(page, 'setup', 'latest-status')).toContainText('Latest Creator SDK: 5.0.0.');
+  await expect(field(page, 'setup', 'latest-error')).toBeHidden();
+  await expect(field(page, 'setup', 'sdk-error')).toContainText('no exact version for Visual Scripting');
+  await expect(field(page, 'setup', 'create')).toBeDisabled();
+  await recommendLatest(page, '5.0.0', '6000.3.21f1', { recommendedEnvironment: null, creationProblem: 'The docs conflict. <img src=x onerror=alert(1)>' });
+  await field(page, 'setup', 'refresh').click();
+  await expect(field(page, 'setup', 'sdk-error')).toContainText('The docs conflict. <img src=x onerror=alert(1)>');
+  expect(await field(page, 'setup', 'sdk-error').locator('img').count()).toBe(0);
+  await expect(field(page, 'setup', 'create')).toBeDisabled();
+});
+
+test('Setup refresh and return update the default choice but keep typed values and the fallback', async ({ page }) => {
+  await open(page); await show(page, 'setup');
+  const selection = field(page, 'setup', 'sdk-selection');
+  await expect(selection).toContainText('4.0.25'); await field(page, 'setup', 'name').fill('Draft');
+  await page.evaluate(() => { latestSdkRequirements.version = '4.0.26'; });
+  await field(page, 'setup', 'refresh').click();
+  await expect(selection).toHaveText('Selected: Creator SDK 4.0.26 (latest stable).');
+  await show(page, 'mcp'); await page.evaluate(() => { latestSdkRequirements.version = '5.0.0'; }); await show(page, 'setup');
+  await expect(selection).toHaveText('Selected: Creator SDK 5.0.0 (latest stable).');
+  await expect(field(page, 'setup', 'name')).toHaveValue('Draft');
+  await page.evaluate(() => { window.failNext = 'latest_sdk_requirements'; });
+  await field(page, 'setup', 'sdk-retry').click(); await field(page, 'setup', 'sdk-tested').click();
+  const fallback = 'Selected: Creator SDK 4.0.14 (tested fallback, not latest).';
+  await field(page, 'setup', 'refresh').click(); await expect(field(page, 'setup', 'latest-status')).toContainText('Latest Creator SDK: 5.0.0.');
+  await expect(selection).toHaveText(fallback);
+  await show(page, 'mcp'); await show(page, 'setup'); await expect(selection).toHaveText(fallback);
+  await field(page, 'setup', 'sdk-retry').click(); await expect(selection).toContainText('5.0.0 (latest stable)');
+});
+
+test('Setup shows the recommended Editor without redefining the tested fallback', async ({ page }) => {
+  await open(page); await recommendLatest(page, '4.0.48', '6000.4.1f1', { recommendationWarning: 'Recommendation note.' });
+  await show(page, 'setup');
+  await expect(field(page, 'setup', 'recipe')).toContainText('Unity 6000.4.1f1');
+  await expect(field(page, 'setup', 'requirements')).toContainText('Unity 6000.4.1f1');
+  await expect(field(page, 'setup', 'sdk-package-plan')).toContainText('Recommendation note.');
+  await field(page, 'setup', 'name').fill('Space');
+  await page.evaluate(() => { window.hold = 'create_project'; }); await field(page, 'setup', 'create').click();
+  await page.waitForFunction(() => pending.create_project);
+  await page.evaluate(() => {
+    emitFeature('setup', 'setup-progress', { step: 1, detail: 'Checked', environment: latestSdkRequirements.recommendedEnvironment });
+    window.hold = null; pendingReject.create_project(new Error('Stopped'));
+  });
+  await expect(field(page, 'setup', 'error')).toContainText('Stopped');
+  await page.evaluate(() => { window.failNext = 'latest_sdk_requirements'; });
+  await field(page, 'setup', 'sdk-retry').click();
+  await expect(field(page, 'setup', 'sdk-tested')).toHaveText('Use tested SDK 4.0.14');
+  await field(page, 'setup', 'sdk-tested').click();
+  await expect(field(page, 'setup', 'recipe')).toContainText('Unity 6000.3.21f1');
+});
+
+test('Existing repair names an SDK addition in its approval', async ({ page }) => {
+  await open(page); await show(page, 'setup'); await field(page, 'setup', 'existing-tab').click();
+  const change = 'Add com.sidequest.creator-sdk 4.0.48 (latest stable, verified in the official registry).';
+  await page.evaluate(change => {
+    window.inspectionOverride = { editorVersion: '6000.3.21f1', sdkVersion: null, sdkEmbedded: false, findings: [], proposedChanges: [change],
+      canRepair: true, canValidate: false, partialRepair: true, locked: false, skippedChecks: [] };
+  }, change);
+  await field(page, 'setup', 'existing-path').fill('/projects/NoSdk'); await field(page, 'setup', 'inspect').click();
+  await expect(field(page, 'setup', 'approval-label')).toContainText(change);
+  await expect(field(page, 'setup', 'repair')).toBeDisabled();
 });
 
 test('Setup creates once with exact DTO, consumes only scoped progress and completes while hidden', async ({ page }) => {
