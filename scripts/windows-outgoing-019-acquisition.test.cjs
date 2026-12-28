@@ -167,14 +167,14 @@ test('offline: the lifecycle must serve the pinned private successor and retain 
 });
 
 // Run these unfiltered in preflight: missing pins or a missing reviewed binding must fail.
-test('reviewed: field-h2 and the frozen G-derived fixture require independently pinned drafts and distinct runtime generations', () => {
+test('reviewed: field-i and the frozen G-derived fixture require independently pinned drafts and distinct runtime generations', () => {
   const t = require('./windows-outgoing-019-target.cjs');
   t.validateBinding();
   const { baseline, target } = t.binding;
   assert.equal(t.KIND, 'direct-outgoing-0200-0201');
-  assert.equal(baseline.releaseId, 494801018);
-  assert.equal(baseline.assetId, 928801416);
-  assert.equal(baseline.generation, 'a8caf4e9a41dc6e22a2c5fcc71124d77ae1bd18a631623d017d570265687305d');
+  assert.equal(baseline.releaseId, 500637162);
+  assert.equal(baseline.assetId, 957525540);
+  assert.equal(baseline.generation, 'c647309b7c451c18dabd2503a6a31588712089fe2199abeb8b84d848e02ce94c');
   assert.notEqual(baseline.generation, target.generation);
   for (const item of [baseline, target]) {
     assert.equal(item.manifest.modules.mcp.version, '2.7.12');
@@ -211,7 +211,7 @@ test('reviewed: field-h2 and the frozen G-derived fixture require independently 
 
 test('reviewed: only the exact first-attempt hosted dispatch, binding digest, job and lane are admitted', () => {
   const t = require('./windows-outgoing-019-target.cjs');
-  const ref = 'refs/heads/lab/windows-0200-d7ac63b-capture-out';
+  const ref = 'refs/heads/lab/windows-0200-a023075-capture-out';
   const env = {
     GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Windows', RUNNER_ARCH: 'X64',
     GITHUB_REPOSITORY: 'BOBWORKS-XR/CREATOR-HUB', GITHUB_REPOSITORY_ID: '1364807512', GITHUB_EVENT_NAME: 'workflow_dispatch',

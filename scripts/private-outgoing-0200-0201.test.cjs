@@ -18,8 +18,8 @@ const create = lab.createDirectOutgoing019Contract;
 // Unsigned in-memory envelopes. No executable, socket, certificate or native runner.
 function fixture() {
   const baseline = { version: '0.2.0',
-    installer: '47f3609c15f3fed8a5b66c0c46b2d50d62b6239574229e7bf57ac0bc8f2f2899',
-    exe: '0614009897a418eed3cd047ece330225b8302fc3ca9bfe5ce569450d6d9e4ae9' };
+    installer: '4f0d4d47f924a1b3bd6e9d70a1f2f0d1397d73a15cf1bc64d4e4d6b3eab7a53c',
+    exe: '60d5e2b316c5320d4af17454fdf07b48a3d6922574a4cfc030fa9140788cbe14' };
   const installer = Buffer.from('not an installer'), executable = hash('not a PE');
   const descriptorSignature = Buffer.from('untrusted comment: descriptor fixture\n');
   const descriptor = encode({ schemaVersion: 1, appId: 'creator-hub', version: '0.2.1',
@@ -43,10 +43,10 @@ function request(contract, state, host, url, overrides = {}, finish = true) {
   return res;
 }
 
-test('only field H to the private 0.2.1 fixture; reject relabelled bytes and stale pins', () => {
+test('only field I to the private 0.2.1 fixture; reject relabelled bytes and stale pins', () => {
   for (const change of [
     f => { f.baseline.version = '0.1.28'; }, f => { f.targetVersion = '0.2.0'; },
-    f => { f.baseline.installer = hash('other H'); }, f => { f.baseline.exe = hash('other PE'); },
+    f => { f.baseline.installer = hash('other I'); }, f => { f.baseline.exe = hash('other PE'); },
     f => { f.pins.executable = f.baseline.exe; }, f => { f.pins.installer = f.baseline.installer; },
     ...['descriptor', 'descriptorSignature', 'installer', 'manifest'].map(k => f => f[k].fill(0)),
   ]) {
@@ -99,7 +99,7 @@ test('five immutable local responses, no baseline download, and only finished in
 test('private transport refuses aliases, foreign traffic, credentials and historical discovery overrides', () => {
   const c = create(fixture()), state = lab.newState(), host = 'github.com';
   for (const url of [prefix.replace('v0.2.1', 'v0.2.0') + 'Creator.Hub_0.2.0_x64-setup.exe',
-    prefix + '../' + asset, prefix + asset + '?detail=not-for-report', '/releases/494801018']) {
+    prefix + '../' + asset, prefix + asset + '?detail=not-for-report', '/releases/500637162']) {
     assert.equal(request(c, state, host, url).status, 404);
   }
   assert.equal(request(c, state, 'elsewhere.invalid', prefix + asset).status, 421);
@@ -177,13 +177,13 @@ test('embedded validation passes both pin pairs and refuses mixed modes and dire
   }
 });
 
-test('native lifecycle stays confined to the reviewed workflow, staged H, pinned feed and owned cleanup', () => {
+test('native lifecycle stays confined to the reviewed workflow, staged I, pinned feed and owned cleanup', () => {
   bootstrap('driverBootstrap'); // Syntax only. No PowerShell or driver invocation.
   for (const text of [
     "if (-not $Outgoing019 -or $Incoming016", "$env:GITHUB_JOB -cne 'acceptance'",
     "$env:GITHUB_EVENT_NAME -cne 'workflow_dispatch'", "$env:EXPECTED_HARNESS_COMMIT -cne $env:GITHUB_SHA",
-    "$env:GITHUB_REF -cne 'refs/heads/lab/windows-0200-d7ac63b-capture-out'",
-    "data\\Creator.Hub_0.2.0_x64-setup.exe", "$baselineItem.Length -ne 39211165", "runner-config.json",
+    "$env:GITHUB_REF -cne 'refs/heads/lab/windows-0200-a023075-capture-out'",
+    "data\\Creator.Hub_0.2.0_x64-setup.exe", "$baselineItem.Length -ne 39250698", "runner-config.json",
     "$validated.baselineVersion -cne '0.2.0'", "$validated.targetVersion -cne '0.2.1'",
     "exact-direct0200-to-qualified0201-acceptance-fixture-lab-only", "if ($Outgoing019) { '" + kind + "' }",
     "$proxy.ExitCode -ne 0", "$feedResult.servedRouteCount -ne 5", "$feedResult.installerResponseCount -lt 1",

@@ -94,7 +94,7 @@ test('both restarts probe before manual review; baseline consent remains',()=>{
 
 test('SDK request evidence is collected only for this exact private workflow branch',()=>{
  const trace=require('./connect-trace-023.cjs');
- const branch='refs/heads/lab/windows-0200-d7ac63b-capture-out';
+ const branch='refs/heads/lab/windows-0200-a023075-capture-out';
  const owner=fs.readFileSync(path.join(__dirname,'connect-owner-023.ps1'),'utf8');
  const workflow=fs.readFileSync(path.resolve(__dirname,'../.github/workflows/windows-outgoing-019.yml'),'utf8');
  const source=fs.readFileSync(path.join(__dirname,'windows-outgoing-019-target.cjs'),'utf8');

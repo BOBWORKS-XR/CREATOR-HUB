@@ -5,8 +5,8 @@
   "privateOnly": true,
   "baseline": {
     "source": {
-      "commit": "d7ac63b320c88a283e0dfc6d601cadccd1e6cda7",
-      "tree": "196f1596ed9acb33d2a845864cc7f720088d0735"
+      "commit": "a023075fb63903cdb9f5631716ed6eaae3636e71",
+      "tree": "10efb4e30ab9cb65c43fe416174a19b9ce7ac416"
     },
     "version": "0.2.0",
     "asset": "Creator.Hub_0.2.0_x64-setup.exe",
@@ -19,8 +19,8 @@
           "executable": "mcp/creator-works-mcp-launcher.exe",
           "version": "2.7.12",
           "files": {
-            "mcp/creator-works-mcp-launcher.exe": "88b5177e7dd0e1ac84d6488fa95fca09c3be7c4488458c71c3673ff30c5eda45",
-            "mcp/server/creator-works-mcp.mjs": "43a6c327f31b5e6254c966efe2ecdd72139f8ef54205b83481b1cbbd311d9ee8",
+            "mcp/creator-works-mcp-launcher.exe": "140a957941f32ffbc53e6681b7ab96fd9758e25a00f1ae2c3afb941a2b375e08",
+            "mcp/server/creator-works-mcp.mjs": "1a2988ee420da5aa5c14ea542d7f07d0e4fe57e6b27319eed7c61e7fe6b29e78",
             "mcp/server/runtime/node.exe": "c6335d08331c23d68b9f2b18adb102002d76ef150b47248e954c507e0d033664",
             "mcp/server/runtime/LICENSE": "8efdacdc1cfa3460aeb7fe98e3c54337b971d5da70e6eee292b73b981acb220c",
             "mcp/server/runtime/VERSION": "98182b41c9ce3357797985cf12dc3b0124490ef88bc918a905373e7688e6aec9",
@@ -34,74 +34,74 @@
           "executable": "setup/creator-project-setup.exe",
           "version": "0.3.7",
           "files": {
-            "setup/creator-project-setup.exe": "b335f42ece7bcb333a7d9deb73a128468afd071f5b0843ec566534795a32f1a6"
+            "setup/creator-project-setup.exe": "c636c6632ab7d54f27cb203ff0c332124e564d4ae29a49970a69152d30fe555b"
           }
         }
       },
       "managedRouting": {
         "protocol": 1,
         "files": {
-          "routing/creator-hub-mcp-router.exe": "8a39578eb0157531a5fec3e25e176bc22ea07a091f26aec2157cedeacd8c1f84",
-          "routing/router.json": "5f65979437930042a7a5b7d749c48ea842576a4bcffc864b0436083b1524a6d7",
-          "routing/router.minisig": "de613da1eada98cece77bc5a270dd26eb5f28c2b8b139861ddab826cb4ffdea9",
-          "routing/runtime.json": "754714a4bfeafec5a9691f76379fff89496e4f9178a3be4761691bdd1575bdfe",
-          "routing/runtime.minisig": "3da6a44cba13b42b8e1cea8919ac26829e4f745ddc04cab8547777b2077279a3"
+          "routing/creator-hub-mcp-router.exe": "0b2d59982df318177b2963c04f08ba05370b48d5a1cc5ae8afdcaae5d3808849",
+          "routing/router.json": "264124c2952965b1e0da09a51a4c3f52cd9220e1a06b590f5b10ef1d02c2eb9e",
+          "routing/router.minisig": "057e0641cdf1b5326b9cec3c4685378b99d8b0999567e2b2e101631c078367b0",
+          "routing/runtime.json": "208f12826fe959bc2ed9d6ca2afcbf504b83ada03b5c8f6d1d82c56ee1dbc3ae",
+          "routing/runtime.minisig": "d0b80ee8edde366aa0029dfa477ea34d1e69ff6d9a45d1394e86d77371f9cc17"
         }
       }
     },
     "installer": {
-      "bytes": 39211165,
-      "sha256": "47f3609c15f3fed8a5b66c0c46b2d50d62b6239574229e7bf57ac0bc8f2f2899"
+      "bytes": 39250698,
+      "sha256": "4f0d4d47f924a1b3bd6e9d70a1f2f0d1397d73a15cf1bc64d4e4d6b3eab7a53c"
     },
     "descriptor": {
       "bytes": 503,
-      "sha256": "0db22ff687618ff1bf8994048db3bd8f2a2746a649e0e0d3144b2dc248e50a69"
+      "sha256": "36f26c5cc1e8594a955ead1e53d8f8ae9baeb91b0d5c932c85a32e8907e00ef3"
     },
     "descriptorSignature": {
       "bytes": 316,
-      "sha256": "768d3098723fa442fd5fc45d268c039fb1ffa318ea199ff4230bf27c0afe8101"
+      "sha256": "04e07cf32cf5dcaeefdd1dc49d891b53bc43810bb45c1f6b9e7b271a6c952586"
     },
     "latest": {
       "bytes": 673,
-      "sha256": "55e7f8b1d9ba8c91d46fed9e37bbf3f199ee3a92d26c77e85a2829de092d7299"
+      "sha256": "e00fd585a5206a7e060714314fac08d8150b16193fba1bdde24ea56bbda45725"
     },
     "executable": {
-      "bytes": 20335104,
-      "sha256": "0614009897a418eed3cd047ece330225b8302fc3ca9bfe5ce569450d6d9e4ae9"
+      "bytes": 20378112,
+      "sha256": "60d5e2b316c5320d4af17454fdf07b48a3d6922574a4cfc030fa9140788cbe14"
     },
-    "generation": "a8caf4e9a41dc6e22a2c5fcc71124d77ae1bd18a631623d017d570265687305d",
+    "generation": "c647309b7c451c18dabd2503a6a31588712089fe2199abeb8b84d848e02ce94c",
     "buildExitCode": 0,
     "sourceUnchanged": true,
-    "verificationReceiptSha256": "393372504df5b914d044609c90a9fef29acdc3624dfbe29b62fee3819ffde066",
+    "verificationReceiptSha256": "24f5041cad883b2cdc294418639dbacae2f0e03d5a43b59c6fa2fe0c97b5d9af",
     "privateRelease": {
-      "id": 494801018,
-      "tag": "lab-windows-0200-d7ac63b",
-      "source": "d7ac63b320c88a283e0dfc6d601cadccd1e6cda7",
+      "id": 500637162,
+      "tag": "lab-windows-0200-a023075",
+      "source": "a023075fb63903cdb9f5631716ed6eaae3636e71",
       "assets": {
         "creator-hub-windows-x86_64.json": {
-          "id": 928801889,
+          "id": 957526929,
           "bytes": 503,
-          "sha256": "0db22ff687618ff1bf8994048db3bd8f2a2746a649e0e0d3144b2dc248e50a69"
+          "sha256": "36f26c5cc1e8594a955ead1e53d8f8ae9baeb91b0d5c932c85a32e8907e00ef3"
         },
         "creator-hub-windows-x86_64.json.minisig": {
-          "id": 928802119,
+          "id": 957527153,
           "bytes": 316,
-          "sha256": "768d3098723fa442fd5fc45d268c039fb1ffa318ea199ff4230bf27c0afe8101"
+          "sha256": "04e07cf32cf5dcaeefdd1dc49d891b53bc43810bb45c1f6b9e7b271a6c952586"
         },
         "Creator.Hub_0.2.0_x64-setup.exe": {
-          "id": 928801416,
-          "bytes": 39211165,
-          "sha256": "47f3609c15f3fed8a5b66c0c46b2d50d62b6239574229e7bf57ac0bc8f2f2899"
+          "id": 957525540,
+          "bytes": 39250698,
+          "sha256": "4f0d4d47f924a1b3bd6e9d70a1f2f0d1397d73a15cf1bc64d4e4d6b3eab7a53c"
         },
         "latest.json": {
-          "id": 928802339,
+          "id": 957527356,
           "bytes": 673,
-          "sha256": "55e7f8b1d9ba8c91d46fed9e37bbf3f199ee3a92d26c77e85a2829de092d7299"
+          "sha256": "e00fd585a5206a7e060714314fac08d8150b16193fba1bdde24ea56bbda45725"
         }
       }
     },
-    "releaseId": 494801018,
-    "assetId": 928801416
+    "releaseId": 500637162,
+    "assetId": 957525540
   },
   "target": {
     "source": {

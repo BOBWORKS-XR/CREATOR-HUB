@@ -1,4 +1,4 @@
-name: Private Windows H 0200 to fixed lab 0201 update acceptance
+name: Private Windows I 0200 to fixed lab 0201 update acceptance
 on:
   workflow_dispatch:
     inputs:
@@ -7,7 +7,7 @@ on:
 permissions: {contents: read}
 jobs:
   preflight:
-    if: github.event_name == 'workflow_dispatch' && github.sha == inputs.expected_harness_commit && github.run_attempt == 1 && github.repository == 'BOBWORKS-XR/CREATOR-HUB' && github.ref == 'refs/heads/lab/windows-0200-d7ac63b-capture-out'
+    if: github.event_name == 'workflow_dispatch' && github.sha == inputs.expected_harness_commit && github.run_attempt == 1 && github.repository == 'BOBWORKS-XR/CREATOR-HUB' && github.ref == 'refs/heads/lab/windows-0200-a023075-capture-out'
     runs-on: windows-latest
     timeout-minutes: 5
     steps:
