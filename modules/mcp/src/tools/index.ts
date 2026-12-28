@@ -10,6 +10,7 @@ import { writeVSGraph, WriteVSGraphResult } from "./write-vs-graph.js";
 import { generateVSGraph, GenerateVSGraphResult } from "./generate-vs-graph.js";
 import { queryProjectState, ProjectStateResult } from "./query-project.js";
 import { getMCPReference } from "./get-mcp-reference.js";
+import { areaEvidenceTool, reviewAreaEvidence } from "./review-area-evidence.js";
 import { lookupCreatorDocs } from "./lookup-creator-docs.js";
 import { projectFeedback } from "./project-feedback.js";
 import { boundedReadText, hasReadResponseBudget, readResponseBudget, READ_RESPONSE_BUDGET_SCHEMA } from "./read-response-budget.js";
@@ -116,14 +117,15 @@ export function registerTools(selection: ToolGroupSelection = "all"): Tool[] {
         usage: { type: "string", maxLength: 500, description: "Only what the user volunteered; include units/window if supplied, never infer savings" },
       } },
     },
+    areaEvidenceTool,
     {
       name: "get_mcp_reference",
-      description: "Search bundled references or page an entry. For AltVR Creator SDK, use creator-docs, not legacy Banter. Partial excerpts include continuation offsets and manual corrections. Offline and read-only.",
+      description: "Search offline references or page an entry. Use creator-docs for AltVR SDK, field-checks for area loading, multiplayer, saves, playback and rendering. Partial excerpts have continuation offsets. Read-only.",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       inputSchema: {
         type: "object",
         properties: {
-          source: { type: "string", enum: ["manual", "components", "javascript", "workflows", "creator-docs", "graph-performance", "native-diagnostics", "udon-porting"] },
+          source: { type: "string", enum: ["manual", "components", "javascript", "workflows", "creator-docs", "graph-performance", "native-diagnostics", "udon-porting", "field-checks"] },
           query: { type: "string", minLength: 1, maxLength: 128, description: "Keyword search; mutually exclusive with entryId" },
           entryId: { type: "string", minLength: 1, maxLength: 128, description: "Exact entry ID from an earlier result" },
           startOffset: { type: "integer", minimum: 0, default: 0, description: "Use nextOffset from the same entry to continue" },
@@ -1831,6 +1833,9 @@ export async function handleToolCall(
     case "get_mcp_reference":
       result = getMCPReference(args);
       break;
+    case "review_area_evidence":
+      result = reviewAreaEvidence(args);
+      break;
     case "lookup_creator_docs":
       result = await lookupCreatorDocs(args);
       break;
@@ -2327,7 +2332,7 @@ export async function handleToolCall(
   }
 
   result = redactToolDiagnostics(name, result);
-  const graphOrMutation = ["inspect_unity_project", "search_sidequest_vs_nodes", "validate_vs_graph", "generate_vs_graph", "write_vs_graph", "validate_vs_graph_in_unity",
+  const graphOrMutation = ["review_area_evidence", "inspect_unity_project", "search_sidequest_vs_nodes", "validate_vs_graph", "generate_vs_graph", "write_vs_graph", "validate_vs_graph_in_unity",
     "validate_banter_visual_scripting", "set_object_reference", "execute_editor_menu_item", "list_unity_projects",
     "register_unity_project", "unregister_unity_project", "select_unity_project", "get_native_inventory"].includes(name);
   const failure = typeof result === "object" && result !== null &&

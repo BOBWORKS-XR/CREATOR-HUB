@@ -10,6 +10,7 @@ import { matchesCreatorDocsSection, scoreCreatorDocsSection, creatorDocsPageGuid
 import { VS_PERFORMANCE_GUIDANCE } from "./vs-performance-advice.js";
 import { NATIVE_DIAGNOSTICS_GUIDANCE } from "../resources/native-diagnostics.js";
 import { UDON_PORTING_GUIDANCE } from "../resources/udon-porting.js";
+import { FIELD_CHECKS } from "../resources/field-checks.js";
 
 interface ReferenceEntry {
   id: string;
@@ -62,6 +63,7 @@ function objectEntries(source: Record<string, unknown>): ReferenceEntry[] {
 }
 
 const SOURCES: Record<string, { entries: ReferenceEntry[]; guidance: string }> = {
+  "field-checks": { entries: splitReferenceMarkdown(FIELD_CHECKS), guidance: "Offline troubleshooting steps, not proof of installed SDK behaviour or client readiness. Check the installed version, official docs and relevant Kit guide." },
   "udon-porting": { entries: splitReferenceMarkdown(UDON_PORTING_GUIDANCE), guidance: "Read-only Udon porting guidance. It does not convert, enable or verify a graph." },
   "native-diagnostics": { entries: splitReferenceMarkdown(NATIVE_DIAGNOSTICS_GUIDANCE), guidance: "Opt-in diagnostic workflow and evidence boundaries. Not proof of native client integration, live connection, gameplay or measured performance." },
   "graph-performance": { entries: splitReferenceMarkdown(VS_PERFORMANCE_GUIDANCE), guidance: "Advisory graph optimization guidance, not measured performance or permission to rewrite. Profile on the target device and preserve behaviour." },

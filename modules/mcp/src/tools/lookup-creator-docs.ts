@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { CREATOR_DOCS_SNAPSHOT } from "../resources/creator-docs-snapshot.js";
 import { scoreCreatorDocsPage, scoreCreatorDocsSection, creatorDocsPageGuidance } from "../resources/creator-docs-search.js";
 import { excerptLength, getMCPReference, REFERENCE_RESPONSE_MAX_BYTES, splitReferenceMarkdown } from "./get-mcp-reference.js";
-import { checkKitGuide, KIT_PATH, KIT_RAW, KIT_SITE, KIT_TAGS, parseKitIndex, stableKitTag } from "./kit-skills.js";
+import { checkKitGuide, KIT_PATH, KIT_RAW, KIT_SITE, KIT_TAGS, kitRelevance, parseKitIndex, stableKitTag } from "./kit-skills.js";
 
 const SITE = "https://altvr.app/docs/";
 const REPOSITORY = "SideQuestVR/CreatorSDK";
@@ -196,13 +196,15 @@ function createLookup(options: Options, kit: boolean) {
       } else {
         // Old full text is only a ranking hint. All returned excerpts come from
         // the pinned live revision, never silently from the bundled snapshot.
-        selected = index.pages.filter(page => !stale || documents.has(page.path)).map(page => {
-          if (kit) {
+        const relevance = kit ? kitRelevance(index.pages, query) : undefined;
+        selected = index.pages.map((page, i) => {
+          if (stale && !documents.has(page.path)) return { page, rank: 0 };
+          if (relevance) {
             const coverage = score(`${page.title} ${page.summary}`, terms);
             // A world guide mentioning avatars isn't a guide to creating one.
             // Keep multi-topic matches, e.g. a wall that stops props but not avatars.
             if (avatarSearch && coverage <= 1 && !/(^|-)avatars?(-|$)/.test(page.title)) return { page, rank: 0 };
-            return { page, rank: coverage * (terms.length + 1) + score(page.title, terms) };
+            return { page, rank: relevance[i] };
           }
           const bundled = CREATOR_DOCS_SNAPSHOT.pages.find(item => item.path === page.path);
           return { page, rank: scoreCreatorDocsPage(page.path, page.title, bundled?.text || "", query) };

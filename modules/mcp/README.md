@@ -59,7 +59,7 @@ controls. Keep a backup and verify your own SDK/project workflow after upgrading
 
 ## What to Expect in 2.6.0
 
-- **Less context spent on setup:** new configurations default to 25 core tools instead of all 53. This reduces measured tool-schema bytes by about 52%, not your total token bill. Existing Full selections stay Full.
+- **Less context spent on setup:** new configurations default to a smaller set of core tools. Existing Full selections stay Full.
 - **Smaller documentation and scene replies:** focused reference lookup includes corrections, and bounded inspection replies report omitted or missing data. Full references and larger explicit reads remain available.
 - **Keep specialist capabilities:** select **All tools (high context)** for every tool, or a focused SDK, Unity authoring, Testing, or Shader Graph profile, then reconnect the client. All tools also benefits from bounded replies and focused references.
 - **More dependable Editor feedback:** identity-only component queries avoid serialized property dumps, missing properties are explicit, and compile waits account for domain reload. A pending command reports how to resume polling instead of encouraging duplicate edits.
@@ -237,6 +237,32 @@ workflow references without sending entire documents. Results include explicit
 continuations and source revisions; manual replies always include the correction
 guide. This is available in Full, Inspection, Unity authoring, and Banter profiles.
 The original complete references remain available on explicit request.
+
+For offline troubleshooting, try `get_mcp_reference` with
+`{"source":"field-checks","query":"bs-snippet","limit":1}`. This also covers
+spawn order, multiplayer, saving, playback and dark vertex colours.
+
+`review_area_evidence` (Inspection or Full) compares supplied observations.
+It does not load a world, move anyone or approve travel. For example:
+
+```json
+{
+  "areaId":"garden", "revision":"v3", "requestId":"load2",
+  "markerId":"entry", "floorId":"deck",
+  "observation":{"areaId":"garden", "revision":"v3", "requestId":"load2",
+    "mounted":true, "progress":1, "isLoaded":true}
+}
+```
+
+This returns an **unknown** landing. Never infer a successful load from those
+three signals. Omit unknowns. Record a fresh request and instance for each
+load, and identify which instance owns the marker and solid floor hit. Check
+pose, clearance and a safe return in the target client. Only add the player's
+ground contact after entry. For a reload, set `isReload` and include the previous removal checks.
+For multiple prefabs, compare the actual `resolvedPrefab` with the expected path.
+Keep the persistent spawn's supporting section separate from the destination.
+Compare one platform and SDK at a time. `success` means the report ran;
+`overall` summarises evidence, not gameplay or permission to teleport.
 
 Console, import, compiler, and prefab replies also default to 64 KiB of compact
 result text. Complete entries are retained, omissions and original counts are

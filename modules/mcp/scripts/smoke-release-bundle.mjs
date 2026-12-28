@@ -108,7 +108,7 @@ try {
     method: "notifications/initialized",
   })}\n`);
   const tools = await request({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
-  assert.equal(tools.result?.tools?.length, 58);
+  assert.equal(tools.result?.tools?.length, 59);
   assert.equal(tools.result.tools.find(t => t.name === "inspect_unity_project")?.annotations?.readOnlyHint, true);
   const liveDocsTool = tools.result.tools.find((tool) => tool.name === "lookup_creator_docs");
   assert.ok(liveDocsTool);
@@ -149,6 +149,15 @@ try {
   assert.match(rejected.error, /indexed relative \.md path/);
   assert.equal(rejected.networkRequests, undefined, "Invalid source refused before networking");
   const call = (id, name, args) => request({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
+  const field = await call(16, "get_mcp_reference", { source: "field-checks", query: "bs-snippet", limit: 1 });
+  assert.match(JSON.parse(field.result.content[0].text).entries[0].text, /isLoaded/);
+  const area = await call(17, "review_area_evidence", {
+    areaId: "room", revision: "v1", requestId: "r1", markerId: "start", floorId: "floor",
+    sections: { selected: ["main"], required: ["main"], supportOwner: "hall" },
+  });
+  const evidence = JSON.parse(area.result.content[0].text);
+  assert.deepEqual(evidence.sections.missing, ["hall"]);
+  assert.equal(evidence.landing.status, "unknown");
   const second = path.join(temporaryDirectory, "unregistered");
   for (const dir of ["Assets", "Packages", "ProjectSettings"]) mkdirSync(path.join(second, dir), { recursive: true });
   writeFileSync(path.join(second, "ProjectSettings", "ProjectVersion.txt"), "m_EditorVersion: 6000.3.21f1\n");

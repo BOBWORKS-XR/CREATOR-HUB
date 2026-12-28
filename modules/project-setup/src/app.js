@@ -30,6 +30,8 @@ const elements = {
 };
 
 let environment = null;
+let sdkChoice = null;
+let checkingSdk = false;
 let createdProject = null;
 let busy = false;
 let creating = false;
@@ -76,15 +78,18 @@ function updateControls() {
   }
   for (const field of [elements.projectName, elements.parentFolder, elements.browse]) field.disabled = locked;
   const canBootstrap = environment && (environment.platform === 'windows' || environment.platform === 'linux');
-  elements.create.disabled = locked || !environment || (!environment.ready && !canBootstrap);
-  elements.create.textContent = environment && !environment.ready && canBootstrap ? 'Set up and create project' : 'Create and validate project';
+  elements.create.disabled = locked || !sdkChoice || !environment || (!environment.ready && !canBootstrap);
+  const bootstrap = environment && !environment.ready && canBootstrap;
+  elements.create.textContent = sdkChoice?.useTestedSdk
+    ? `${bootstrap ? 'Set up and create' : 'Create'} with tested SDK ${environment.recipe.creatorSdkVersion} and Unity ${sdkChoice.editorVersion}`
+    : bootstrap ? 'Set up and create project' : 'Create and validate project';
   document.querySelector('#requirements-consent').classList.toggle('hidden', !environment || (environment.ready && environment.hubInstalled) || !canBootstrap);
   elements.create.classList.toggle('hidden', Boolean(createdProject));
   elements.openProject.classList.toggle('hidden', !createdProject);
   elements.openProject.disabled = opening;
   elements.createAnother.classList.toggle('hidden', !createdProject);
   elements.createAnother.disabled = opening || checking;
-  elements.refresh.disabled = busy || inspecting || checking;
+  elements.refresh.disabled = busy || inspecting || checking || checkingSdk;
   for (const button of [newMode, existingMode]) button.disabled = busy || inspecting || opening || checking;
   existing.path.disabled = busy || inspecting || checking || opening;
   existing.browse.disabled = busy || inspecting || checking || opening;
@@ -100,8 +105,8 @@ function updateControls() {
   elements.openProject.disabled = busy || opening;
   document.querySelector('#open-existing-button').disabled = busy || opening;
   const label = mode === 'existing' ? busy ? 'Working in Unity' : inspecting ? 'Inspecting project' : existingCompleted ? 'Project validated' : existingReport ? 'Review findings' : 'Select a project'
-    : busy ? restartingHub ? 'Restarting Unity Hub' : createdProject ? 'Adding to Unity Hub' : 'Creating project' : createdProject ? 'Project ready' : checking ? 'Checking' : environment?.ready ? 'Ready to create' : 'Setup required';
-  const ready = mode === 'existing' ? Boolean(existingCompleted) : Boolean(createdProject || environment?.ready);
+    : busy ? restartingHub ? 'Restarting Unity Hub' : createdProject ? 'Adding to Unity Hub' : 'Creating project' : createdProject ? 'Project ready' : checking || checkingSdk ? 'Checking' : sdkChoice && environment?.ready ? 'Ready to create' : 'Setup required';
+  const ready = mode === 'existing' ? Boolean(existingCompleted) : Boolean(createdProject || (sdkChoice && environment?.ready));
   const blocked = mode === 'existing' && existingReport?.findings.some(finding => finding.status === 'blocked');
   elements.overall.className = `overall-status ${blocked ? 'blocked' : !busy && !checking && !inspecting && ready ? 'ready' : 'checking'}`;
   elements.overall.innerHTML = `<span></span>${label}`;
@@ -132,7 +137,6 @@ function renderEnvironment(report) {
   if (!elements.parentFolder.value && report.suggestedProjectParent) {
     elements.parentFolder.value = report.suggestedProjectParent;
   }
-  elements.recipe.textContent = `Approved recipe: Unity ${report.recipe.editorVersion} · Creator SDK ${report.recipe.creatorSdkVersion} · URP ${report.recipe.urpVersion} · Input ${report.recipe.inputSystemVersion}`;
   elements.requirements.innerHTML = [
     requirement('Unity Hub or Unity CLI', report.hubInstalled || report.unityCliInstalled, report.hubInstalled ? report.hubVersion ? `Hub ${report.hubVersion}` : 'Hub detected' : report.unityCliInstalled ? 'CLI detected' : 'Missing'),
     requirement(`Unity ${report.recipe.editorVersion}`, Boolean(editor), editor ? 'Installed' : 'Missing'),
@@ -151,14 +155,45 @@ function renderEnvironment(report) {
   elements.unityDownload.classList.toggle('hidden', report.hubInstalled || report.unityCliInstalled);
 }
 
-async function refresh() {
-  if (busy || inspecting || checking) return;
-  checking = true;
+async function reviewSdk(report) {
+  // The legacy iframe host exposes only the tested recipe, not the registry command.
+  const hosted = window !== window.parent;
+  checkingSdk = true;
   updateControls();
   try {
-    renderEnvironment(await invoke('probe_environment'));
+    const preview = hosted ? null : await invoke('latest_sdk_requirements');
+    if (preview?.creationProblem) throw new Error(preview.creationProblem);
+    const plan = hosted ? report : preview?.recommendedEnvironment;
+    const recipe = plan?.recipe;
+    if (!recipe?.creatorSdkVersion || !recipe.editorVersion || !recipe.urpVersion || !recipe.inputSystemVersion
+      || (!hosted && (recipe.creatorSdkVersion !== preview.version || recipe.editorVersion !== preview.recommendedEditorVersion))) {
+      throw new Error('The Creator SDK and Unity versions could not be confirmed.');
+    }
+    renderEnvironment(plan);
+    elements.recipe.textContent = `${hosted ? 'Tested' : 'Latest'}: Unity ${recipe.editorVersion} · Creator SDK ${recipe.creatorSdkVersion} · URP ${recipe.urpVersion} · Input ${recipe.inputSystemVersion}${preview?.recommendationWarning ? ' · ' + preview.recommendationWarning : ''}`;
+    sdkChoice = hosted ? { useTestedSdk: true, editorVersion: recipe.editorVersion }
+      : { sdkVersion: recipe.creatorSdkVersion, editorVersion: recipe.editorVersion };
+  } catch (error) {
+    elements.recipe.textContent = `${error} Check requirements again before creating a project.`;
+  } finally {
+    checkingSdk = false;
+    updateControls();
+  }
+}
+
+async function refresh() {
+  if (busy || inspecting || checking || checkingSdk) return;
+  checking = true;
+  sdkChoice = null;
+  elements.recipe.textContent = 'Checking Creator SDK and Unity versions...';
+  updateControls();
+  try {
+    const report = await invoke('probe_environment');
+    renderEnvironment(report);
+    if (!createdProject) reviewSdk(report);
   } catch (error) {
     environment = null;
+    elements.recipe.textContent = 'Check requirements again before creating a project.';
     showActionError(error);
   } finally {
     checking = false;
@@ -214,7 +249,7 @@ function renderTransfer(transfer) {
 
 elements.create.addEventListener('click', async () => {
   const canBootstrap = environment && (environment.platform === 'windows' || environment.platform === 'linux');
-  if (mode !== 'new' || busy || inspecting || checking || createdProject || !environment || (!environment.ready && !canBootstrap)) return;
+  if (mode !== 'new' || busy || inspecting || checking || createdProject || !sdkChoice || !environment || (!environment.ready && !canBootstrap)) return;
   busy = true;
   creating = true;
   updateControls();
@@ -264,7 +299,12 @@ elements.create.addEventListener('click', async () => {
     const result = await invoke('create_project', { request: {
       projectName: elements.projectName.value,
       parentDirectory: elements.parentFolder.value,
+      ...sdkChoice,
     }});
+    if (result.failureCode === 'sdkPrecreationRefused') {
+      sdkChoice = null;
+      elements.recipe.textContent = 'Check requirements again to review the Creator SDK and Unity versions.';
+    }
     if (!result.success) throw new Error(result.message || 'Project validation failed.');
     createdProject = result.projectPath;
     renderHubResult(result.hub);
@@ -279,7 +319,10 @@ elements.create.addEventListener('click', async () => {
     if (unlisten) unlisten();
     if (unlistenRequirements) unlistenRequirements();
     renderTransfer(null);
-    try { renderEnvironment(await invoke('probe_environment')); } catch { /* Retain the failure and last known requirements. */ }
+    try {
+      const report = await invoke('probe_environment');
+      if (!sdkChoice || report.recipe.editorVersion === sdkChoice.editorVersion) renderEnvironment(report);
+    } catch { /* Retain the failure and last known requirements. */ }
     busy = false;
     creating = false;
     elements.activity.classList.add('hidden');
@@ -298,7 +341,7 @@ elements.openProject.addEventListener('click', async () => {
   finally { opening = false; updateControls(); }
 });
 
-elements.createAnother.addEventListener('click', () => {
+elements.createAnother.addEventListener('click', async () => {
   if (opening || checking || busy) return;
   createdProject = null;
   hubResult = null;
@@ -309,7 +352,7 @@ elements.createAnother.addEventListener('click', () => {
   elements.projectName.value = '';
   elements.result.classList.add('hidden');
   elements.actionError.classList.add('hidden');
-  updateControls();
+  await refresh();
   elements.projectName.focus();
 });
 

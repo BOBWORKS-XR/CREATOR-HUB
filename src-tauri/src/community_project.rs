@@ -592,7 +592,9 @@ fn publish_helper(
     staging: &Path,
     mut wait_for_reader: impl FnMut(std::time::Duration),
 ) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + HELPER_PUBLISH_BUDGET;
+    // Slow first-time validation must not consume the Windows reader wait.
+    // Subsequent validation and retries all share the same deadline.
+    let mut deadline = None;
     let staged_snapshot = helper_snapshot(staging)?;
     for attempt in 0..=HELPER_PUBLISH_RETRIES {
         let checked = fresh(target)?;
@@ -606,13 +608,15 @@ fn publish_helper(
         {
             return Err("Staged Unity helper files changed. Nothing was installed.".into());
         }
-        if attempt > 0 && std::time::Instant::now() >= deadline {
+        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
             return Err("Timed out waiting for the Unity helper files to become available. Existing files were not replaced. Close other apps using this project folder and try again.".into());
         }
         match publish_directory(staging, &Path::new(&checked.path).join(PACKAGE)) {
             Ok(()) => return Ok(()),
             Err(error) => {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let now = std::time::Instant::now();
+                let deadline = *deadline.get_or_insert_with(|| now + HELPER_PUBLISH_BUDGET);
+                let remaining = deadline.saturating_duration_since(now);
                 if attempt < HELPER_PUBLISH_RETRIES
                     && transient_publication_error(&error)
                     && !remaining.is_zero()
@@ -2010,7 +2014,10 @@ mod tests {
         let (target, staging, held) = held_helper(root.path());
         let mut held = Some(held);
         let mut waits = 0;
-        publish_helper(&target, staging.path(), |_| {
+        publish_helper(&target, staging.path(), |wait| {
+            if waits == 0 {
+                assert_eq!(wait, std::time::Duration::from_millis(50));
+            }
             waits += 1;
             drop(held.take());
         })

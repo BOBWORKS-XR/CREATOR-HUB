@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { queryProjectState } from "../dist/tools/query-project.js";
 import { handleToolCall } from "../dist/tools/index.js";
+import { atomicWriteFileSync } from "../dist/lib/files.js";
 
 function createConfig(projectPath) {
   const assetsPath = path.join(projectPath, "Assets");
@@ -245,7 +246,8 @@ test("fresh targeted hierarchy queries use a correlated live result without rewr
         assert.equal(command.rootPath, "Root");
         assert.equal(command.maxResults, 5);
         assert.deepEqual(command.propertyNames, ["m_Mass"]);
-        await writeFile(path.join(resultsPath, `${command.id}.json`), JSON.stringify({
+        // Match the Editor's WriteAtomicText; readers must never see a partial receipt.
+        atomicWriteFileSync(path.join(resultsPath, `${command.id}.json`), JSON.stringify({
           commandId: command.id,
           success: true,
           sceneName: "Fixture",
@@ -257,7 +259,7 @@ test("fresh targeted hierarchy queries use a correlated live result without rewr
           truncated: false,
           timestamp: Date.now(),
         }));
-        await writeFile(path.join(commandResultsPath, `${command.id}.json`), JSON.stringify({
+        atomicWriteFileSync(path.join(commandResultsPath, `${command.id}.json`), JSON.stringify({
           commandId: command.id,
           success: true,
         }));
@@ -276,7 +278,7 @@ test("fresh targeted hierarchy queries use a correlated live result without rewr
     });
     await bridge;
 
-    assert.equal(result.success, true);
+    assert.equal(result.success, true, JSON.stringify(result));
     assert.equal(result.source, "unity-live-targeted-query");
     assert.equal(result.snapshot?.refreshed, true);
     assert.deepEqual(result.data.objects, [{ path: "Root", localPosition: [4, 5, 6] }]);
@@ -308,7 +310,7 @@ test("contains filters use a correlated identity query instead of a full-state e
         assert.equal(command.filter, "Space");
         assert.equal(command.match, "contains");
         assert.equal(command.rootPath, "");
-        await writeFile(path.join(resultsPath, `${command.id}.json`), JSON.stringify({
+        atomicWriteFileSync(path.join(resultsPath, `${command.id}.json`), JSON.stringify({
           commandId: command.id,
           success: true,
           sceneName: "Fixture",
@@ -320,7 +322,7 @@ test("contains filters use a correlated identity query instead of a full-state e
           truncated: false,
           timestamp: Date.now(),
         }));
-        await writeFile(path.join(commandResultsPath, `${command.id}.json`), JSON.stringify({
+        atomicWriteFileSync(path.join(commandResultsPath, `${command.id}.json`), JSON.stringify({
           commandId: command.id,
           success: true,
         }));

@@ -279,14 +279,29 @@ async function setup(page, options = {}) {
       if (command === 'open_plugins_website') return;
       if (command === 'probe_environment' && window.options.pendingProbe) await new Promise((resolve, reject) => { window.finishProbe = resolve; window.rejectProbe = reject; });
       if (command === 'probe_environment' && window.options.probeError) throw window.options.probeError;
-      if (command === 'probe_environment') return {
+      const environment = {
         platform: window.options.platform || 'windows', ready: !window.options.missingUnity, hubInstalled: !window.options.missingHub, unityCliInstalled: false,
         hubVersion: window.options.legacyHub ? '3.14.4' : '3.21.1', hubAutoRegistration: !window.options.legacyHub,
         suggestedProjectParent: 'F:\\UnityTest', blockers: window.options.missingUnity ? ['Unity Editor 6000.3.21f1 is not installed.'] : [],
         recipe: { editorVersion: '6000.3.21f1', creatorSdkVersion: '4.0.14', urpVersion: '17.3.0', inputSystemVersion: '1.20.0' },
         editors: window.options.missingUnity ? [] : [{ exactRecipe: true, androidPlayer: true, androidSdk: true, androidNdk: true, openJdk: true, windowsStandalone: true, urpTemplate: 'template.tgz' }],
       };
+      if (command === 'probe_environment') return environment;
+      if (command === 'latest_sdk_requirements') {
+        if (window.options.pendingSdk) await new Promise(resolve => { window.finishSdk = resolve; });
+        if (window.options.sdkError) throw window.options.sdkError;
+        const { version = '4.0.50', editor = '6000.3.21f1' } = window.options;
+        return {
+          version, unityVersion: '6000.3',
+          dependencies: { 'com.unity.render-pipelines.universal': '17.4.0', 'com.unity.inputsystem': '1.4.4', 'com.unity.visualscripting': '1.9.1' },
+          recommendedEditorVersion: editor, recommendationWarning: window.options.warning || null, creationProblem: null,
+          recommendedEnvironment: { ...environment, recipe: { ...environment.recipe,
+            creatorSdkVersion: version, editorVersion: editor, urpVersion: editor === '6000.4.3f1' ? '17.4.0' : '17.3.0' } },
+          ...window.options.preview,
+        };
+      }
       if (command === 'create_project') {
+        if (window.options.refusal) return window.options.refusal;
         if (window.options.pending) await new Promise(resolve => window.finishCreate = resolve);
         if (window.options.createError) throw window.options.createError;
         if (window.options.failCreate) throw 'Project already exists. No files were changed.';
@@ -311,10 +326,85 @@ async function setup(page, options = {}) {
     } } };
   }, options);
   await page.goto('http://127.0.0.1:4187');
-  if (options.freshTerms) return;
+  if (options.freshTerms || options.pendingSdk || options.sdkError || options.preview) return;
   if (options.missingUnity && options.platform && options.platform !== 'windows') await expect(page.locator('#create-button')).toBeDisabled();
   else await expect(page.locator('#create-button')).toBeEnabled();
 }
+
+test('legacy Create sends the displayed latest SDK and exact recommended Editor', async ({ page }) => {
+  await setup(page, { version: '5.1.0', editor: '6000.4.3f1', warning: 'Review this recommendation.' });
+  const recipe = page.locator('#recipe-line');
+  await expect(recipe).toContainText('Creator SDK 5.1.0');
+  await expect(recipe).toContainText('Unity 6000.4.3f1');
+  await expect(recipe).toContainText('URP 17.4.0');
+  await expect(recipe).toContainText('Input 1.20.0');
+  await expect(recipe).toContainText('Review this recommendation.');
+  await expect(page.locator('#requirements')).toContainText('Unity 6000.4.3f1');
+  await page.locator('#create-button').click();
+  await expect(page.locator('#result.success')).toBeVisible();
+  expect(await page.evaluate(() => window.calls.find(c => c.command === 'create_project').args.request)).toEqual({
+    projectName: 'My Creator Space', parentDirectory: 'F:\\UnityTest', sdkVersion: '5.1.0', editorVersion: '6000.4.3f1',
+  });
+});
+
+test('legacy hosted Create explicitly names and requests the tested recipe', async ({ page }) => {
+  await setup(page);
+  await page.evaluate(() => {
+    window.calls = [];
+    const frame = document.createElement('iframe');
+    frame.src = '/';
+    frame.onload = () => {
+      const { port1, port2 } = new MessageChannel();
+      port1.onmessage = async ({ data }) => {
+        if (data.type !== 'invoke') return;
+        const result = await window.__TAURI__.core.invoke(data.command, data.args);
+        port1.postMessage({ type: 'result', id: data.id, ok: true, result });
+      };
+      frame.contentWindow.postMessage({ type: 'creator-host-connect', protocol: 1 }, location.origin, [port2]);
+    };
+    document.body.append(frame);
+  });
+  const create = page.frameLocator('iframe').locator('#create-button');
+  await expect(create).toHaveText('Create with tested SDK 4.0.14 and Unity 6000.3.21f1');
+  expect(await page.evaluate(() => window.calls.map(c => c.command))).toEqual(['probe_environment']);
+  await create.click();
+  await expect(page.frameLocator('iframe').locator('#result.success')).toBeVisible();
+  expect(await page.evaluate(() => window.calls.find(c => c.command === 'create_project').args.request)).toEqual({
+    projectName: 'My Creator Space', parentDirectory: 'F:\\UnityTest', useTestedSdk: true, editorVersion: '6000.3.21f1',
+  });
+});
+
+test('legacy Create waits for a verified preview without blocking existing projects or falling back', async ({ page }) => {
+  await setup(page, { pendingSdk: true, sdkError: 'Registry unavailable' });
+  await page.waitForFunction(() => window.finishSdk);
+  await expect(page.locator('#create-button')).toBeDisabled();
+  await page.locator('#existing-mode').click();
+  await page.evaluate(() => window.finishSdk());
+  await page.locator('#new-mode').click();
+  await expect(page.locator('#recipe-line')).toContainText('Registry unavailable');
+  await page.evaluate(() => Object.assign(window.options, { pendingSdk: false, sdkError: null, preview: { recommendedEditorVersion: '6000.4.3f1' } }));
+  await page.locator('#refresh-button').click();
+  await expect(page.locator('#recipe-line')).toContainText('could not be confirmed');
+  await expect(page.locator('#create-button')).toBeDisabled();
+  await page.locator('#create-button').dispatchEvent('click');
+  expect(await page.evaluate(() => window.calls.some(c => c.command === 'create_project'))).toBe(false);
+});
+
+test('legacy Create retires a refused selection until a fresh review and click', async ({ page }) => {
+  await setup(page, { refusal: { success: false, failureCode: 'sdkPrecreationRefused', reason: 'sdkChanged', currentSdkVersion: '5.2.0', message: 'SDK changed.' } });
+  await expect(page.locator('#recipe-line')).toContainText('Creator SDK 4.0.50');
+  await expect(page.locator('#recipe-line')).toContainText('URP 17.3.0');
+  await page.locator('#create-button').click();
+  await expect(page.locator('#result')).toContainText('SDK changed.');
+  await expect(page.locator('#create-button')).toBeDisabled();
+  await page.evaluate(() => Object.assign(window.options, { refusal: null, version: '5.2.0' }));
+  await page.locator('#refresh-button').click();
+  await expect(page.locator('#recipe-line')).toContainText('Creator SDK 5.2.0');
+  expect(await page.evaluate(() => window.calls.filter(c => c.command === 'create_project'))).toHaveLength(1);
+  await page.locator('#create-button').click();
+  await expect(page.locator('#result.success')).toBeVisible();
+  expect(await page.evaluate(() => window.calls.filter(c => c.command === 'create_project').map(c => c.args.request.sdkVersion))).toEqual(['4.0.50', '5.2.0']);
+});
 
 for (const failure of [false, true]) test(`existing-project controls cannot collide with a pending requirements check (${failure ? 'failure' : 'success'})`, async ({ page }) => {
   await setup(page);
@@ -731,7 +821,7 @@ test('app switcher supports keyboard, outside dismissal and bounded links', asyn
   await expect(page.locator('#suite-current')).toBeFocused();
   await page.keyboard.press('Tab');
   await expect(page.locator('#suite-menu')).toBeHidden();
-  expect(await page.evaluate(() => window.calls.every(call => ['probe_environment', 'open_official_url'].includes(call.command)))).toBe(true);
+  expect(await page.evaluate(() => window.calls.every(call => ['probe_environment', 'latest_sdk_requirements', 'open_official_url'].includes(call.command)))).toBe(true);
 });
 
 test('menu navigation preserves a running project workflow without Plugins', async ({ page }) => {

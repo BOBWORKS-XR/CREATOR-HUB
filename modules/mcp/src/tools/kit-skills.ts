@@ -58,6 +58,42 @@ export function parseKitIndex(text: string) {
   return pages;
 }
 
+const filler = new Set(("a add after an and are as at be but by can do does for from get how i in into is it make me " +
+  "my need not of on or our so something that the their them then this to use want we what when where which who with you your").split(" "));
+
+function keywords(text: string) {
+  const words = text.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 1 && !filler.has(w));
+  return new Set(words.map(w => w.replace(/ies$/, "y").replace(/(?<=[a-z]{2}[a-rt-z])s$/, "")
+    .replace(/(?<=[a-z]{3})(?:ed|ing)$/, "").replace(/(?<=[a-z]{2})e$/, "")));
+}
+
+// Use the Kit's own routing principle: a word shared by many descriptions
+// is weaker evidence than a distinctive term. Only the index is needed.
+export function kitRelevance(pages: { title: string; summary?: string }[], query: string) {
+  const terms = [...keywords(query)];
+  const descriptions = pages.map(page => keywords(page.summary ?? ""));
+  const weights = terms.map(term => {
+    const count = descriptions.filter(words => words.has(term)).length;
+    return Math.log((pages.length + 1) / (count + 1));
+  });
+  return pages.map((page, i) => {
+    if (page.title === query.toLowerCase()) return Number.MAX_SAFE_INTEGER;
+    let rank = 0;
+    let matched = false;
+    const title = keywords(page.title);
+    for (const [j, term] of terms.entries()) {
+      if (descriptions[i].has(term)) {
+        rank += weights[j];
+        matched = true;
+      }
+      // A word in the skill's name counts like a word half as common.
+      if (title.has(term)) rank += Math.LN2;
+    }
+    // A word present in every summary still matches a single-guide index.
+    return rank || (matched ? Number.EPSILON : 0);
+  });
+}
+
 export function checkKitGuide(text: string, name: string) {
   const header = /^---\n([\s\S]{1,4096}?)\n---\n/.exec(text);
   const names = header?.[1].split("\n").filter(line => line.startsWith("name:"));

@@ -911,12 +911,30 @@ fn cli_in_profile(
     Ok(result)
 }
 
-fn entries(value: &Value) -> Vec<&Value> {
-    match &value["data"] {
+fn registry_paths<'a>(
+    value: &'a Value,
+    source: &str,
+    legacy: bool,
+    warnings: &mut Vec<String>,
+) -> Vec<&'a str> {
+    let rows: Vec<_> = match &value["data"] {
         Value::Array(values) => values.iter().take(MAX_PROJECTS + 1).collect(),
-        Value::Object(values) => values.values().take(MAX_PROJECTS + 1).collect(),
-        _ => Vec::new(),
+        Value::Object(values) if legacy => values.values().take(MAX_PROJECTS + 1).collect(),
+        _ => {
+            warnings.push(format!("{source} returned an unrecognized project list."));
+            return Vec::new();
+        }
+    };
+    let paths: Vec<_> = rows
+        .iter()
+        .filter_map(|entry| entry["path"].as_str().filter(|path| !path.is_empty()))
+        .collect();
+    if paths.len() != rows.len() {
+        warnings.push(format!(
+            "{source} returned unrecognized project entries. Add missing folders manually."
+        ));
     }
+    paths
 }
 
 fn selected_project(config: &Path) -> Result<Option<String>, String> {
@@ -986,14 +1004,11 @@ fn discover(config: &Path, saved_file: &Path, current_hub: Result<Value, String>
         Err(error) => warnings.push(error),
     }
     match current_hub {
-        Ok(value) if value["data"].is_array() => {
-            for entry in entries(&value) {
-                if let Some(path) = entry["path"].as_str() {
-                    insert(path, "Unity Hub", false);
-                }
+        Ok(value) => {
+            for path in registry_paths(&value, "Unity Hub", false, &mut warnings) {
+                insert(path, "Unity Hub", false);
             }
         }
-        Ok(_) => warnings.push("Unity Hub returned an unrecognized project list.".into()),
         Err(error) => warnings.push(error),
     }
     for (relative, source, mcp) in [
@@ -1014,21 +1029,19 @@ fn discover(config: &Path, saved_file: &Path, current_hub: Result<Value, String>
             continue;
         }
         match json(&path) {
-            Ok(value) => {
-                let rows = if mcp {
-                    value["channels"]
-                        .as_array()
-                        .map(|a| a.iter().take(MAX_PROJECTS).collect())
-                        .unwrap_or_default()
-                } else {
-                    entries(&value)
+            Ok(value) if mcp => {
+                let Some(channels) = value["channels"].as_array() else {
+                    continue;
                 };
-                for row in rows {
-                    if let Some(path) =
-                        row[if mcp { "unity_project_path" } else { "path" }].as_str()
-                    {
+                for row in channels.iter().take(MAX_PROJECTS) {
+                    if let Some(path) = row["unity_project_path"].as_str() {
                         insert(path, source, false);
                     }
+                }
+            }
+            Ok(value) => {
+                for path in registry_paths(&value, source, true, &mut warnings) {
+                    insert(path, source, false);
                 }
             }
             Err(_) => warnings.push(format!(
@@ -1082,27 +1095,22 @@ fn discover_linux_profiles(
     let mut paths = Vec::new();
     for (flatpak, result) in [(false, native), (true, flatpak)] {
         match result {
-            Ok(value) if value["data"].is_array() => {
-                for entry in entries(&value) {
-                    if let Some(path) = entry["path"].as_str() {
-                        if local_path(Path::new(path))
-                            && path.len() <= 4096
-                            && paths.len() < MAX_PROJECTS + 1
-                            && seen.insert(key(Path::new(path)))
-                        {
-                            paths.push(serde_json::json!({ "path": path }));
-                        }
+            Ok(value) => {
+                let source = if flatpak {
+                    "Unity Hub (Flatpak)"
+                } else {
+                    "Unity Hub"
+                };
+                for path in registry_paths(&value, source, false, &mut warnings) {
+                    if local_path(Path::new(path))
+                        && path.len() <= 4096
+                        && paths.len() < MAX_PROJECTS + 1
+                        && seen.insert(key(Path::new(path)))
+                    {
+                        paths.push(serde_json::json!({ "path": path }));
                     }
                 }
             }
-            Ok(_) => warnings.push(
-                if flatpak {
-                    "Unity Hub (Flatpak) returned an unrecognized project list."
-                } else {
-                    "Unity Hub returned an unrecognized project list."
-                }
-                .into(),
-            ),
             Err(error) => warnings.push(if flatpak {
                 format!("Unity Hub (Flatpak): {error}")
             } else {
@@ -1415,20 +1423,74 @@ pub async fn remove_project_folder(
     .map_err(|_| "Project-list worker failed.")?
 }
 
+// Match the Projects recovery UI's version grammar, not a particular release line.
+fn editor_version_label(value: &str) -> bool {
+    let Some((major, rest)) = value.split_once('.') else {
+        return false;
+    };
+    let Some((minor, rest)) = rest.split_once('.') else {
+        return false;
+    };
+    let Some((patch, revision)) = rest.split_once(['a', 'b', 'f', 'p']) else {
+        return false;
+    };
+    [major, minor, patch, revision]
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
 #[cfg(any(not(all(target_os = "linux", feature = "integrated-features")), test))]
-fn editor_from(value: &Value, version: &str) -> Option<PathBuf> {
-    entries(value)
-        .into_iter()
-        .filter(|v| v["version"] == version)
-        .filter_map(|v| v["location"].as_str())
-        .map(PathBuf::from)
-        .find(|p| {
-            local_path(p)
-                && p.file_name()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("Unity.exe"))
-                && p.is_file()
-                && crate::platform::reject_links(p).is_ok()
-        })
+fn editor_from(value: &Value, version: &str) -> Result<Option<PathBuf>, String> {
+    const UNVERIFIED: &str = "Unity registry could not verify the exact Editor location. Check Installs in Unity Hub or open the project there manually. No project upgrade was attempted.";
+    let editors = value["data"]
+        .as_array()
+        .filter(|rows| rows.len() <= MAX_PROJECTS)
+        .ok_or(UNVERIFIED)?;
+    let mut unverified = false;
+    for row in editors {
+        let Some((label, location)) = row["version"]
+            .as_str()
+            .filter(|v| editor_version_label(v))
+            .zip(row["location"].as_str())
+        else {
+            unverified = true;
+            continue;
+        };
+        if label != version {
+            continue;
+        }
+        unverified = true;
+        let path = Path::new(location);
+        if !local_path(path)
+            || !path
+                .file_name()
+                .is_some_and(|s| s.eq_ignore_ascii_case("Unity.exe"))
+        {
+            continue;
+        }
+        // A custom install need not use a version folder, but an explicit
+        // <version>/Editor/Unity.exe must not contradict the registration.
+        let folder_version = path
+            .parent()
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("Editor"))
+            })
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .filter(|s| editor_version_label(s));
+        if folder_version.is_some_and(|v| v != version) {
+            continue;
+        }
+        if crate::platform::reject_links(path).is_ok() && path.is_file() {
+            return Ok(Some(path.to_path_buf()));
+        }
+    }
+    if unverified {
+        return Err(UNVERIFIED.into());
+    }
+    Ok(None)
 }
 
 #[cfg(all(target_os = "linux", any(feature = "integrated-features", test)))]
@@ -1531,7 +1593,11 @@ fn check_open_project(project: &Project) -> Result<(), String> {
             "Project SDK or Unity version changed. Refresh Projects before opening.".into(),
         );
     }
-    check_project_lock(root)
+    check_project_lock(root)?;
+    if !editor_version_label(&project.unity_version) {
+        return Err("Unity registry cannot match this project's unrecognized Editor version. Check the version and open it manually in Unity Hub. No project upgrade was attempted.".into());
+    }
+    Ok(())
 }
 
 fn open_command(project: &Project, editor: &Path) -> Result<std::process::Command, String> {
@@ -1560,7 +1626,7 @@ pub async fn open_unity_project(handle: tauri::AppHandle, id: String) -> Result<
             &project.unity_version,
         );
         #[cfg(not(all(target_os = "linux", feature = "integrated-features")))]
-        let editor = editor_from(&cli(&["editors", "--installed"] )?, &project.unity_version);
+        let editor = editor_from(&cli(&["editors", "--installed"])?, &project.unity_version)?;
         let editor = editor
             .ok_or_else(|| format!("Unity {} is not available. Install this exact version in Unity Hub, then retry. No project upgrade was attempted.", project.unity_version))?;
         open_command(&project, &editor)?.spawn().map_err(|_| "Unity could not be started.")?;
@@ -2468,7 +2534,7 @@ mod tests {
             .split("fn cli(args:")
             .nth(1)
             .unwrap()
-            .split("fn entries(")
+            .split("fn registry_paths")
             .next()
             .unwrap();
         assert!(cli_body.contains("pin_helper(&path, HELPER_BYTES, HELPER_SHA256)"));
@@ -2972,6 +3038,53 @@ mod tests {
     }
 
     #[test]
+    fn unfamiliar_registry_rows_warn_without_losing_manual_or_known_projects() {
+        let root = tempfile::tempdir().unwrap();
+        let manual = root.path().join("Manual");
+        let registered = root.path().join("Registered");
+        let legacy = root.path().join("Legacy");
+        for path in [&manual, &registered, &legacy] {
+            fixture(path, json!({}));
+        }
+        let saved = root.path().join("saved.json");
+        let saved_bytes = json!({"paths": [manual]}).to_string();
+        fs::write(&saved, &saved_bytes).unwrap();
+        fs::create_dir(root.path().join("UnityHub")).unwrap();
+        let old_list = root.path().join("UnityHub/projects-v1.json");
+        let old_bytes = json!({"data": {"id": {"path": legacy}}}).to_string();
+        fs::write(&old_list, &old_bytes).unwrap();
+        let result = discover(
+            root.path(),
+            &saved,
+            Ok(json!({"data": [
+                {"path": registered, "version": "old", "newField": true},
+                {"projectPath": root.path().join("Do not guess")},
+                {"path": [manual]}
+            ]})),
+        );
+        assert_eq!(result.projects.len(), 3);
+        assert!(result
+            .projects
+            .iter()
+            .any(|p| p.added && p.id == key(&manual)));
+        assert!(result.projects.iter().any(|p| p.id == key(&legacy)));
+        assert!(result
+            .projects
+            .iter()
+            .any(|p| p.id == key(&registered) && p.unity_version == "6000.3.21f1"));
+        assert_eq!(result.warnings.len(), 1);
+        assert!(result.warnings[0].contains("manually"));
+        assert_eq!(fs::read_to_string(&saved).unwrap(), saved_bytes);
+        assert_eq!(fs::read_to_string(&old_list).unwrap(), old_bytes);
+
+        fs::write(&old_list, r#"{"data":null}"#).unwrap();
+        let result = discover(root.path(), &saved, Ok(json!({"data": {"items": []}})));
+        assert_eq!(result.projects.len(), 1);
+        assert!(result.projects[0].added);
+        assert_eq!(result.warnings.len(), 2);
+    }
+
+    #[test]
     fn registry_size_is_bounded_and_equivalent_path_spellings_deduplicate() {
         let root = tempfile::tempdir().unwrap();
         assert_eq!(key(root.path()), key(&root.path().join(".")));
@@ -3110,13 +3223,86 @@ mod tests {
         let exe = root.path().join("Unity.exe");
         fs::write(&exe, "fixture only").unwrap();
         let data = json!({"data": [{"version": "6000.3.21f1", "location": exe}]});
-        assert!(editor_from(&data, "6000.3.21f1").is_some());
-        assert!(editor_from(&data, "6000.3.10f1").is_none());
+        assert_eq!(editor_from(&data, "6000.3.21f1").unwrap(), Some(exe));
+        assert!(editor_from(&data, "6000.3.10f1").unwrap().is_none());
         assert!(editor_from(
             &json!({"data": [{"version": "6000.3.21f1", "location": "relative.exe"}]}),
             "6000.3.21f1"
         )
-        .is_none());
+        .is_err());
+    }
+
+    #[test]
+    fn future_exact_editor_on_a_custom_path_needs_no_version_ceiling() {
+        let root = tempfile::tempdir().unwrap();
+        let project_path = root.path().join("Project & Files");
+        fixture(&project_path, json!({}));
+        fs::write(
+            project_path.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 7000.12.3b42\n",
+        )
+        .unwrap();
+        let project = inspect(&project_path, "Added to Creator Hub", true);
+        let exe = root
+            .path()
+            .join("Custom & Editors/7000.12.3b42/Editor/Unity.exe");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, "fixture only").unwrap();
+        let data = json!({"data": [
+            {"version": "7000.12.3b43", "location": root.path().join("Other/Unity.exe")},
+            {"version": "7000.12.3b42", "location": exe, "newField": true}
+        ]});
+        let editor = editor_from(&data, &project.unity_version).unwrap().unwrap();
+        assert_eq!(editor, exe);
+        let command = open_command(&project, &editor).unwrap();
+        assert_eq!(command.get_program(), exe.as_os_str());
+        assert_eq!(command.get_args().nth(1), Some(project_path.as_os_str()));
+    }
+
+    #[test]
+    fn unknown_project_versions_must_not_authorize_opening() {
+        let root = tempfile::tempdir().unwrap();
+        fixture(root.path(), json!({}));
+        for label in ["unknown", "latest", "6000.3", "6000.3.21f", "6000.3.21x1"] {
+            fs::write(
+                root.path().join("ProjectSettings/ProjectVersion.txt"),
+                format!("m_EditorVersion: {label}\n"),
+            )
+            .unwrap();
+            let project = inspect(root.path(), "Added to Creator Hub", true);
+            assert!(project.issue.is_none(), "Keep manual discovery: {label}");
+            let error = check_open_project(&project).unwrap_err();
+            assert!(error.starts_with("Unity registry "), "{label}: {error}");
+            assert!(error.contains("Unity Hub"));
+        }
+    }
+
+    #[test]
+    fn editor_selection_rejects_unknown_shapes_and_conflicting_version_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("6000.3.21f1/Editor/Unity.exe");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, "fixture only").unwrap();
+        let version = "6000.3.21f1";
+        for data in [
+            json!([{"version": version, "location": [exe]}]),
+            json!([{"version": "6000.3.22f1", "location": [exe]}]),
+            json!([{"version": "unknown", "location": exe}]),
+            json!([{"version": [version], "location": exe}]),
+            json!([{"version": version, "location": {"path": exe}}]),
+            json!({"recommended": {"version": version, "location": exe}}),
+            json!(vec![
+                json!({"version": version, "location": exe});
+                MAX_PROJECTS + 1
+            ]),
+        ] {
+            let error = editor_from(&json!({"data": data}), version).unwrap_err();
+            assert!(error.starts_with("Unity registry "));
+            assert!(error.contains("Unity Hub"));
+            assert!(!error.contains("Install this exact version"));
+        }
+        let conflicting = json!({"data": [{"version": "6000.3.22f1", "location": exe}]});
+        assert!(editor_from(&conflicting, "6000.3.22f1").is_err());
     }
 
     #[cfg(target_os = "linux")]

@@ -182,9 +182,9 @@ fn explicit_choice(request: &logic::CreateRequest) -> Result<Option<Selection>, 
             source: "explicit-tested-fallback",
         }));
     }
-    if let Some(version) = &request.sdk_version {
-        stable(version)?;
-    }
+    let version = request.sdk_version.as_deref()
+        .ok_or("Review the latest Creator SDK version or explicitly choose the tested fallback before creating a project.")?;
+    stable(version)?;
     Ok(None)
 }
 
@@ -221,12 +221,23 @@ fn verify_registry_selection(
     build_selection(metadata, editor, scopes).map_err(Refusal::from)
 }
 
+/// Create writes these modules at 1.0.0. Never override a different SDK requirement.
+pub(crate) fn check_builtin_versions(sdk: &sdk_requirements::Requirements) -> Result<(), String> {
+    for &name in logic::REQUIRED_BUILTIN_MODULES {
+        if let Some(version) = sdk.dependencies.get(name).filter(|v| *v != "1.0.0") {
+            return Err(format!("The SDK requires {name} {version}; Hub's setup uses 1.0.0."));
+        }
+    }
+    Ok(())
+}
+
 /// The one place that turns SDK metadata and an Editor into planned tool versions.
 fn build_selection(
     metadata: sdk_requirements::Requirements,
     editor: EditorPolicy,
     scopes: impl FnOnce(&sdk_requirements::Requirements) -> Result<Vec<String>, String>,
 ) -> Result<Selection, String> {
+    check_builtin_versions(&metadata)?;
     if let Some(minimum) = &metadata.unity_version {
         let full = if minimum.split('.').count() == 2 {
             format!("{minimum}.0f0")
@@ -278,17 +289,16 @@ fn build_selection(
 #[cfg(test)]
 fn resolve_with(
     request: &logic::CreateRequest,
-    lookup: impl FnOnce(Option<&str>) -> Result<sdk_requirements::Requirements, String>,
+    lookup: impl Fn(Option<&str>) -> Result<sdk_requirements::Requirements, String>,
 ) -> Result<Selection, String> {
     match explicit_choice(request)? {
         Some(tested) => Ok(tested),
         None => {
-            let metadata = lookup(request.sdk_version.as_deref());
             let editor = EditorPolicy { notice: None, ..editor_policy::tested("") };
             verify_registry_selection(
                 request,
-                || metadata.clone(),
-                |_| metadata.clone(),
+                || lookup(None),
+                |version| lookup(Some(version)),
                 || Ok(editor),
                 sdk_requirements::creation_scopes,
             )
@@ -461,6 +471,10 @@ mod tests {
         serde_json::from_value(json!({"projectName":"New", "parentDirectory":"unused"})).unwrap()
     }
 
+    fn reviewed(version: &str) -> logic::CreateRequest {
+        logic::CreateRequest { sdk_version: Some(version.into()), ..request() }
+    }
+
     fn metadata(version: &str) -> sdk_requirements::Requirements {
         sdk_requirements::parse(&serde_json::to_vec(&json!({
             "name":"com.sidequest.creator-sdk", "version":version,
@@ -519,6 +533,67 @@ mod tests {
     }
 
     #[test]
+    fn missing_sdk_review_never_reaches_bootstrap() {
+        let parent = tempfile::tempdir().unwrap();
+        let mut unreviewed = request();
+        unreviewed.parent_directory = parent.path().display().to_string();
+        unreviewed.editor_version = Some(logic::EDITOR_VERSION.into());
+        let result = create_with(
+            unreviewed, || Ok(metadata("5.1.0")), |_| Ok(metadata("5.1.0")),
+            || editor(logic::EDITOR_VERSION), |_| Ok(vec![]), |_, _| panic!("unreviewed SDK"),
+        );
+        assert!(result.unwrap_err().contains("Review"));
+        assert_eq!(parent.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn reviewed_future_editor_keeps_its_own_recipe_and_refuses_a_stale_fallback() {
+        let parent = tempfile::tempdir().unwrap();
+        let mut reviewed = request();
+        reviewed.parent_directory = parent.path().display().to_string();
+        reviewed.sdk_version = Some("5.1.0".into());
+        reviewed.editor_version = Some("6000.4.3f1".into());
+        let mut sdk = metadata("5.1.0");
+        sdk.unity_version = Some("6000.4.3f1".into());
+        sdk.dependencies.insert("com.unity.inputsystem".into(), "1.25.0".into());
+        sdk.dependencies.insert("com.unity.visualscripting".into(), "1.10.0".into());
+        let policy = EditorPolicy {
+            version: "6000.4.3f1".into(),
+            changeset: "abcdef012345".into(),
+            source: "official-docs",
+            notice: None,
+        };
+        let selected = verify_registry_selection(
+            &reviewed, || Ok(sdk.clone()), |_| Ok(sdk.clone()), || Ok(policy), |_| Ok(vec![]),
+        ).unwrap();
+        let recipe = selected.recipe();
+        assert_eq!(recipe.editor_version, "6000.4.3f1");
+        assert_eq!(recipe.editor_changeset, "abcdef012345");
+        assert_eq!(recipe.urp_version, "17.4.0");
+        assert_eq!(recipe.input_system_version, "1.25.0");
+        assert_eq!(selected.visual_scripting_version, "1.10.0");
+        let result = create_with(
+            reviewed, || Ok(sdk.clone()), |_| Ok(sdk.clone()),
+            || Ok(editor_policy::tested("offline")), |_| panic!("no scope lookup"),
+            |_, _| panic!("no bootstrap"),
+        ).unwrap();
+        assert_eq!(serde_json::to_value(result).unwrap()["reason"], "editorChanged");
+        assert_eq!(parent.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn future_builtin_requirement_cannot_be_replaced_by_the_template_pin() {
+        let mut sdk = metadata("5.1.0");
+        let module = "com.unity.modules.physics";
+        sdk.dependencies.insert(module.into(), "2.0.0".into());
+        let preview = preview_with(sdk.clone(), editor(logic::EDITOR_VERSION), |_| panic!("no probe"));
+        assert!(preview.creation_problem.unwrap().contains(module));
+        let error = build_selection(sdk, editor(logic::EDITOR_VERSION).unwrap(), |_| Ok(vec![]))
+            .unwrap_err();
+        assert!(error.contains(module) && error.contains("2.0.0"));
+    }
+
+    #[test]
     fn latest_preview_is_flat_and_shows_the_planned_recipe() {
         let preview = preview_with(metadata("4.0.48"), editor(logic::EDITOR_VERSION), logic::probe_environment_for);
         let wire = serde_json::to_value(preview).unwrap();
@@ -559,11 +634,13 @@ mod tests {
 
     #[test]
     fn latest_is_resolved_once_and_pinned_in_recipe_and_validator() {
-        let selected = resolve_with(&request(), |version| {
-            assert_eq!(version, None);
+        let calls = std::cell::RefCell::new(Vec::new());
+        let selected = resolve_with(&reviewed("4.0.25"), |version| {
+            calls.borrow_mut().push(version.map(str::to_owned));
             Ok(metadata("4.0.25"))
         })
         .unwrap();
+        assert_eq!(calls.into_inner(), [None, Some("4.0.25".into())]);
         assert_eq!(selected.recipe().creator_sdk_version, "4.0.25");
         assert!(selected
             .validation_script()
@@ -574,7 +651,7 @@ mod tests {
 
     #[test]
     fn registry_failure_never_silently_falls_back() {
-        let error = resolve_with(&request(), |_| Err("offline".into())).unwrap_err();
+        let error = resolve_with(&reviewed("4.0.25"), |_| Err("offline".into())).unwrap_err();
         assert!(error.contains("could not be verified. offline"));
     }
 
@@ -635,15 +712,35 @@ mod tests {
     }
 
     #[test]
+    fn stale_review_does_not_verify_the_pin_as_latest() {
+        let mut reviewed = request();
+        reviewed.sdk_version = Some("4.0.49".into());
+        let result = resolve_with(&reviewed, |version| Ok(metadata(version.unwrap_or("4.0.50"))));
+        assert!(result.unwrap_err().contains("now 4.0.50, not the reviewed 4.0.49"));
+    }
+
+    #[test]
+    fn exact_metadata_is_checked_independently_of_latest() {
+        let result = resolve_with(&reviewed("4.0.49"), |version| {
+            let mut response = metadata("4.0.49");
+            if version == Some("4.0.49") {
+                response.dependencies.remove("com.unity.inputsystem");
+            }
+            Ok(response)
+        });
+        assert!(result.unwrap_err().contains("latest and exact SDK details disagree"));
+    }
+
+    #[test]
     fn selected_version_is_reverified_and_mismatch_or_prerelease_is_refused() {
         let mut selected_request = request();
         selected_request.sdk_version = Some("4.0.25".into());
         assert!(resolve_with(&selected_request, |v| {
-            assert_eq!(v, Some("4.0.25"));
+            assert_eq!(v, None, "a stale review must stop before exact lookup");
             Ok(metadata("4.0.26"))
         })
         .is_err());
-        assert!(resolve_with(&request(), |_| Ok(metadata("4.1.0-preview.1"))).is_err());
+        assert!(resolve_with(&reviewed("4.0.25"), |_| Ok(metadata("4.1.0-preview.1"))).is_err());
         for version in ["latest", "^4.0.25", "4.0.25/other", "4.0.25-preview.1"] {
             selected_request.sdk_version = Some(version.into());
             assert!(resolve_with(&selected_request, |_| panic!(
@@ -656,21 +753,21 @@ mod tests {
     #[test]
     fn newer_sdk_is_not_rejected_by_a_static_sdk_allowlist() {
         assert_eq!(
-            resolve_with(&request(), |_| Ok(metadata("99.0.0")))
+            resolve_with(&reviewed("99.0.0"), |_| Ok(metadata("99.0.0")))
                 .unwrap()
                 .version,
             "99.0.0"
         );
         let mut latest = metadata("4.0.26");
         latest.unity_version = Some("6000.4.0f1".into());
-        assert!(resolve_with(&request(), |_| Ok(latest))
+        assert!(resolve_with(&reviewed(&latest.version), |_| Ok(latest.clone()))
             .unwrap_err()
             .contains("requires Unity"));
     }
 
     #[test]
     fn success_requires_the_selected_versions_not_just_a_success_flag() {
-        let selected = resolve_with(&request(), |_| Ok(metadata("4.0.25"))).unwrap();
+        let selected = resolve_with(&reviewed("4.0.25"), |_| Ok(metadata("4.0.25"))).unwrap();
         let mut result = json!({"success":true,"creatorSdkVersion":"4.0.25","visualScriptingVersion":"1.9.1",
             "unityVersion":logic::EDITOR_VERSION,"urpVersion":logic::URP_VERSION,"inputSystemVersion":logic::INPUT_SYSTEM_VERSION});
         assert!(selected.accepts(&result));
@@ -691,14 +788,14 @@ mod tests {
         ] {
             let mut latest = metadata("4.0.25");
             latest.dependencies.remove(name);
-            assert!(resolve_with(&request(), |_| Ok(latest)).is_err());
+            assert!(resolve_with(&reviewed(&latest.version), |_| Ok(latest.clone())).is_err());
         }
         let ranged = sdk_requirements::parse(&serde_json::to_vec(&json!({
             "name":"com.sidequest.creator-sdk", "version":"4.0.25",
             "dependencies":{"com.unity.visualscripting":"^1.9.12",
                 "com.unity.render-pipelines.universal":"17.4.0", "com.unity.inputsystem":"1.4.4"}
         })).unwrap()).unwrap();
-        assert!(resolve_with(&request(), |_| Ok(ranged)).is_err());
+        assert!(resolve_with(&reviewed(&ranged.version), |_| Ok(ranged.clone())).is_err());
     }
 
     #[test]
@@ -715,7 +812,7 @@ mod tests {
 
     #[test]
     fn fresh_material_upgrade_uses_real_urp_work_and_checks_errors_before_saving() {
-        let selected = resolve_with(&request(), |_| Ok(metadata("4.0.25"))).unwrap();
+        let selected = resolve_with(&reviewed("4.0.25"), |_| Ok(metadata("4.0.25"))).unwrap();
         let script = selected.validation_script().replace("\r\n", "\n");
         let upgrade = script.split("private static void UpgradeNewProjectMaterials()").nth(1).unwrap()
             .split("private static void RequireNewProjectMaterialsCurrent()").next().unwrap();

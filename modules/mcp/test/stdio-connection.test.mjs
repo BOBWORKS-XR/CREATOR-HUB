@@ -227,6 +227,26 @@ test('SDK stdio: two project bindings survive independent session switches and r
   assert.deepEqual(await snapshot(root), before);
 });
 
+test('SDK stdio: offline guidance and area evidence work even when the selected folder moves', async t => {
+  const root = await fixture(t);
+  const folder = await project(root, 'Temporary');
+  await writeFile(path.join(folder, 'ProjectSettings', 'ProjectVersion.txt'), 'm_EditorVersion: 6000.3.21f1\n');
+  const client = await connect(t, root, { CREATOR_WORKS_TOOL_GROUPS: 'read' });
+  const registered = await call(client, 'register_unity_project', { projectPath: folder });
+  await call(client, 'select_unity_project', { projectId: registered.projectId });
+  await rename(folder, folder + '-moved');
+  const before = await snapshot(root);
+  const reference = await call(client, 'get_mcp_reference', {source:'field-checks', query:'KitItem', limit:1});
+  assert.match(reference.entries[0].text, /isLoaded/);
+  const report = await call(client, 'review_area_evidence', {
+    areaId: 'area', revision: 'v1', requestId: 'one', markerId: 'landing', floorId: 'ground',
+  });
+  assert.equal(report.landing.status, 'unknown');
+  const refused = await client.callTool({ name: 'get_bridge_status', arguments: {} }, undefined, timeout);
+  assert.equal(refused.isError, true);
+  assert.deepEqual(await snapshot(root), before);
+});
+
 test('SDK stdio: explicit registration never persists, selects or prevents recovery from a replaced directory', async t => {
   const root = await fixture(t);
   const first = await project(root, 'Saved');

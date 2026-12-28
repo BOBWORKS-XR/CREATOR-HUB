@@ -27,6 +27,7 @@ function fixture() {
     ]);
     if (url === raw + state.revision + '/llms.txt') return new Response(state.index);
     if (url === raw + state.revision + '/' + path) return new Response(state.document);
+    if (url === raw + state.revision + '/skills/port-udon-behaviour/SKILL.md') return new Response('---\nname: port-udon-behaviour\n---\n# UdonSharp');
     if (url === raw + state.revision + '/skills/check-custom-avatars/SKILL.md') return new Response('---\nname: check-custom-avatars\n---\n# Avatar checks');
     if (url === raw + state.revision + '/skills/save/SKILL.md') return new Response('---\nname: save\n---\n# Save inventory progress');
     throw new Error('Unexpected request');
@@ -106,6 +107,32 @@ test('an incidental mention of avatars is not a custom avatar guide', async () =
   state.index += '\n- [check-custom-avatars](skills/check-custom-avatars/SKILL.md): Check avatar setup.';
   assert.equal((await lookup({query:'avatar', refresh:true})).entries[0].title, 'check-custom-avatars');
   assert.equal((await lookup({query:'change the sky but not avatars'})).entries[0].title, 'save');
+});
+
+test('a specific Kit topic outranks an incidental mention of a common word', async () => {
+  const { lookup, state } = fixture();
+  state.index = [
+    '## Skills',
+    '- [configure-world-settings](skills/configure-world-settings/SKILL.md): Allow scripts to move players.',
+    '- [port-udon-behaviour](skills/port-udon-behaviour/SKILL.md): Bring UdonSharp behaviour into a world.',
+    '- [game](skills/game/SKILL.md): Create game scripts.',
+  ].join('\n');
+  const result = await lookup({ query: 'convert UdonSharp scripts' });
+  assert.equal(result.entries[0].title, 'port-udon-behaviour');
+  assert.deepEqual(state.requests.slice(2), [raw + rev + '/skills/port-udon-behaviour/SKILL.md']);
+});
+
+test('avatar setup guidance beats a generic service setup guide', async () => {
+  const { lookup, state } = fixture();
+  state.index = [
+    '## Skills',
+    '- [check-custom-avatars](skills/check-custom-avatars/SKILL.md): Check a custom avatar before upload.',
+    '- [services](skills/services/SKILL.md): Follow the provider setup guide.',
+    '- [save](skills/save/SKILL.md): Add custom buttons but avoid avatars.',
+    '- [game](skills/game/SKILL.md): Build a table.',
+  ].join('\n');
+  const result = await lookup({ query: 'setup guide for my custom avatar' });
+  assert.equal(result.entries?.[0]?.title, 'check-custom-avatars');
 });
 
 test('a listed but unreadable avatar guide is unavailable, not missing', async () => {

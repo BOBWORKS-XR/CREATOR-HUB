@@ -109,6 +109,48 @@ test("project router falls back to the launcher's active channel without an envi
   }
 });
 
+test("invalid or ambiguous active channels leave the router unselected unless an environment project is set", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "creator-router-active-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const saved = await createUnityProject(root, "Saved", Date.now());
+  const other = await createUnityProject(root, "Other", Date.now());
+  const launcher = path.join(root, "launcher-config.json");
+  const fallback = { id: "saved", unity_project_path: saved };
+  const active = { id: "active", unity_project_path: other };
+  const duplicate = { ...active, unity_project_path: saved };
+  for (const [id, channels] of [
+    ["active", [fallback]],
+    ["active", [fallback, { ...active, enabled: false }]],
+    ["active", [fallback, { ...active, unity_project_path: "" }]],
+    ["active", [fallback, { ...active, unity_project_path: 42 }]],
+    ...[false, 0, [], {}].map(id => [id, [fallback, active]]),
+    ...["", " ", "\t", " active", "active ", "act ive", "act\u0000ive"].map(id => [id, [fallback, { ...active, id }]]),
+    ["active", [active, duplicate]],
+    ["active", [duplicate, active]],
+    ["active", [fallback, active, active]],
+    ["active", [fallback, active, { ...duplicate, enabled: false }]],
+    ["active", [fallback, { ...duplicate, unity_project_path: 42 }, active]],
+  ]) {
+    const text = JSON.stringify({ active_channel_id: id, channels });
+    await writeFile(launcher, text);
+    const router = new UnityProjectRouter(createConfigForProject(""), launcher);
+    assert.equal(router.getActiveConfig().unityProjectPath, "", text);
+    assert.equal(router.getActiveConfig().projectId, "");
+    assert.equal(router.listProjects().projects.some(project => project.selected), false);
+    assert.equal(router.selectProject(projectIdForPath(saved)).success, true);
+    const env = new UnityProjectRouter(createConfigForProject(other), launcher);
+    assert.equal(env.getActiveConfig().unityProjectPath, other);
+    assert.equal(env.getActiveConfig().projectId, projectIdForPath(other));
+    assert.equal(await readFile(launcher, "utf8"), text);
+  }
+
+  for (const id of [null, undefined]) {
+    await writeFile(launcher, JSON.stringify({ active_channel_id: id, channels: [{ ...active, enabled: false }, fallback] }));
+    const router = new UnityProjectRouter(createConfigForProject(""), launcher);
+    assert.equal(router.getActiveConfig().unityProjectPath, saved);
+  }
+});
+
 test("relative selections cannot turn into cwd routes or silently select a different project", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "creator-router-paths-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -147,7 +189,8 @@ test("invalid saved channel field types are ignored without repairing the user's
       const router = new UnityProjectRouter(createConfigForProject(""), launcher);
       const listing = router.listProjects();
       assert.equal(listing.projects.length, 1);
-      assert.equal(listing.activeProjectPath, project);
+      assert.equal(listing.projects[0].projectPath, project);
+      assert.equal(listing.activeProjectPath, "");
       assert.equal(listing.warnings.length, 2);
       assert.equal(await readFile(launcher, "utf8"), text);
     }

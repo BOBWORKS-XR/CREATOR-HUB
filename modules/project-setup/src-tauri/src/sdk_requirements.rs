@@ -276,6 +276,15 @@ fn lock_reference(bytes: &[u8]) -> Result<Option<SdkReference>, String> {
         .map(|v| SdkReference::new(&v.version, v.source.as_deref(), v.url.clone())))
 }
 
+/// Repair also reads these as JSON values, which would silently collapse duplicate package keys.
+pub(crate) fn validate_project_selection(manifest: &[u8], lock: Option<&[u8]>) -> Result<(), String> {
+    manifest_reference(manifest)?;
+    if let Some(bytes) = lock {
+        lock_reference(bytes)?;
+    }
+    Ok(())
+}
+
 fn plain(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {

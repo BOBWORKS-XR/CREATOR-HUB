@@ -281,6 +281,15 @@ pub(crate) fn verify_signed_target(
     preview: bool,
     target: crate::update_target::Target,
 ) -> Result<Release, String> {
+    verify_descriptor_signature(data, signature)?;
+    let release: Release =
+        serde_json::from_slice(data).map_err(|_| "Invalid signed release descriptor.")?;
+    release.validate_target(app_id, preview, target)?;
+    Ok(release)
+}
+
+// A signed record can be authentic but ineligible for this channel or platform.
+pub(crate) fn verify_descriptor_signature(data: &[u8], signature: &[u8]) -> Result<(), String> {
     if data.len() > MAX_METADATA as usize || signature.len() > 4096 {
         return Err("Signed metadata is too large.".into());
     }
@@ -291,11 +300,7 @@ pub(crate) fn verify_signed_target(
     )
     .map_err(|_| "Invalid release signature.")?;
     key.verify(data, &sig, false)
-        .map_err(|_| "Release signature verification failed.")?;
-    let release: Release =
-        serde_json::from_slice(data).map_err(|_| "Invalid signed release descriptor.")?;
-    release.validate_target(app_id, preview, target)?;
-    Ok(release)
+        .map_err(|_| "Release signature verification failed.".to_owned())
 }
 
 #[derive(Deserialize)]
@@ -402,17 +407,42 @@ pub(crate) fn discover_target(
     let items: Vec<GithubRelease> = serde_json::from_slice(&fetch_small(client, &url, 256 * 1024)?)
         .map_err(|_| "GitHub returned invalid release metadata.")?;
     let versions = candidate_versions_for(items, preview, baseline, &descriptor_name);
-    let Some(version) = versions.first() else {
-        return Ok(None);
+    discover_step(&versions, app_id == "creator-hub" && target.platform == "windows", |version| {
+        let url = release_url(repo, &version.to_string(), &descriptor_name);
+        let bytes = fetch_small(client, &url, MAX_METADATA)?;
+        let signature = fetch_small(client, &format!("{url}.minisig"), 4096)?;
+        let release = verify_signed_target(app_id, &bytes, &signature, preview, target)?;
+        Ok((release, bytes, signature))
+    })
+}
+
+fn discover_step(
+    versions: &[Version],
+    windows_hub: bool,
+    mut fetch_verified: impl FnMut(&Version) -> Result<SignedRelease, String>,
+) -> Result<Option<SignedRelease>, String> {
+    let Some(latest) = versions.first() else { return Ok(None) };
+    let mut read = |v: &Version| -> Result<SignedRelease, String> {
+        let signed = fetch_verified(v)?;
+        if signed.0.version != v.to_string() {
+            return Err("Release tag and signed version differ.".into());
+        }
+        Ok(signed)
     };
-    let url = release_url(repo, &version.to_string(), &descriptor_name);
-    let bytes = fetch_small(client, &url, MAX_METADATA)?;
-    let signature = fetch_small(client, &format!("{url}.minisig"), 4096)?;
-    let release = verify_signed_target(app_id, &bytes, &signature, preview, target)?;
-    if release.version != version.to_string() {
-        return Err("Release tag and signed version differ.".into());
+    let newest = read(latest)?;
+    // At most one extra signed lookup, only for the exact published prerequisite.
+    // Never probe guessed tags or skip past a malformed/unverified descriptor.
+    if windows_hub {
+        if let Some(minimum) = newest.0.required_hub_version() {
+            if let Some(step) = versions.iter().find(|v| *v < latest && v.to_string() == minimum) {
+                let candidate = read(step)?;
+                if candidate.0.required_hub_version().is_none() && candidate.0.installer_protocol == 1 {
+                    return Ok(Some(candidate));
+                }
+            }
+        }
     }
-    Ok(Some((release, bytes, signature)))
+    Ok(Some(newest))
 }
 
 #[cfg(all(target_os = "linux", feature = "experimental-linux-portable-update"))]
@@ -451,6 +481,34 @@ pub(crate) fn discover_portable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_hub_discovers_only_a_listed_verified_prerequisite() {
+        let versions = [Version::new(95, 0, 0), Version::new(93, 1, 0), Version::new(90, 0, 0)];
+        let offer = |version: &Version| {
+            let mut r = bootstrap(AppId::Setup);
+            r.app_id = "creator-hub".into();
+            r.version = version.to_string();
+            r.installer_protocol = 1;
+            if version == &versions[0] { r.min_hub_version = versions[2].to_string(); }
+            Ok((r, vec![], vec![]))
+        };
+        let mut fetched = vec![];
+        let step = discover_step(&versions, true, |v| {
+            fetched.push(v.clone());
+            offer(v)
+        }).unwrap().unwrap();
+        assert_eq!(fetched, [versions[0].clone(), versions[2].clone()]);
+        assert_eq!(step.0.version, "90.0.0");
+        assert!(discover_step(&[], true, |_| panic!("empty list")).unwrap().is_none());
+        assert_eq!(discover_step(&versions, false, offer).unwrap().unwrap().0.version, "95.0.0");
+        assert_eq!(discover_step(&versions[..2], true, offer).unwrap().unwrap().0.version, "95.0.0");
+        assert!(discover_step(&versions, true, |v| {
+            if v == &versions[2] { return Err("bad signature".into()); }
+            offer(v)
+        }).is_err());
+        assert!(discover_step(&versions, true, |_| offer(&versions[0])).is_err());
+    }
     #[test]
     fn pinned_releases_are_valid() {
         for app in AppId::ALL {

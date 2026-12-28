@@ -18,7 +18,8 @@ interface LauncherProjectChannel {
 
 interface LauncherConfigFile {
   channels?: LauncherProjectChannel[];
-  active_channel_id?: string | null;
+  active_channel_id?: unknown;
+  ambiguousActiveId?: boolean;
 }
 
 export interface UnityProjectRoute {
@@ -349,7 +350,10 @@ function readLauncherConfig(configPath: string, warnings: string[]): LauncherCon
     if (active !== undefined && active !== null && typeof active !== "string") {
       warnings.push("Ignored an invalid active project selection. The settings file was not changed.");
     }
-    return { channels, active_channel_id: typeof active === "string" ? active : null };
+    // Disabled and malformed rows still claim their IDs in the saved file.
+    const ambiguousActiveId = typeof active === "string" &&
+      raw.filter(row => row && typeof row === "object" && "id" in row && row.id === active).length > 1;
+    return { channels, active_channel_id: active, ambiguousActiveId };
   } catch (error) {
     warnings.push(`Could not parse launcher configuration: ${error instanceof Error ? error.message : "unknown error"}`);
     return { channels: [] };
@@ -369,9 +373,15 @@ function isLauncherProjectChannel(value: unknown): value is LauncherProjectChann
 function launcherDefaultProjectPath(configPath: string): string {
   const launcher = readLauncherConfig(configPath, []);
   const channels = launcher.channels ?? [];
-  const active = channels.find((channel) => channel.id === launcher.active_channel_id && channel.enabled !== false);
+  const id = launcher.active_channel_id;
+  // Only a null or absent selection may default to another saved project.
+  if (id != null) {
+    if (typeof id !== "string" || !id || /[\s\x00-\x1f\x7f]/.test(id) || launcher.ambiguousActiveId) return "";
+    const active = channels.find((channel) => channel.id === id);
+    return active && active.enabled !== false ? canonicalProjectPath(active.unity_project_path ?? "") : "";
+  }
   const fallback = channels.find((channel) => channel.enabled !== false);
-  return canonicalProjectPath(active?.unity_project_path || fallback?.unity_project_path || "");
+  return canonicalProjectPath(fallback?.unity_project_path ?? "");
 }
 
 function buildProjectRoute(

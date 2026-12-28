@@ -9,7 +9,7 @@ use semver::Version;
 use serde::Serialize;
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{atomic::Ordering, Mutex},
     time::Duration,
 };
@@ -364,6 +364,84 @@ fn begin_check<T>(
     Ok((manager.begin()?, remote))
 }
 
+fn select_offer(releases: Vec<Release>, preview: bool, target: Target) -> Option<Release> {
+    // These are already signature-checked, newer records. Prefer a usable Windows
+    // step, but keep the newest blocker visible when no step is eligible.
+    releases.into_iter().max_by_key(|r| {
+        (
+            target.platform == "windows" && validate_for(r, preview, target).is_ok(),
+            Version::parse(&r.version).unwrap(),
+        )
+    })
+}
+
+fn checked_offer(
+    releases: Vec<Release>,
+    preview: bool,
+    target: Target,
+    discovery: Option<&Result<Option<catalog::SignedRelease>, String>>,
+) -> Option<Release> {
+    // On Windows a successful online check is authoritative, even if the
+    // release was withdrawn or a newer signed record exists in the cache.
+    if target.platform == "windows" {
+        match discovery {
+            Some(Ok(None)) => return None,
+            Some(Ok(Some((confirmed, ..)))) => return releases.into_iter().find(|r| r == confirmed),
+            _ => {}
+        }
+    }
+    select_offer(releases, preview, target)
+}
+
+// Only called for a discovery already verified for this app, target and version.
+// An interrupted write or a broken signature may be repaired, but never silently
+// replace a different signed record, even from an unsupported release channel.
+fn remember_discovery(path: &Path, bytes: &[u8], signature: &[u8]) -> Result<Option<String>, String> {
+    let signature_path = path.with_extension("minisig");
+    let exists = |p: &Path| p.try_exists().map_err(|_| "Cannot inspect Hub update record.");
+    platform::reject_links(path)?;
+    platform::reject_links(&signature_path)?;
+    let old = exists(path)?.then(|| manager::bounded_read(path, catalog::MAX_METADATA)).transpose()?;
+    if let Some(data) = &old {
+        if exists(&signature_path)? {
+            let sig = manager::bounded_read(&signature_path, 4096)?;
+            if catalog::verify_descriptor_signature(data, &sig).is_ok() {
+                return Ok((data != bytes).then(|| "Two signed update records disagree. This update is paused. Check again later.".into()));
+            }
+        }
+    }
+    catalog::verify_descriptor_signature(bytes, signature)?;
+    manager::atomic_write(&signature_path, signature)?;
+    if old.as_deref() != Some(bytes) {
+        manager::atomic_write(path, bytes)?;
+    }
+    Ok(None)
+}
+
+fn newer_records(dir: &Path, baseline: &Version, preview: bool) -> Result<Vec<PathBuf>, String> {
+    let mut records = Vec::new();
+    for (index, entry) in fs::read_dir(dir)
+        .map_err(|_| "Cannot inspect Hub update downloads.")?
+        .enumerate()
+    {
+        if index >= 4096 {
+            return Err("Too many files in the Hub update folder. Update checking was paused.".into());
+        }
+        let path = entry.map_err(|_| "Cannot inspect Hub update record.")?.path();
+        let Some(version) = path.file_name().and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".json")).and_then(|v| Version::parse(v).ok())
+        else { continue };
+        if version <= *baseline || (!preview && !version.pre.is_empty()) {
+            continue;
+        }
+        if records.len() >= 128 {
+            return Err("Too many Hub update records. Update checking was paused.".into());
+        }
+        records.push(path);
+    }
+    Ok(records)
+}
+
 fn check(handle: &tauri::AppHandle, online: bool, preview: bool) -> Result<State, String> {
     #[cfg(all(target_os = "linux", feature = "experimental-linux-portable-update"))]
     if crate::portable_update::handles(handle) {
@@ -376,6 +454,7 @@ fn check(handle: &tauri::AppHandle, online: bool, preview: bool) -> Result<State
         })
     };
     let (_operation, remote) = begin_check(&handle.state::<Manager>(), online, &discover)?;
+    let discovery = online.then(|| remote.unwrap_or_else(discover));
     #[cfg(target_os = "linux")]
     let dir = manager::prepare_linux_update_cache(manager::LinuxUpdateCache::DebRecords)?;
     #[cfg(not(target_os = "linux"))]
@@ -391,22 +470,14 @@ fn check(handle: &tauri::AppHandle, online: bool, preview: bool) -> Result<State
         dir
     };
     let mut warning = None;
-    if online {
-        match remote.unwrap_or_else(discover) {
+    if let Some(result) = &discovery {
+        match result {
             Ok(Some((release, bytes, signature))) => {
                 let path = dir.join(format!("{}.json", release.version));
-                if path.exists() {
-                    let old = manager::bounded_read(&path, catalog::MAX_METADATA)?;
-                    if old != bytes {
-                        warning = Some("The Hub update changed after publication. Keeping the previously verified update.".into());
-                    }
-                } else {
-                    manager::atomic_write(&path.with_extension("minisig"), &signature)?;
-                    manager::atomic_write(&path, &bytes)?;
-                }
+                warning = remember_discovery(&path, bytes, signature)?;
             }
             Ok(None) => {}
-            Err(error) => warning = Some(error),
+            Err(error) => warning = Some(error.clone()),
         }
     }
     #[cfg(all(windows, feature = "integrated-features"))]
@@ -418,33 +489,21 @@ fn check(handle: &tauri::AppHandle, online: bool, preview: bool) -> Result<State
         });
     }
     let mut releases = Vec::new();
-    for (index, entry) in fs::read_dir(&dir)
-        .map_err(|_| "Cannot inspect Hub update downloads.")?
-        .enumerate()
-    {
-        if index >= 128 {
-            return Err("Too many Hub update records. Update checking was paused.".into());
-        }
-        let entry = entry.map_err(|_| "Cannot inspect Hub update record.")?;
-        if entry.path().extension().is_none_or(|ext| ext != "json") {
-            continue;
-        }
+    for path in newer_records(&dir, &current(), preview)? {
         if let (Ok(data), Ok(signature)) = (
-            manager::bounded_read(&entry.path(), catalog::MAX_METADATA),
-            manager::bounded_read(&entry.path().with_extension("minisig"), 4096),
+            manager::bounded_read(&path, catalog::MAX_METADATA),
+            manager::bounded_read(&path.with_extension("minisig"), 4096),
         ) {
             if let Ok(release) =
                 catalog::verify_signed_target(APP_ID, &data, &signature, preview, target)
             {
-                if Version::parse(&release.version).is_ok_and(|v| v > current()) {
+                if path.file_stem().and_then(|s| s.to_str()) == Some(release.version.as_str()) {
                     releases.push(release);
                 }
             }
         }
     }
-    let release = releases
-        .into_iter()
-        .max_by_key(|r| Version::parse(&r.version).unwrap());
+    let release = checked_offer(releases, preview, target, discovery.as_ref());
     let state = State {
         current_version: env!("CARGO_PKG_VERSION"),
         available_version: release.as_ref().map(|r| r.version.clone()),
@@ -702,6 +761,56 @@ pub async fn install_hub_update(
 mod tests {
     use super::*;
 
+    #[test]
+    fn historical_signature_pairs_do_not_exhaust_the_candidate_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let baseline = Version::new(0, 2, 0);
+        for i in 0..80 {
+            for ext in ["json", "minisig"] {
+                fs::write(dir.join(format!("0.1.{i}.{ext}")), b"old").unwrap();
+            }
+        }
+        for name in ["hosted-restore.json", "0.2.0.json", "0.3.0-beta.1.json", "0.2.1.json"] {
+            fs::write(dir.join(name), b"keep").unwrap();
+        }
+        assert_eq!(newer_records(dir, &baseline, false).unwrap(), [dir.join("0.2.1.json")]);
+        assert_eq!(newer_records(dir, &baseline, true).unwrap().len(), 2);
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 164);
+        for i in 2..=128 {
+            fs::write(dir.join(format!("0.2.{i}.json")), b"pending").unwrap();
+        }
+        assert_eq!(newer_records(dir, &baseline, false).unwrap().len(), 128);
+        assert!(newer_records(dir, &baseline, true).is_err());
+    }
+
+    #[test]
+    fn cache_recovers_incomplete_records_without_replacing_different_signed_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("0.2.2.json");
+        let sig_path = path.with_extension("minisig");
+        let data = include_bytes!("../../tests/fixtures/setup-0.2.2/creator-hub-windows-x86_64.json");
+        let sig = include_bytes!("../../tests/fixtures/setup-0.2.2/creator-hub-windows-x86_64.json.minisig");
+        let other = include_bytes!("../../tests/fixtures/staged-setup/creator-hub-windows-x86_64.json");
+        let other_sig = include_bytes!("../../tests/fixtures/staged-setup/creator-hub-windows-x86_64.json.minisig");
+        fs::write(&path, data).unwrap();
+        assert!(remember_discovery(&path, data, b"invalid").is_err());
+        assert!(!sig_path.exists());
+        assert_eq!(remember_discovery(&path, data, sig).unwrap(), None);
+        assert_eq!(fs::read(&sig_path).unwrap(), sig);
+        fs::write(&sig_path, b"damaged").unwrap();
+        assert_eq!(remember_discovery(&path, data, sig).unwrap(), None);
+        assert_eq!(fs::read(&sig_path).unwrap(), sig);
+        fs::write(&path, b"incomplete").unwrap();
+        assert_eq!(remember_discovery(&path, data, sig).unwrap(), None);
+        assert_eq!(fs::read(&path).unwrap(), data);
+        assert_eq!(remember_discovery(&path, data, sig).unwrap(), None);
+        catalog::verify_descriptor_signature(other, other_sig).unwrap();
+        assert!(remember_discovery(&path, other, other_sig).unwrap().unwrap().contains("paused"));
+        assert_eq!(fs::read(&path).unwrap(), data);
+        assert_eq!(fs::read(&sig_path).unwrap(), sig);
+    }
+
     #[cfg(all(windows, feature = "integrated-features"))]
     #[test]
     fn late_online_discovery_cannot_take_over_a_workflow_or_shutdown() {
@@ -835,6 +944,71 @@ mod tests {
         assert!(!config.dangerous_accept_invalid_hostnames);
         assert!(config.endpoints.is_empty());
     }
+    #[test]
+    fn windows_prefers_the_newest_eligible_update_but_retains_a_blocker_if_none_qualify() {
+        let target = Target::select("windows", "x86_64", None).unwrap();
+        let offer = |version: &str| {
+            let mut release = catalog::bootstrap(catalog::AppId::Setup);
+            release.app_id = APP_ID.into();
+            release.version = version.into();
+            release.installer_protocol = 1;
+            release
+        };
+        let earlier = offer("90.0.2");
+        let eligible = offer("90.0.10");
+        let mut just_eligible = eligible.clone();
+        just_eligible.min_hub_version = current().to_string();
+        assert!(validate_for(&just_eligible, false, target).is_ok());
+        let mut intermediate = offer("90.1.0");
+        intermediate.min_hub_version = eligible.version.clone();
+        let mut unguarded = offer("91.0.0");
+        unguarded.installer_protocol = 0;
+        for r in [&earlier, &eligible, &intermediate, &unguarded] {
+            r.validate_target(APP_ID, false, target).unwrap();
+        }
+        assert!(validate_for(&intermediate, false, target).is_err());
+        assert!(validate_for(&unguarded, false, target).is_err());
+        let mut offers = vec![
+            unguarded.clone(),
+            intermediate.clone(),
+            eligible.clone(),
+            earlier,
+        ];
+        for _ in 0..2 {
+            assert_eq!(
+                select_offer(offers.clone(), false, target),
+                Some(eligible.clone())
+            );
+            offers.reverse();
+        }
+        assert_eq!(
+            select_offer(vec![unguarded.clone(), intermediate], false, target),
+            Some(unguarded)
+        );
+        assert_eq!(select_offer(Vec::new(), false, target), None);
+    }
+
+    #[test]
+    fn a_successful_online_check_supersedes_stale_cache_even_for_manual_install() {
+        let target = Target::select("windows", "x86_64", None).unwrap();
+        let mut offer = catalog::bootstrap(catalog::AppId::Setup);
+        offer.app_id = APP_ID.into();
+        offer.version = "90.0.1".into();
+        offer.installer_protocol = 1;
+        let confirmed = Ok(Some((offer.clone(), vec![], vec![])));
+        let offline = Err("offline".into());
+        let check = |items, result| checked_offer(items, false, target, result);
+        assert_eq!(check(vec![offer.clone()], Some(&Ok(None))), None);
+        assert_eq!(check(vec![offer.clone()], None), Some(offer.clone()));
+        assert_eq!(check(vec![offer.clone()], Some(&offline)), Some(offer.clone()));
+        let mut different = offer.clone();
+        different.sha256 = "a".repeat(64);
+        assert_eq!(check(vec![different.clone()], Some(&confirmed)), None);
+        different.version = "90.0.2".into();
+        assert_eq!(check(vec![different.clone()], Some(&confirmed)), None);
+        assert_eq!(check(vec![different, offer.clone()], Some(&confirmed)), Some(offer));
+    }
+
     #[test]
     fn hub_updates_require_correct_identity_newer_version_and_guarded_installer() {
         let target = Target::select("windows", "x86_64", None).unwrap();

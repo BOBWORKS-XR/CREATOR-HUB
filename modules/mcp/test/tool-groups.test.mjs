@@ -20,7 +20,7 @@ test("tool groups cover every registered tool", () => {
     for (const name of TOOL_GROUP_MEMBERSHIP[group]) covered.add(name);
   }
 
-  assert.equal(allTools.length, 58);
+  assert.equal(allTools.length, 59);
   assert.deepEqual([...covered].sort(), [...allTools].sort());
 });
 

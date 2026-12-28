@@ -83,7 +83,7 @@ fn attributes(mut rest: &str) -> Option<(Vec<(String, &str)>, &str)> {
     }
 }
 
-/// None: no recognised statement. Err: contradictory statements.
+/// None: no recognised statement. An explicit but unreadable requirement is not absence.
 fn documented_version(page: &[u8]) -> Result<Option<String>, String> {
     let Ok(html) = std::str::from_utf8(page) else {
         return Ok(None);
@@ -98,12 +98,20 @@ fn documented_version(page: &[u8]) -> Result<Option<String>, String> {
 
     let mut versions = BTreeSet::new();
     let mut rest = visible.as_str();
-    while let Some((_, tag)) = rest.split_once("<meta") {
-        rest = tag;
+    let unreadable = "The official installation page states a Unity requirement Hub cannot verify.";
+    while let Some((_, element)) = rest.split_once('<') {
+        rest = element;
+        if !element.get(..4).is_some_and(|name| name.eq_ignore_ascii_case("meta")) {
+            continue;
+        }
+        let tag = &element[4..];
         if !tag.starts_with(|c: char| c.is_ascii_whitespace()) {
             continue;
         }
         let Some((attrs, after)) = attributes(tag) else {
+            if tag.split('<').next().is_some_and(|text| text.contains("Requires Unity")) {
+                return Err(unreadable.into());
+            }
             continue;
         };
         rest = after;
@@ -111,20 +119,23 @@ fn documented_version(page: &[u8]) -> Result<Option<String>, String> {
         if get("property") != Some("og:description") && get("name") != Some("description") {
             continue;
         }
-        let Some(content) = get("content") else {
+        let Some(requirement) = attrs.iter()
+            .filter(|(name, _)| name == "content")
+            .find_map(|(_, text)| text.trim_start().strip_prefix("Requires Unity")) else {
             continue;
         };
-        let Some(requirement) = content.strip_prefix("Requires Unity ") else {
-            continue;
-        };
-        if !requirement.contains("Use exactly this version") {
-            continue;
+        if !requirement.starts_with(char::is_whitespace)
+            || !requirement.contains("Use exactly this version")
+            || attrs.iter().filter(|(name, _)| name == "content").count() != 1
+        {
+            return Err(unreadable.into());
         }
         // Never select a version from a note about an older or unsupported Editor.
         let candidate = requirement.split_ascii_whitespace().next().unwrap_or("").trim_end_matches([',', '.']);
-        if parse_final(candidate).is_some() {
-            versions.insert(candidate.to_owned());
+        if parse_final(candidate).is_none() {
+            return Err(unreadable.into());
         }
+        versions.insert(candidate.to_owned());
     }
     if versions.len() > 1 {
         return Err("The official installation page names conflicting Unity versions.".into());
@@ -132,7 +143,11 @@ fn documented_version(page: &[u8]) -> Result<Option<String>, String> {
     Ok(versions.pop_first())
 }
 
-fn release_changeset(bytes: &[u8], version: &str) -> Result<String, String> {
+/// Missing data is distinct from a contradictory or invalid revision.
+fn release_changeset(bytes: &[u8], version: &str) -> Result<Option<String>, String> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
     let body: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|_| "Unity's release information could not be read.")?;
     let revisions: BTreeSet<_> = body["results"]
@@ -140,15 +155,19 @@ fn release_changeset(bytes: &[u8], version: &str) -> Result<String, String> {
         .into_iter()
         .flatten()
         .filter(|release| release["version"] == version)
-        .map(|release| release["shortRevision"].as_str().unwrap_or(""))
-        .collect();
+        .map(|release| match release.get("shortRevision") {
+            None => Ok(None),
+            Some(value) => value.as_str().map(Some).ok_or("Invalid Unity release revision."),
+        })
+        .collect::<Result<_, _>>()?;
     match revisions.first() {
-        Some(revision)
+        None | Some(None) if revisions.len() <= 1 => Ok(None),
+        Some(Some(revision))
             if revisions.len() == 1
                 && revision.len() == 12
                 && revision.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
         {
-            Ok(revision.to_string())
+            Ok(Some(revision.to_string()))
         }
         _ => Err(format!("Unity did not confirm one release revision for {version}.")),
     }
@@ -174,8 +193,13 @@ fn resolve_with(
         ));
     }
     let is_known = version == logic::EDITOR_VERSION;
-    let (changeset, notice) = match release(&version) {
-        Ok(bytes) => (release_changeset(&bytes, &version)?, None),
+    let revision = match release(&version) {
+        Ok(bytes) => release_changeset(&bytes, &version)?
+            .ok_or_else(|| "Unity returned no release revision.".to_string()),
+        Err(reason) => Err(reason),
+    };
+    let (changeset, notice) = match revision {
+        Ok(revision) => (revision, None),
         Err(reason) if is_known => (
             logic::EDITOR_CHANGESET.to_owned(),
             Some(format!("Using Hub's tested revision for Unity {version}. {reason}")),
@@ -248,15 +272,44 @@ mod tests {
         let offline = resolve_with(|| Err("offline".into()), |_| panic!("no version")).unwrap();
         assert_eq!(offline.source, "tested-fallback");
         assert!(offline.notice.unwrap().contains("offline"));
-        for html in [format!("<!-- {} -->", page("6000.3.22f1")), page("6000.3.22b1"), "<p>Unity 6000.3.22f1</p>".into()] {
+        for html in [format!("<!-- {} -->", page("6000.3.22f1")), "<p>Unity 6000.3.22f1</p>".into()] {
             assert_eq!(run(html, Err("unused".into())).unwrap().source, "tested-fallback");
         }
     }
 
     #[test]
-    fn examples_are_not_editor_requirements() {
-        let html = page("a supported Editor, not 6000.4.1f1");
-        assert_eq!(documented_version(html.as_bytes()).unwrap(), None);
+    fn explicit_but_unreadable_requirements_never_select_a_fallback_or_another_tag() {
+        for invalid in [
+            page("a supported Editor, not 6000.4.1f1"),
+            page("6000.3.22b1"),
+            page("6000.4.x"),
+            "<meta name='description' content='Requires Unity 6000.4.3f1 or newer'>".into(),
+            "<META name='description' content='Other' content='Requires Unity 6000.x'>".into(),
+            "<meta property='og:description' content='Requires Unity 6000.x".into(),
+        ] {
+            for html in [invalid.clone(), page(logic::EDITOR_VERSION) + &invalid] {
+                assert!(documented_version(html.as_bytes()).is_err(), "{html}");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_release_data_can_only_use_the_tested_revision_for_the_exact_editor() {
+        for body in ["", "{}", r#"{"results":[]}"#, r#"{"results":[{"version":"6000.3.21f1"}]}"#] {
+            let known = run(page(logic::EDITOR_VERSION), Ok(body.as_bytes().to_vec())).unwrap();
+            assert_eq!(known.changeset, logic::EDITOR_CHANGESET);
+            assert!(known.notice.unwrap().contains("tested revision"));
+            assert!(run(page("6000.4.3f1"), Ok(body.as_bytes().to_vec())).is_err());
+        }
+        let conflict = br#"{"results":[
+            {"version":"6000.3.21f1","shortRevision":"c02631ffc030"},
+            {"version":"6000.3.21f1","shortRevision":"abcdef012345"}
+        ]}"#;
+        assert!(run(page(logic::EDITOR_VERSION), Ok(conflict.to_vec())).is_err());
+        let invalid = br#"{"results":[{"version":"6000.3.21f1","shortRevision":12345}]}"#;
+        assert!(run(page(logic::EDITOR_VERSION), Ok(invalid.to_vec())).is_err());
+        let next = run(page("6000.4.3f1"), Ok(release("6000.4.3f1", "abcdef012345"))).unwrap();
+        assert_eq!((next.version.as_str(), next.changeset.as_str()), ("6000.4.3f1", "abcdef012345"));
     }
 
     #[test]

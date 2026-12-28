@@ -211,8 +211,17 @@ test('settings proof hashes only the three product stores and detects changed, r
   fs.rmSync(config); assert.deepEqual(direct.settingsSnapshot(roaming, local), before);
 });
 
-test('current direct selectors and native services match the checked-out 0.1.16 product, without retired catalogue commands', () => {
-  assert.equal(require('../package.json').version, direct.VERSION);
+test('the 0.1.16 direct smoke cannot qualify the current Windows candidate', () => {
+  const current = require('../package.json').version;
+  assert.equal(current, require('../src-tauri/tauri.conf.json').version);
+  assert.equal(direct.VERSION, '0.1.16');
+  assert.equal(direct.directTarget(direct.VERSION, direct.VERSION), true);
+  assert.equal(direct.directTarget(current, current), false);
+  assert.throws(() => direct.directTarget(direct.VERSION, current), /checked-out product version/);
+  assert.throws(() => direct.assertProtocol({ ...protocol(), version: current }), /exact native/);
+});
+
+test('current direct selectors and native services exclude retired catalogue commands', () => {
   const app = fs.readFileSync(path.join(root, 'src/app.js'), 'utf8');
   assert.match(app, /current = 'projects'/); assert.match(app, /check: check && !directFeatures/);
   assert.match(fs.readFileSync(path.join(root, 'src/native.js'), 'utf8'), /integratedFeatures: window\.__CREATOR_HUB_FEATURE_PROTOCOL__ === 1/);

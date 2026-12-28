@@ -39,6 +39,7 @@ export const TOOL_GROUP_MEMBERSHIP: Readonly<Record<ToolGroupName, ReadonlySet<s
     "get_object_bounds",
   ]),
   read: new Set([
+    "review_area_evidence",
     "get_native_inventory",
     "get_mcp_reference",
     "lookup_creator_docs",
@@ -65,6 +66,7 @@ export const TOOL_GROUP_MEMBERSHIP: Readonly<Record<ToolGroupName, ReadonlySet<s
     "validate_shader_graph",
   ]),
   author: new Set([
+    "review_area_evidence",
     "inspect_unity_project",
     "get_mcp_reference",
     "lookup_creator_docs",
@@ -113,6 +115,7 @@ export const TOOL_GROUP_MEMBERSHIP: Readonly<Record<ToolGroupName, ReadonlySet<s
     "validate_shader_graph",
   ]),
   banter: new Set([
+    "review_area_evidence",
     "inspect_unity_project",
     "get_mcp_reference",
     "lookup_creator_docs",
@@ -135,6 +138,7 @@ export const TOOL_GROUP_MEMBERSHIP: Readonly<Record<ToolGroupName, ReadonlySet<s
     "validate_shader_graph",
   ]),
   creator: new Set([
+    "review_area_evidence",
     "inspect_unity_project",
     "get_mcp_reference",
     "lookup_creator_docs",
