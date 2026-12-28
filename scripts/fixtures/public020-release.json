@@ -1,0 +1,20 @@
+{
+  "tag": "v0.2.0",
+  "draft": false,
+  "prerelease": true,
+  "releaseId": 501046733,
+  "tagCommit": "525bf11a925ebf7fa024bb758b1e078cf409b843",
+  "stageReceiptSha256": "f48019f2f7fce3877667ee132a0c367819a3511e5cd5c53f2d9f33c47e1df47d",
+  "readbackSha256": "198f43607748d5b47cd40e80feeccd2be8047ac63cc0445aace7d4f2a1028fe9",
+  "verificationReceiptSha256": "24f5041cad883b2cdc294418639dbacae2f0e03d5a43b59c6fa2fe0c97b5d9af",
+  "assetIds": {
+    "Creator.Hub_0.2.0_x64-setup.exe": 959170447,
+    "creator-hub-windows-x86_64.json": 959170027,
+    "creator-hub-windows-x86_64.json.minisig": 959170252,
+    "latest.json": 959170926
+  },
+  "latest": {
+    "bytes": 673,
+    "sha256": "e00fd585a5206a7e060714314fac08d8150b16193fba1bdde24ea56bbda45725"
+  }
+}
