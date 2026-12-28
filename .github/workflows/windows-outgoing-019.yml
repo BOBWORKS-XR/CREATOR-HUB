@@ -7,7 +7,7 @@ on:
 permissions: {contents: read}
 jobs:
   preflight:
-    if: github.run_attempt == 1 && github.repository == 'BOBWORKS-XR/CREATOR-HUB' && github.ref == 'refs/heads/codex/windows-0200-d7ac63b-migration-r2'
+    if: github.run_attempt == 1 && github.repository == 'BOBWORKS-XR/CREATOR-HUB' && github.ref == 'refs/heads/codex/windows-0200-a023075-migration-r2'
     runs-on: windows-latest
     timeout-minutes: 5
     steps:
