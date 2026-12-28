@@ -16,15 +16,21 @@ for (const width of [940, 390, 360]) test(`Standalone Setup controls stay clear 
   await page.addInitScript(() => {
     localStorage.setItem('creator-usage-terms.setup', JSON.stringify({ policyVersion: '2026-09-28-v1', acceptedAt: '2026-09-28T00:00:00.000Z' }));
     window.__TAURI__ = { event: { listen: async () => () => {} }, core: { invoke: async command => {
-      if (command !== 'probe_environment') throw Error(`Unexpected fixture command: ${command}`);
-      return { platform: 'windows', ready: true, hubInstalled: true, hubVersion: '3.21.1', hubAutoRegistration: true,
+      const environment = { platform: 'windows', ready: true, hubInstalled: true, hubVersion: '3.21.1', hubAutoRegistration: true,
         suggestedProjectParent: 'E:\\Fixtures', blockers: [],
         recipe: { editorVersion: '6000.3.21f1', creatorSdkVersion: '4.0.14', urpVersion: '17.3.0', inputSystemVersion: '1.20.0' },
         editors: [{ exactRecipe: true, androidPlayer: true, androidSdk: true, androidNdk: true, openJdk: true, windowsStandalone: true, urpTemplate: 'fixture.tgz' }] };
+      if (command === 'probe_environment') return environment;
+      if (command === 'latest_sdk_requirements') return {
+        version: environment.recipe.creatorSdkVersion, recommendedEditorVersion: environment.recipe.editorVersion,
+        recommendedEnvironment: environment,
+      };
+      throw Error(`Unexpected fixture command: ${command}`);
     } } };
   });
   await page.goto('http://127.0.0.1:4188/setup-standalone/');
   await expect(page.locator('#create-button')).toBeEnabled();
+  await expect(page.locator('#recipe-line')).toContainText('Latest: Unity 6000.3.21f1 · Creator SDK 4.0.14');
   await expect(page.locator('#view-plugins, #suite-plugins')).toHaveCount(0);
   await expect(page.locator('script[src*="community"], link[href*="community"]')).toHaveCount(0);
   await expect(page.locator('body')).not.toContainText(/Creator Plugins|creatorplugins\.store|retirement notice/i);
@@ -44,6 +50,7 @@ for (const width of [940, 390, 360]) test(`Standalone Setup controls stay clear 
   await expect(page.locator('#suite-current')).toBeFocused();
   await page.keyboard.press('Enter');
   await expect(page.locator('#suite-trigger')).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('#suite-shell')).toHaveCSS('height', '48px');
   await expect(page.locator('#suite-current')).toHaveAttribute('aria-current', 'page');
   await expect(page.locator('#new-mode')).toBeFocused();
   await expect(page.locator('#setup-workspace')).toBeVisible();

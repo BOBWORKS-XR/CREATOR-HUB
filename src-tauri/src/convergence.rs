@@ -1356,6 +1356,7 @@ fn inspection_can_admit(prior_blocked: bool, record: Option<&BatchRecord>) -> bo
     }
 }
 
+#[cfg(feature = "integrated-features")]
 fn verify_keep_current(plan: &Plan, batch: &std::path::Path, before: &[u8]) -> Result<(), String> {
     let record = read_batch_at(batch)?.ok_or("The previous setup record is missing.")?;
     if !keep_current_phase(&record) || retirement_pending()? || plan.settings_import_recovery.is_some()
@@ -4225,7 +4226,7 @@ mod tests {
             .join("creator-works-mcp/.creator-hub-product-settings");
         let capacity = if cfg!(feature = "integrated-features") { 128 } else { 32 };
         let staging = base.config.join("staging");
-        fs::create_dir_all(&journal).unwrap();
+        stores::storage::private_directory(&journal).unwrap();
         for index in 0..capacity - 2 {
             let before = fs::read(&path).unwrap();
             let after = serde_json::to_vec(&json!({"channels":[],"auto_start":false,"save":index}))
