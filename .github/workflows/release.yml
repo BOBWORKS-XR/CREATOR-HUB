@@ -10,8 +10,25 @@ permissions:
   actions: read
 
 jobs:
+  reviewed-windows-0200:
+    if: ${{ github.ref == 'refs/tags/v0.2.0' && github.repository == 'BOBWORKS-XR/CREATOR-HUB' && github.repository_id == '1364807512' }}
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # Draft visibility requires push access. Verification only issues GETs.
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v6
+        with: {fetch-depth: 2, persist-credentials: false}
+      - uses: actions/setup-node@v6
+        with: {node-version: 24}
+      - run: npm ci --ignore-scripts
+      - name: Verify the signed draft, product association and legacy feed limit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/verify-0200-draft.cjs
   qualified-windows-draft:
-    if: ${{ ((github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) || github.event_name == 'workflow_dispatch') && github.repository == 'BOBWORKS-XR/CREATOR-HUB' && github.repository_id == '1364807512' }}
+    if: ${{ github.ref != 'refs/tags/v0.2.0' && ((github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) || github.event_name == 'workflow_dispatch') && github.repository == 'BOBWORKS-XR/CREATOR-HUB' && github.repository_id == '1364807512' }}
     runs-on: windows-latest
     timeout-minutes: 20
     permissions:
