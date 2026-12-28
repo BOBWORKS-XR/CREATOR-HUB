@@ -1370,6 +1370,7 @@ fn verify_keep_current(plan: &Plan, batch: &std::path::Path, before: &[u8]) -> R
     Ok(())
 }
 
+#[cfg(any(test, feature = "integrated-features"))]
 fn retain_current_setup(plan: &Plan, batch: &std::path::Path, before: &[u8],
     receipt: &std::path::Path, verify: impl Fn() -> Result<(), String>) -> Result<(), String> {
     verify()?;

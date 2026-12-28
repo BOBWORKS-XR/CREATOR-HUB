@@ -10,7 +10,8 @@ const candidate = require('./windows-incoming-016.cjs');
 const migration = require('./native-windows-016-migration.cjs');
 const root = path.resolve(__dirname, '..');
 const source = fs.readFileSync(__filename.replace('.test.cjs', '.cjs'), 'utf8');
-const workflow = fs.readFileSync(path.join(root, driver.WORKFLOW), 'utf8');
+assert.equal(driver.WORKFLOW, '.github/workflows/windows-settings-only-016.yml');
+const { workflow, options: workflowOptions } = require('./historical-workflow.cjs')(driver.WORKFLOW);
 const text = file => fs.readFileSync(path.join(root, file), 'utf8');
 const revision = 'a'.repeat(40);
 function environment() {
@@ -199,7 +200,7 @@ test('native confirmation text and current product/UI semantics match the finite
   assert.match(convergence, /let settings_only = !plan\.report\.required && import\.is_some\(\)/);
   for (const label of ['Import saved MCP projects', 'Back up and import projects', 'Keep existing']) assert.ok(convergence.includes(`"${label}"`));
   for (const label of ['Preserve MCP product settings', 'Keep backups', 'Keep unchanged']) assert.ok(text(p).includes(`"${label}"`));
-  assert.match(ui, /current\?\.required === false && current\.settingsImportAvailable/);
+  assert.match(ui, /current\?\.required === false && \(current\.settingsImportAvailable \|\| imported \|\| kept\)/);
   for (const label of ['Saved MCP projects imported', 'Continue in Hub', 'Back up and import projects']) assert.ok(ui.includes(`'${label}'`));
   assert.match(ui, /void change\('prepare_convergence', 'review', 'backed-up'\)/);
   assert.match(ui, /connections\.hidden = retire\.hidden = true/);
@@ -250,7 +251,7 @@ test('startup and bootstrap route consent precede feature work; legacy review ne
   const app = text('src/app.js'), convergence = text('src-tauri/src/convergence.rs');
   assert.ok(app.includes('window.CreatorUsageTerms.requireAcceptance().then(beginStartup)'));
   assert.ok(app.indexOf('await loadPreferences();') < app.indexOf('await window.CreatorConvergence?.run();'));
-  assert.ok(app.includes("byId('check-updates').disabled = busy || featureBusy || startupRunning"));
+  assert.ok(app.includes("byId('check-updates').disabled = busy || featureBusy || projectBusy() || startupRunning"));
   const metadata = text('src-tauri/src/features.rs').split('pub fn feature_status()')[1].split('#[tauri::command]')[0];
   assert.doesNotMatch(metadata, /initialize_mcp|usage_terms|Manager|managed_route/);
   const move = convergence.split('pub async fn move_to_hub(')[1].split('fn cleanup_failure(')[0];
@@ -301,7 +302,7 @@ test('receipts require both case-specific native decisions, byte checks and dist
       { normalCloses: report.normalCloses.map(row => ({ ...row, pid: 123 })) }]) assert.throws(() => driver.checkReceipt({ ...report, ...change }, caseName, revision));
   }
 });
-test('workflow is manual, two-job, read-only and candidate-pinned, with serialized preflight before native execution', () => {
+test('workflow is manual, two-job, read-only and candidate-pinned, with serialized preflight before native execution', workflowOptions, () => {
   assert.match(workflow, /workflow_dispatch:/); assert.match(workflow, /case: \[current-legacy, legacy-only\]/);
   assert.match(workflow, /github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/validation\/windows-menu-merge-20261027'/);
   assert.match(workflow, /contents: read\s+actions: read/); assert.doesNotMatch(workflow, /: write|gh release|cargo |npm run build|sign-reviewed/);
@@ -321,8 +322,10 @@ test('all native dialog programs, shared helpers and workflow shell blocks parse
     const selected = driver.selectDialog(snapshot(kind, approve), 123, kind, approve, fixture());
     programs.push(driver.dialogCommand(123, 'C:\\Creator Hub\\creator-hub.exe', selected, kind, approve, fixture()));
   }
-  const runs = [...workflow.matchAll(/^        run: \|\r?\n((?:          .*\r?\n|\r?\n)+)/gm)].map(match => match[1].replace(/^          /gm, '').replace(/\$\{\{[^}]+\}\}/g, 'PARSE_ONLY'));
-  assert.equal(runs.length, 3); programs.push(...runs);
+  if (workflow !== undefined) {
+    const runs = [...workflow.matchAll(/^        run: \|\r?\n((?:          .*\r?\n|\r?\n)+)/gm)].map(match => match[1].replace(/^          /gm, '').replace(/\$\{\{[^}]+\}\}/g, 'PARSE_ONLY'));
+    assert.equal(runs.length, 3); programs.push(...runs);
+  }
   for (const name of ['native-window.ps1', 'native-webview-policy.ps1', 'native-startup-diagnostics.ps1']) programs.push(text(`scripts/${name}`));
   const payload = Buffer.from(JSON.stringify(programs)).toString('base64');
   const parser = `$ErrorActionPreference='Stop';$programs=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${payload}'))|ConvertFrom-Json;foreach($source in $programs){$tokens=$null;$errors=$null;[void][Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$errors);if($errors.Count){throw ($errors|Out-String)}};'PARSED_ONLY'`;

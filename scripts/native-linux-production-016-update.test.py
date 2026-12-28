@@ -6768,7 +6768,7 @@ class ColdFlatpakPageContracts(unittest.TestCase):
                         source.index('Ok(record.views)'))
         source = (HERE.parent / 'src/app.js').read_text()
         start = source.index('async function restoreHostedViews()')
-        self.assertLess(source.index('if (!pending?.length) return;', start), source.index('selectView(app);', start))
+        self.assertLess(source.index('if (!pending?.length) return;', start), source.index('selectView(app, true);', start))
 
     @contextmanager
     def cold_surface(self, fault=None, *, footer_showing=False, menu_source=None):

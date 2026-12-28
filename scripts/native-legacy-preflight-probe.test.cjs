@@ -247,8 +247,8 @@ test('a successful-shaped receipt cannot mask observer failure or expiration', a
   }
 });
 
-test('dedicated workflow admits only the fixed push tuple or input-free manual dispatch on separate fresh VMs', () => {
-  const workflow = fs.readFileSync(path.join(__dirname, '../.github/workflows/native-legacy-preflight-probe.yml'), 'utf8');
+const { workflow, options: workflowOptions } = require('./historical-workflow.cjs')('.github/workflows/native-legacy-preflight-probe.yml');
+test('dedicated workflow admits only the fixed push tuple or input-free manual dispatch on separate fresh VMs', workflowOptions, () => {
   assert.match(workflow, /workflow_dispatch:/); assert.match(workflow, /contents: read/);
   assert.match(workflow.replaceAll('\r\n', '\n'), /\non:\n  workflow_dispatch:\n  push:\n    branches: \[validation\/legacy-preflight-014\]\n    paths: \['\.github\/workflows\/native-legacy-preflight-probe\.yml'\]\npermissions:/);
   assert.match(workflow, /mode: \[first-dialog-cancel, silent-observe\]/);

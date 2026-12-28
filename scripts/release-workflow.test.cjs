@@ -17,6 +17,11 @@ test('repository and native build workflows use the same explicit Rust compiler'
   for (const name of ['ci', 'unified-installed-candidate', 'unified-unix-candidate', 'self-update-acceptance', 'windows-candidate']) {
     const workflow = fs.readFileSync(path.join(root, '.github', 'workflows', `${name}.yml`), 'utf8');
     const revisions = [...workflow.matchAll(/uses: dtolnay\/rust-toolchain@([^\s]+)/g)];
+    if (name === 'self-update-acceptance') {
+      assert.match(workflow, /run: node scripts\/public020-native\.cjs/);
+      assert.doesNotMatch(workflow, /\b(?:cargo|rustc|rustup)\b|npm run build|rust-toolchain@/);
+      continue;
+    }
     assert.ok(revisions.length, `${name} must install the repository compiler`);
     for (const revision of revisions) assert.equal(revision[1], version[1], name);
   }

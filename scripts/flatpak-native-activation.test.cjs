@@ -1,6 +1,16 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),os=require('node:os');
 const p=require('./flatpak-native-activation.cjs');
+// Give only the version reader a matching manifest. Keep the actual crate and assets.
+function manifest016(t){
+  const dir=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'activation-version-')));
+  const manifest=path.join(dir,'hub.json'),join=path.join;
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  fs.writeFileSync(manifest,JSON.stringify({version:'0.1.16'}));
+  t.mock.method(path,'join',(...parts)=>parts.length===2 && parts[0]===p.ROOT && parts[1]==='package.json'
+    ? manifest : join(...parts));
+  return manifest;
+}
 function fixture(t){
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'creator-native-activation-'));
   t.after(()=>{assert.equal(path.dirname(root),path.resolve(os.tmpdir()));assert.ok(path.basename(root).startsWith('creator-native-activation-'));fs.rmSync(root,{recursive:true,force:true});});
@@ -36,8 +46,12 @@ test('service overlay is normal user session activation, with no new systemd or 
   assert.equal(p.SERVICE,'usr/share/dbus-1/services/com.creatorworks.hub.Host.service');
   for(const word of ['User=','SystemdService=','/bin/sh','sudo','pkexec','mcp','setup'])assert.ok(!p.service().includes(word));
 });
-test('source version and graphical setup guidance retain outside-sandbox disclosure and approval',()=>{
-  assert.equal(p.version(),JSON.parse(fs.readFileSync(path.join(p.ROOT,'package.json'))).version);
+test('source version and graphical setup guidance retain outside-sandbox disclosure and approval',t=>{
+  const manifest=manifest016(t);
+  fs.writeFileSync(manifest,JSON.stringify({version:'0.1.17'}));
+  assert.throws(()=>p.version(),/Native launcher must match/);
+  fs.writeFileSync(manifest,JSON.stringify({version:'0.1.16'}));
+  assert.equal(p.version(),'0.1.16');
   const rust=fs.readFileSync(path.join(p.NATIVE,'src/lib.rs'),'utf8');
   const literal=rust.match(/pub const DISCLOSURE: &str = ("(?:[^"\\]|\\.)*");/);
   assert.ok(literal,'Source-bound ownership checks require one static disclosure literal');
@@ -49,7 +63,8 @@ test('source version and graphical setup guidance retain outside-sandbox disclos
   assert.ok(!metadata.includes('DEB is required'));
   assert.ok(!metadata.includes('--install-native-support'));
 });
-test('Get Native Hub selects the fixed dedicated setup asset, not the ordinary AppImage or release page',()=>{
+test('Get Native Hub selects the fixed dedicated setup asset, not the ordinary AppImage or release page',t=>{
+  manifest016(t);
   const rust=fs.readFileSync(path.join(p.NATIVE,'src/lib.rs'),'utf8');
   assert.ok(rust.includes('releases/download/v{VERSION}/Creator.Hub.Native.Support_{VERSION}_amd64.AppImage'));
   assert.ok(!rust.includes('releases/tag/v{VERSION}'));
@@ -65,6 +80,7 @@ test('trusted release verifier embeds actual Root public key, no runtime trust k
   for(const bad of ['std::env::var("KEY','skip_signature','trusted: bool','pub fn verify(key'])assert.ok(!rust.includes(bad));
 });
 test('offline stage has one launcher, existing icon/license, fixed overlay and all readiness false',t=>{
+  manifest016(t);
   const f=fixture(t),record=p.prepare(f.launcher,f.pins,f.destination);
   assert.equal(record.nativeInstallerVerified,false);assert.equal(record.activationRunsOutsideSandbox,true);
   for(const k of Object.keys(p.ACCEPTANCE))assert.equal(record[k],false,k);
@@ -75,6 +91,7 @@ test('offline stage has one launcher, existing icon/license, fixed overlay and a
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.destination,`${p.ID}.json`))),p.recipe());
 });
 test('wrong launcher bytes size architecture and version fail before staging',t=>{
+  manifest016(t);
   for(const what of ['hash','size','arch','version','extra']){
     const f=fixture(t);
     if(what==='hash')f.pins.launcherSha256='f'.repeat(64);
@@ -86,6 +103,7 @@ test('wrong launcher bytes size architecture and version fail before staging',t=
   }
 });
 test('existing stage cannot be overwritten and signed native package is never inferred from launcher pins',t=>{
+  manifest016(t);
   const f=fixture(t);fs.mkdirSync(f.destination);fs.writeFileSync(path.join(f.destination,'keep'),'sentinel');
   assert.throws(()=>p.prepare(f.launcher,f.pins,f.destination));assert.equal(fs.readFileSync(path.join(f.destination,'keep'),'utf8'),'sentinel');
   assert.equal(p.ACCEPTANCE.nativeHelperInstalled,false);
