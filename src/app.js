@@ -100,7 +100,14 @@
     if (/linux/i.test(platform)) return 'Linux';
     return 'Desktop';
   };
-  byId('platform-status').textContent = platformLabel();
+  const localSource = window.__CREATOR_HUB_LOCAL_SOURCE__ === true;
+  const plainLinux = () => !directFeatures && platformLabel() === 'Linux' && inventory?.supported === false;
+  const buildAdvice = 'This Hub was built without MCP and Project Setup. On Linux x86_64, run npm run build:linux in the source folder, then open src-tauri/target/release/creator-hub.';
+  byId('platform-status').textContent = localSource ? 'Linux · Local unsigned build' : platformLabel();
+  if (localSource) {
+    byId('unified-home-updater').hidden = true;
+    byId('convergence-reopen').classList.add('hidden');
+  }
   const windowsHub = platformLabel() === 'Windows';
   const unifiedWindows = windowsHub && directFeatures;
   let pendingDownload = null;
@@ -404,7 +411,7 @@
     for (const id of Object.keys(tools)) {
       const state = inventory?.apps?.find(app => app.app === id);
       const label = directFeatures ? state?.issue ? 'Unavailable' : 'Included in Hub'
-        : inventory?.supported === false ? 'Not supported' : !inventory && busy ? 'Checking' : appStatus(state);
+        : plainLinux() ? 'Not built' : inventory?.supported === false ? 'Not supported' : !inventory && busy ? 'Checking' : appStatus(state);
       const status = byId(`status-${id}`);
       status.replaceChildren();
       if ((label.startsWith('Installed') || state?.builtIn) && state?.trusted && !state.issue) {
@@ -417,7 +424,7 @@
       status.classList.toggle('not-installed', label.startsWith('Not installed'));
       status.classList.toggle('installed', (label.startsWith('Installed') || state?.builtIn) && state?.trusted && !state.issue);
       status.classList.toggle('unverified', label.startsWith('Installed') && !state?.trusted);
-      byId(`menu-status-${id}`).textContent = directFeatures ? label : inventory?.supported === false ? 'Not supported'
+      byId(`menu-status-${id}`).textContent = directFeatures || inventory?.supported === false ? label
         : inventoryError ? 'Check failed' : !inventory && busy ? 'Checking' : appStatus(state);
       byId(`menu-status-${id}`).hidden = directFeatures && !state?.issue;
       const menuDownload = byId(`menu-download-${id}`);
@@ -528,6 +535,12 @@
       : state?.hostedPreview
       ? `Uses your installed app and existing settings${state.hostedPreview === 'read-only' ? '; changes are disabled' : ''}. This app version asks for permission when opening in Hub. Open separately remains available.`
       : 'This app version opens in its own window and keeps your settings. Check for updates to find a Hub-compatible version.';
+    if (plainLinux()) {
+      byId('release-button').classList.add('hidden');
+      byId('tool-state').textContent = buildAdvice;
+      byId('compatibility-status').textContent = 'Optional source build';
+      byId('compatibility-detail').textContent = 'The full build includes both tools as pages in Hub. No separate installation is needed.';
+    }
     const copies = byId('detected-copies');
     copies.replaceChildren();
     for (const copy of state?.detectedCopies || []) {
@@ -657,7 +670,7 @@
     try {
       const result = await invoke('app_inventory', { check: check && !directFeatures, preview: byId('preview-channel').checked });
       acceptInventory(result);
-      byId('catalog-status').textContent = !inventory.supported ? `App management is not supported on ${platformLabel()} in this build.`
+      byId('catalog-status').textContent = !inventory.supported ? `App management is not supported on ${platformLabel()} in this build.${plainLinux() ? ' ' + buildAdvice : ''}`
         : inventory.apps.some(app => app.checkWarning) ? 'Some update checks failed. Last verified releases remain available.'
         : check ? 'Update check complete. Installation always needs your approval.' : 'Installed apps checked.';
       succeeded = true;

@@ -8,10 +8,16 @@ const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 test('Linux actual install follows catalog and separate signature verification, never the pathname installer', () => {
   const source = read('src-tauri/src/self_update.rs');
   const install = source.slice(source.indexOf('pub async fn install_hub_update('), source.indexOf('#[cfg(test)]'));
-  assert.ok(install.indexOf('key.verify(&bytes, &signature, false)') < install.indexOf('crate::linux_update::install('));
+  const verified = install.indexOf('key.verify(&bytes, &signature, false)');
+  assert.ok(verified >= 0 && verified < install.indexOf('crate::linux_update::install('));
   assert.match(install, /#\[cfg\(target_os = "linux"\)\][\s\S]*?linux_update::install\(&bytes, release\.byte_length, &release\.sha256/);
   assert.match(install, /Outcome::Cancelled\s*\{\s*return Ok\("Hub update cancelled at system authorization/);
-  assert.ok(install.indexOf('Outcome::Cancelled') < install.indexOf('handle.request_restart()'));
+  assert.match(install, /complete_deb_install\(&installed_outcome,[\s\S]*?completion\.finish\(&release\.version,[\s\S]*?\|\| handle\.request_restart\(\)/);
+  const handoff = read('src-tauri/src/mcp_update_handoff.rs');
+  assert.match(handoff, /if \*outcome == crate::linux_update::Outcome::Cancelled \{\s*return DebCompletion::Cancelled;/);
+  assert.match(handoff, /Self::Cancelled => \{\s*let notice = "Hub update cancelled at system authorization[^"]+"\.to_owned\(\);\s*emit\(&notice\);\s*Ok\(notice\)\s*\}/);
+  const fallback = install.slice(install.indexOf('#[cfg(not(feature = "integrated-features"))]', install.indexOf('completion.finish')));
+  assert.match(fallback, /Outcome::Cancelled[\s\S]*?#\[cfg\(all\(unix, not\(all\(target_os = "linux", feature = "integrated-features"\)\)\)\)\]\s*handle\.request_restart\(\);/);
   assert.match(install, /#\[cfg\(not\(any\(target_os = "macos", target_os = "linux"\)\)\)\]\s*update\.install\(bytes\)/);
 });
 

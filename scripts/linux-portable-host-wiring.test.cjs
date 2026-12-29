@@ -23,7 +23,10 @@ test('Linux source workflow actually compiles and tests the default-off portable
     assert.match(command, /--features [^\n ]*experimental-linux-portable-host/);
     assert.match(scripts, new RegExp(`cargo ${mode} --locked --manifest-path native/linux-portable-deployment/Cargo\\.toml `));
   }
-  assert.ok(!scripts.includes('--ignored'));
+  // Only the two explicit, isolated helper fixtures may select ignored tests.
+  assert.deepEqual(scripts.split('\n').filter(line => line.includes('--ignored')),
+    ['umask_002', 'default_acl'].map(name =>
+      `cargo test --locked --manifest-path src-tauri/Cargo.toml --features integrated-features,experimental-flatpak-host,linux-production-migration,experimental-linux-portable-update projects::tests::live_linux_helper_preparation_${name} -- --exact --ignored --test-threads=1 --nocapture`));
   for (const forbidden of ['cargo tauri build', 'publish-hub', 'gh release', 'flatpak install', 'dpkg --install', 'macos']) {
     assert.ok(!scripts.includes(forbidden), forbidden);
   }

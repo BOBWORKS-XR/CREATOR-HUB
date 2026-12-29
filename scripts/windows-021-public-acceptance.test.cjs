@@ -284,7 +284,7 @@ function zip(rows) {
   end.writeUInt32LE(directory.length, 12); end.writeUInt32LE(offset, 16);
   return Buffer.concat([...local, directory, end]);
 }
-function remoteFixture() {
+function remoteFixture(t) {
   const cases = reader.CASES.map(n => evidenceFixture(n)), f = cases[0];
   const bindingBytes = encode(f.b), workflow = Buffer.from('TEST ONLY reviewed workflow bytes; no native workflow dependency');
   const review = { kind: 'windows-021-public-harness-review', version: '0.1.21', baselineVersion: '0.1.20',
@@ -294,6 +294,7 @@ function remoteFixture() {
     [`${c.caseName}/public-input-binding.json`, encode(c.input)], [`${c.caseName}/public-feed.json`, c.bytes],
     ...Object.entries(c.bodies).map(([name, bytes]) => [`${c.caseName}/${name}`, bytes])]);
   const archive = zip(rows), directory = fs.mkdtempSync(path.join(__dirname, 'reader-fixture-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const options = { publicRun: '100', publicArtifactSha256: api.hash(archive), publicReview: path.join(directory, 'review.json'),
     publicReviewSha256: api.hash(encode(review)), sha256: review.qualificationSha256, association: f.b.publication.tagCommit };
   fs.writeFileSync(options.publicReview, encode(review), { flag: 'wx' });
@@ -318,18 +319,18 @@ function remoteFixture() {
     download: async (r, bound) => { assert.equal(r, 'actions/artifacts/500/zip'); assert.equal(bound, archive.length + 1); return archive; } };
   return { ...f, io, options, responses };
 }
-test('verify(qualification, options) reads one aggregate with all three original reports', async () => {
-  const f = remoteFixture(), result = await reader.verify(f.q, f.options, f.io);
+test('verify(qualification, options) reads one aggregate with all three original reports', async (t) => {
+  const f = remoteFixture(t), result = await reader.verify(f.q, f.options, f.io);
   assert.equal(result.publicAcceptance, true); assert.equal(result.version, '0.1.21');
   assert.equal(result.association, f.options.association); assert.equal(result.qualificationSha256, f.options.sha256);
   assert.deepEqual(result.cases.map(c => c.case), reader.CASES);
 });
-test('remote reader refuses failed jobs, wrong repo, artifact replay, and archive corruption', async () => {
+test('remote reader refuses failed jobs, wrong repo, artifact replay, and archive corruption', async (t) => {
   for (const mutate of [f => f.responses.get('actions/runs/100').head_repository.id++,
     f => f.responses.get('actions/runs/100/jobs?per_page=100').jobs[0].conclusion = 'failure',
     f => f.responses.get('actions/runs/100/artifacts?per_page=100').artifacts[0].workflow_run.id++,
     f => f.options.publicArtifactSha256 = 'f'.repeat(64), f => f.options.association = 'f'.repeat(40)]) {
-    const f = remoteFixture(); mutate(f); await assert.rejects(reader.verify(f.q, f.options, f.io));
+    const f = remoteFixture(t); mutate(f); await assert.rejects(reader.verify(f.q, f.options, f.io));
   }
 });
 
@@ -350,10 +351,10 @@ test('pure contract retains pending, lab and stale-public refusals', () => {
     const b=publishedBinding(), r=JSON.parse(feed(b)); mutate(r); assert.throws(() => api.checkRelease(encode(r), b));
   }
 });
-test('standalone exact target and review hashes cannot be substituted', async () => {
+test('standalone exact target and review hashes cannot be substituted', async (t) => {
   for (const mutate of [f => f.q.version='0.1.20', f => f.q.candidate.sourceCommit='f'.repeat(40),
     f => f.options.publicReviewSha256='f'.repeat(64), f => f.options.sha256='f'.repeat(64)]) {
-    const f=remoteFixture(); mutate(f); await assert.rejects(reader.verify(f.q, f.options, f.io));
+    const f=remoteFixture(t); mutate(f); await assert.rejects(reader.verify(f.q, f.options, f.io));
   }
 });
 test('evidence I/O remains read-only and rejects ambiguous archive members', () => {

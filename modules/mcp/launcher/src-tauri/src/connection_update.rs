@@ -36,7 +36,6 @@ pub fn review_key() -> Result<Option<String>, String> {
     let mut hash = Sha256::new();
     let mut required = false;
     for id in ["codex", "claude", "claudeDesktop", "antigravity", "opencode"] {
-        if id == "claudeDesktop" && cfg!(target_os = "linux") { continue; }
         let (_, path, _) = crate::client_target(id)?;
         let Some(bytes) = crate::settings_backup::read_bytes(&path)? else { continue };
         if inspect(&bytes, id == "codex", id == "opencode")? {

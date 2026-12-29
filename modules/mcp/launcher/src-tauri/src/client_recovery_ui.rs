@@ -21,8 +21,7 @@ fn supported() -> bool {
 
 fn recovery_clients(os: &str) -> Result<&'static [&'static str], String> {
     match os {
-        "linux" => Ok(&["codex", "claude", "antigravity", "opencode"]),
-        "windows" | "macos" => Ok(&[
+        "linux" | "windows" | "macos" => Ok(&[
             "codex",
             "claude",
             "claudeDesktop",
@@ -199,6 +198,11 @@ pub(crate) fn recover_client_connection(
         .iter()
         .map(|client| crate::client_target(client).map(|(_, path, _)| path))
         .collect::<Result<Vec<_>, _>>()?;
+    if let Ok(desktop_path) = crate::claude_desktop::path() {
+        if paths.iter().any(|path| path == &desktop_path) {
+            crate::claude_desktop::require_not_running(&desktop_path)?;
+        }
+    }
     let root = if central {
         central_root()?
     } else {
@@ -212,12 +216,37 @@ pub(crate) fn recover_client_connection(
     } else {
         Transaction::open(&root.join(operation), &paths)?
     };
+    #[cfg(feature = "linux-local-source")]
+    let mut verification = Ok(());
+    #[cfg(target_os = "linux")]
+    let mut desktop_check = Ok(());
     let report = transaction.resume(|report| {
         if report.completed || report.files.iter().any(|file| !matches!(file.status, Status::Ready | Status::Applied)) { return false; }
-        app.dialog().message(format!("Complete these previously reviewed connection changes?\n\nSettings: {}\nRecovery records: {}\n\nCurrent state: {:?}. Only exact unchanged reviewed files can be completed. Backups are retained. Changed or uncertain files are never restored or overwritten automatically. No AI app or Unity process will be stopped.", report.files.iter().map(|file|file.path.display().to_string()).collect::<Vec<_>>().join("\n"), report.journal.display(), report.files.iter().map(|file| file.status).collect::<Vec<_>>()))
+        let approved = app.dialog().message(format!("Complete these previously reviewed connection changes?\n\nSettings: {}\nRecovery records: {}\n\nCurrent state: {:?}. Only exact unchanged reviewed files can be completed. Backups are retained. Changed or uncertain files are never restored or overwritten automatically. No AI app or Unity process will be stopped.", report.files.iter().map(|file|file.path.display().to_string()).collect::<Vec<_>>().join("\n"), report.journal.display(), report.files.iter().map(|file| file.status).collect::<Vec<_>>()))
             .title("Review interrupted MCP migration").kind(MessageDialogKind::Warning)
-            .buttons(MessageDialogButtons::OkCancelCustom("Complete reviewed change".into(), "Keep current files".into())).blocking_show()
+            .buttons(MessageDialogButtons::OkCancelCustom("Complete reviewed change".into(), "Keep current files".into())).blocking_show();
+        #[cfg(target_os = "linux")]
+        if approved {
+            if let Ok(desktop_path) = crate::claude_desktop::path() {
+                if report.files.iter().any(|file| file.path == desktop_path) {
+                    desktop_check = crate::claude_desktop::require_not_running(&desktop_path);
+                    if desktop_check.is_err() {
+                        return false;
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "linux-local-source")]
+        if approved && crate::integration_context::active() {
+            verification = crate::local_source::verify_recovery(report);
+            return verification.is_ok();
+        }
+        approved
     })?;
+    #[cfg(target_os = "linux")]
+    desktop_check?;
+    #[cfg(feature = "linux-local-source")]
+    verification?;
     Ok(
         serde_json::json!({"clients": clients, "completed": report.completed, "journal": report.journal,
         "states": report.files.iter().map(|file| file.status).collect::<Vec<_>>() }),
@@ -229,10 +258,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn linux_recovery_inventory_excludes_only_unsupported_desktop() {
+    fn linux_recovery_inventory_includes_all_five_clients() {
         assert_eq!(
             recovery_clients("linux").unwrap(),
-            ["codex", "claude", "antigravity", "opencode"]
+            [
+                "codex",
+                "claude",
+                "claudeDesktop",
+                "antigravity",
+                "opencode"
+            ]
         );
     }
 
@@ -259,7 +294,7 @@ mod tests {
         }
         assert_eq!(
             recovery_clients(std::env::consts::OS).unwrap().len(),
-            if cfg!(target_os = "linux") { 4 } else { 5 }
+            5
         );
     }
 

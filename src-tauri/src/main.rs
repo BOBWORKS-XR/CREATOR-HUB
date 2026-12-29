@@ -362,7 +362,12 @@ fn shell_initialization(shell_key: &str, bootstrap: bool) -> String {
     } else {
         ""
     };
-    format!("if(window === window.top) {{ Object.defineProperty(window, '__CREATOR_SHELL_KEY__', {{value: '{}', configurable: true}}); Object.defineProperty(window, '__CREATOR_HUB_VERSION__', {{value: '{}'}}); Object.defineProperty(window, '__CREATOR_HUB_TERMS_PROTOCOL__', {{value: 1}}); Object.defineProperty(window, '__CREATOR_HUB_PREFERENCES_PROTOCOL__', {{value: 1}}); Object.defineProperty(window, '__CREATOR_HUB_CONVERGENCE_PROTOCOL__', {{value: {}}}); Object.defineProperty(window, '__CREATOR_HUB_FEATURE_PROTOCOL__', {{value: {}}});{}{} }}", shell_key, env!("CARGO_PKG_VERSION"), u8::from(builtin::enabled()), u8::from(cfg!(feature = "integrated-features")), recovery, support)
+    let local = if cfg!(feature = "linux-local-source") {
+        " Object.defineProperty(window, '__CREATOR_HUB_LOCAL_SOURCE__', {value: true});"
+    } else {
+        ""
+    };
+    format!("if(window === window.top) {{ Object.defineProperty(window, '__CREATOR_SHELL_KEY__', {{value: '{}', configurable: true}}); Object.defineProperty(window, '__CREATOR_HUB_VERSION__', {{value: '{}'}}); Object.defineProperty(window, '__CREATOR_HUB_TERMS_PROTOCOL__', {{value: 1}}); Object.defineProperty(window, '__CREATOR_HUB_PREFERENCES_PROTOCOL__', {{value: 1}}); Object.defineProperty(window, '__CREATOR_HUB_CONVERGENCE_PROTOCOL__', {{value: {}}}); Object.defineProperty(window, '__CREATOR_HUB_FEATURE_PROTOCOL__', {{value: {}}});{}{}{local} }}", shell_key, env!("CARGO_PKG_VERSION"), u8::from(builtin::enabled()), u8::from(cfg!(feature = "integrated-features")), recovery, support)
 }
 
 #[cfg(target_os = "linux")]
@@ -395,6 +400,11 @@ fn main() {
     configure_linux_webkit();
     if let Some(wait) = installer_preflight::mode(std::env::args_os().skip(1)) {
         std::process::exit(installer_preflight::run(wait));
+    }
+    #[cfg(feature = "linux-local-source")]
+    if tauri::utils::platform::bundle_type().is_some() || update_target::flatpak() {
+        eprintln!("Local source builds cannot run as installed packages.");
+        std::process::exit(2);
     }
     let arguments: Vec<_> = std::env::args_os().skip(1).take(4).collect();
     #[cfg(all(target_os = "linux", feature = "experimental-linux-portable-update"))]
@@ -595,6 +605,25 @@ mod tests {
             assert!(script.contains(&format!("'{property}', {{value: 1}}")));
         }
         assert!(script.ends_with(" }"));
+    }
+
+    #[test]
+    fn local_source_is_opt_in_and_has_no_release_manifest() {
+        let local = cfg!(feature = "linux-local-source");
+        let supported = cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            feature = "integrated-features"
+        ));
+        assert_eq!(
+            shell_initialization("test-key", false).contains("__CREATOR_HUB_LOCAL_SOURCE__"),
+            local
+        );
+        if local {
+            assert!(supported);
+            assert!(!builtin::enabled());
+            assert!(builtin::reject_legacy_management().is_err());
+        }
     }
 
     #[test]

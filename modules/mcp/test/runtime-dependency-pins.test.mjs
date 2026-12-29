@@ -7,7 +7,7 @@ const lock = JSON.parse(fs.readFileSync(new URL('../package-lock.json', import.m
 
 test('the reviewed runtime dependency pins are present throughout the installed lock graph', () => {
   const pins = { '@modelcontextprotocol/sdk': '1.32.0', '@hono/node-server': '2.1.6',
-    'body-parser': '2.4.0', 'fast-uri': '3.1.9', hono: '4.13.16', 'ip-address': '10.7.4',
+    'body-parser': '2.4.0', 'cross-spawn': '7.1.1', 'fast-uri': '3.1.9', hono: '4.13.26', 'ip-address': '10.7.4',
     'proxy-addr': '2.0.8', qs: '6.16.1', zod: '4.6.6' };
   assert.equal(packageJson.dependencies['@modelcontextprotocol/sdk'], pins['@modelcontextprotocol/sdk']);
   for (const [name, version] of Object.entries(pins)) {

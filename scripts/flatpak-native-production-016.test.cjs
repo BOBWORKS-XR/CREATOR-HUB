@@ -91,9 +91,15 @@ test('API source/tree binding refuses stale or foreign repository evidence', asy
   await assert.rejects(p.collect(github, { sha: 'a'.repeat(40) }, { ...environment(), SOURCE_PINS: JSON.stringify(x), GITHUB_EVENT_NAME: 'push' }));
   assert.equal(calls, 0);
 });
+function sources016() {
+  const root = path.resolve(__dirname, '..');
+  return Object.fromEntries(p.SOURCES.map(name => [name,
+    ['package.json', 'src-tauri/tauri.conf.json'].includes(name)
+      ? Buffer.from(JSON.stringify({ version: '0.1.16' })) : fs.readFileSync(path.join(root, name))]));
+}
 test('source extraction uses only fixed ordinary blobs and preserves binary bytes before compilation', t => {
-  const root = path.resolve(__dirname, '..'), source = temp(t), x = input();
-  const bodies = Object.fromEntries(p.SOURCES.map(name => [name, fs.readFileSync(path.join(root, name))]));
+  const source = temp(t), x = input();
+  const bodies = sources016();
   x.files = Object.fromEntries(Object.entries(bodies).map(([name, body]) => [name, p.pin(body)]));
   const calls = [];
   const git = (args, options) => {
@@ -118,9 +124,10 @@ test('source extraction uses only fixed ordinary blobs and preserves binary byte
   }
 });
 test('source validation binds existing Cargo version and compiled-key include; only the launcher target is built', () => {
-  const root = path.resolve(__dirname, '..');
-  const sources = Object.fromEntries(p.SOURCES.map(name => [name, fs.readFileSync(path.join(root, name))]));
+  const sources = sources016();
   p.validateSource(sources);
+  for (const name of ['package.json', 'src-tauri/tauri.conf.json'])
+    assert.throws(() => p.validateSource({ ...sources, [name]: Buffer.from('{"version":"0.1.17"}') }));
   assert.ok(p.SOURCES.includes(`${p.CRATE}/Cargo.lock`) && p.SOURCES.includes(p.KEY));
   const args = p.compileArguments('/reviewed/source', '/owned/target');
   assert.equal(args[args.indexOf('--bin') + 1], p.COMMAND);

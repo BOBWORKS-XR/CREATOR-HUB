@@ -1,4 +1,15 @@
 fn main() {
+    if std::env::var_os("CARGO_FEATURE_LINUX_LOCAL_SOURCE").is_some() {
+        assert!(
+            std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+                && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
+                && std::env::var_os("CREATOR_BUILTIN_MANIFEST").is_none()
+                && std::env::var_os("CARGO_FEATURE_EXPERIMENTAL_LINUX_MIGRATION").is_none()
+                && std::env::var_os("CARGO_FEATURE_EXPERIMENTAL_FLATPAK_HOST").is_none()
+                && std::env::var_os("CARGO_FEATURE_EXPERIMENTAL_FLATPAK_UI").is_none(),
+            "Local source trust requires an unpackaged Linux x86_64 build without release or migration inputs"
+        );
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         // linuxdeploy sets this exact RUNPATH. Emit it at link time so the
         // packaged Hub stays identical beyond Tauri's bundle marker.

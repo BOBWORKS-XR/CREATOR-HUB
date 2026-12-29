@@ -5,12 +5,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const outgoing = require('./windows-outgoing-017.cjs');
-const workflow = fs.readFileSync(path.join(__dirname, '../.github/workflows/windows-outgoing-017-input.yml'), 'utf8');
-const match = workflow.match(/        run: \|\r?\n([\s\S]*?)(?=\r?\n      - uses:)/);
-assert.ok(match);
-const script = match[1].split(/\r?\n/).map(line => line.replace(/^          /, '')).join('\n');
+const { workflow, options: workflowOptions } = require('./historical-workflow.cjs')('.github/workflows/windows-outgoing-017-input.yml');
+const match = workflow?.match(/        run: \|\r?\n([\s\S]*?)(?=\r?\n      - uses:)/);
+if (workflow !== undefined) assert.ok(match);
+const script = match?.[1].split(/\r?\n/).map(line => line.replace(/^          /, '')).join('\n');
 const pinBlock = /# BEGIN REVIEWED OUTGOING PINS[\s\S]*?# END REVIEWED OUTGOING PINS/;
-assert.ok(pinBlock.test(script));
+if (workflow !== undefined) assert.ok(pinBlock.test(script));
 const powershell = process.platform === 'win32' ? 'powershell.exe' : 'pwsh';
 function fixture() {
   const rows = Object.entries(outgoing.LIMITS).map(([name, limit], index) => ({ name,
@@ -67,7 +67,7 @@ ${code}
   assert.doesNotMatch(result.stdout + result.stderr, /TEST_ONLY_NEVER_REAL/);
   return JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1));
 }
-test('only the validation registration push and manual branch-bound GET-only data job exist', () => {
+test('only the validation registration push and manual branch-bound GET-only data job exist', workflowOptions, () => {
   assert.match(workflow, /on:\s+push:\s+branches: \[validation\/windows-menu-merge-20261027\]\s+workflow_dispatch:/);
   assert.doesNotMatch(workflow, /pull_request:|workflow_run:|schedule:|workflow_call:/);
   const jobs = workflow.split(/\r?\njobs:\r?\n/)[1];
@@ -80,7 +80,7 @@ test('only the validation registration push and manual branch-bound GET-only dat
   assert.deepEqual([...script.matchAll(/Invoke-(?:RestMethod|WebRequest) -Method (\w+)/g)].map(m => m[1]), ['Get', 'Get']);
   assert.doesNotMatch(script, /-Force|Set-Content|Add-Content|Remove-Item|Move-Item|Copy-Item|native-self-update|signingKey/);
 });
-test('output is exactly the six admission filenames, never an incoming artifact or helper code', () => {
+test('output is exactly the six admission filenames, never an incoming artifact or helper code', workflowOptions, () => {
   assert.match(workflow, /name: windows-outgoing-017-acceptance-input/);
   assert.doesNotMatch(workflow, /name: windows-016-acceptance-input/);
   const files = [...workflow.matchAll(/^            windows-outgoing-017-input\/([^\r\n]+)$/gm)].map(m => m[1]);
@@ -89,20 +89,25 @@ test('output is exactly the six admission filenames, never an incoming artifact 
   assert.ok(script.includes("id='680325441';bytes=38216528L;sha='898e57b1f3dd87b0f871965eb955d54cc88a573a3b879303805defa829d1b89a'"));
   assert.ok(script.indexOf('Exact private asset metadata differs') < script.indexOf('New-Item -ItemType Directory'));
 });
-test('mismatched independent review refuses checked-in pins before HTTP or writes', () => {
+test('mismatched independent review refuses checked-in pins before HTTP or writes', workflowOptions, () => {
   const result = run(fixture(), true);
   assert.equal(result.passed, false); assert.match(result.failure, /Completed Root17 receipt/);
   assert.deepEqual(result.gets, []); assert.deepEqual(result.downloads, []); assert.equal(result.created, 0);
 });
-test('actual checked-in PowerShell pins match the immutable reviewed file and approved asset identities', () => {
+const reviewDigest = 'a1d91e39e42f3fdbdbb072323971994db43f559e122cabd893586178ed0fc56f';
+const reviewBytes = fs.readFileSync(path.join(__dirname, 'windows-outgoing-017-review.json'));
+test('committed outgoing review matches the independently pinned digest and stager', () => {
+  const review = outgoing.reviewBytes(reviewBytes, reviewDigest);
+  assert.equal(review.stagerWorkflow, '.github/workflows/windows-outgoing-017-input.yml');
+});
+test('actual checked-in PowerShell pins match the immutable reviewed file and approved asset identities', workflowOptions, () => {
   const metadata = `${script.match(pinBlock)[0]}\n@{receipt=$receiptSha256;review=$reviewSha256;rows=$rows}|ConvertTo-Json -Depth 5 -Compress`;
   const result = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', metadata],
     { encoding: 'utf8', windowsHide: true, timeout: 15000 });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   const pins = JSON.parse(result.stdout.trim());
-  const bytes = fs.readFileSync(path.join(__dirname, 'windows-outgoing-017-review.json'));
-  assert.equal(pins.review, 'a1d91e39e42f3fdbdbb072323971994db43f559e122cabd893586178ed0fc56f');
-  const review = outgoing.reviewBytes(bytes, pins.review);
+  assert.equal(pins.review, reviewDigest);
+  const review = outgoing.reviewBytes(reviewBytes, pins.review);
   assert.equal(pins.receipt, review.receiptSha256);
   assert.deepEqual(pins.rows.map(row => [row.name, row.sourceName, row.id]), [
     [outgoing.BASELINE, 'Creator.Hub_0.1.16_x64-settings-v5-setup.exe', '680325441'],
@@ -115,14 +120,14 @@ test('actual checked-in PowerShell pins match the immutable reviewed file and ap
   assert.deepEqual(Object.fromEntries(pins.rows.map(row => [row.name, { bytes: row.bytes, sha256: row.sha }])), review.files);
   assert.deepEqual(Object.fromEntries(pins.rows.map(row => [row.name, row.limit])), outgoing.LIMITS);
 });
-test('six exact reviewed files stage while unrelated incoming and historical assets remain ignored', () => {
+test('six exact reviewed files stage while unrelated incoming and historical assets remain ignored', workflowOptions, () => {
   const f = fixture(); f.release.assets.push({ id: 679977699, name: outgoing.BASELINE, state: 'uploaded', size: 38214608,
     digest: 'sha256:390b63dee018c8b9aa0b0039d086c2f697df69ddd68d3ebf96359b4d40bae075' });
   const result = run(f);
   assert.equal(result.passed, true, result.failure); assert.equal(result.gets.length, 1); assert.equal(result.created, 1);
   assert.deepEqual(result.downloads, f.rows.map(row => row.name));
 });
-test('missing receipt/review or any incomplete/ambiguous asset pin refuses before HTTP', () => {
+test('missing receipt/review or any incomplete/ambiguous asset pin refuses before HTTP', workflowOptions, () => {
   for (const mutate of [f => f.receipt = '', f => f.review = '', f => f.inputReview = 'c'.repeat(64),
     f => f.rows.pop(), f => f.rows[5].name = 'extra.cjs', f => f.rows[1].id = '',
     f => f.rows[1].id = '102;unsafe', f => f.rows[1].id = f.rows[0].id,
@@ -133,7 +138,7 @@ test('missing receipt/review or any incomplete/ambiguous asset pin refuses befor
     assert.equal(result.passed, false); assert.deepEqual(result.gets, []); assert.deepEqual(result.downloads, []); assert.equal(result.created, 0);
   }
 });
-test('wrong draft identity, published state or any asset metadata mismatch refuses before download', () => {
+test('wrong draft identity, published state or any asset metadata mismatch refuses before download', workflowOptions, () => {
   for (const mutate of [f => f.release.id++, f => f.release.draft = false, f => f.release.prerelease = false,
     f => f.release.tag_name = 'v0.1.17', f => f.release.assets[1].id++, f => f.release.assets[2].name = 'incoming.json',
     f => f.release.assets[3].size++, f => f.release.assets[4].state = 'new', f => f.release.assets[5].digest = `sha256:${'f'.repeat(64)}`,
@@ -142,7 +147,7 @@ test('wrong draft identity, published state or any asset metadata mismatch refus
     assert.equal(result.passed, false); assert.equal(result.gets.length, 1); assert.deepEqual(result.downloads, []); assert.equal(result.created, 0);
   }
 });
-test('no-clobber and downloaded size/hash checks remain mandatory', () => {
+test('no-clobber and downloaded size/hash checks remain mandatory', workflowOptions, () => {
   for (const field of ['directoryExists', 'fileExists', 'badSize', 'badHash']) {
     const f = fixture(); f[field] = true; const result = run(f);
     assert.equal(result.passed, false);

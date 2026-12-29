@@ -111,13 +111,15 @@ test('payload reuse invalidates actual module, runtime, builder, toolchain and l
     assert.notEqual(c.payloadSourceHash(source), before, name);
   }
 });
+const { workflow, options: workflowOptions } = require('./historical-workflow.cjs')('.github/workflows/windows-artifact-candidate.yml');
 test('Cargo cache is reusable across immutable candidate output directories', () => {
   const root = path.resolve('product'), first = c.buildPaths(root, path.resolve('candidate-one')),
     second = c.buildPaths(root, path.resolve('candidate-two'));
   assert.equal(first.target, path.join(root, 'src-tauri/target'));
   assert.equal(first.target, second.target); assert.notEqual(first.artifact, second.artifact);
   assert.equal(c.sourcePath('src-tauri/target/release/creator-hub.exe'), false);
-  const workflow = fs.readFileSync(path.join(__dirname, '../.github/workflows/windows-artifact-candidate.yml'), 'utf8');
+});
+test('candidate workflow shares the Root cache across immutable outputs', workflowOptions, () => {
   assert.match(workflow, /Swatinem\/rust-cache@v2/); assert.match(workflow, /workspaces: product\/src-tauri/);
   assert.match(workflow, /shared-key: windows-artifact-root-016/); assert.match(workflow, /cache-on-failure: true/);
   assert.doesNotMatch(workflow, /shared-key:[^\n]*(source_manifest|run_id)/);
@@ -229,8 +231,7 @@ test('native inline PowerShell parses without executing registry or image inspec
     encoding: 'utf8', windowsHide: true, timeout: 10000 });
   assert.equal(result.status, 0, result.stderr);
 });
-test('workflow is Windows-only, read-only, dispatch-only for native operations, and produces no release', () => {
-  const workflow = fs.readFileSync(path.join(__dirname, '../.github/workflows/windows-artifact-candidate.yml'), 'utf8');
+test('workflow is Windows-only, read-only, dispatch-only for native operations, and produces no release', workflowOptions, () => {
   assert.match(workflow, /contents: read\s+actions: read/);
   assert.equal((workflow.match(/github.event_name == 'workflow_dispatch'/g) || []).length, 2);
   assert.equal((workflow.match(/runs-on: windows-latest/g) || []).length, 3);

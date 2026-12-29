@@ -73,7 +73,7 @@ fn reviewable(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn safe_environment<'a>(keys: impl Iterator<Item = &'a str>) -> Result<(), String> {
+pub(crate) fn safe_environment<'a>(keys: impl Iterator<Item = &'a str>) -> Result<(), String> {
     let mut seen = std::collections::HashSet::new();
     for key in keys {
         let normalized = key.to_ascii_uppercase();
@@ -88,7 +88,7 @@ fn safe_environment<'a>(keys: impl Iterator<Item = &'a str>) -> Result<(), Strin
     Ok(())
 }
 
-fn legacy_shape(node: &str, server: &str) -> Result<(), String> {
+pub(crate) fn legacy_shape(node: &str, server: &str) -> Result<(), String> {
     reviewable(node)?;
     reviewable(server)?;
     for path in [Path::new(node), Path::new(server)] {

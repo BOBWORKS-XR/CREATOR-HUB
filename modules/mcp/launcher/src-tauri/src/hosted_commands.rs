@@ -135,7 +135,8 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, value: Value) -> Result<V
         "one_click_setup" => {
             let a = args!(value, {unity_project_path: String, configure_codex: bool, configure_claude: bool,
                 configure_antigravity: bool, configure_opencode: bool, tool_groups: String, enable_custom_scripts: bool,
-                configure_claude_desktop: Option<bool>, configure_unity_cli: Option<bool>, unity_cli_consent: Option<String>});
+                configure_claude_desktop: Option<bool>, configure_unity_cli: Option<bool>, unity_cli_consent: Option<String>,
+                reviewed_backups: Option<Vec<std::path::PathBuf>>});
             encoded(crate::one_click_setup(
                 app.clone(),
                 a.unity_project_path,
@@ -148,6 +149,7 @@ pub fn dispatch(app: &tauri::AppHandle, command: &str, value: Value) -> Result<V
                 a.configure_claude_desktop,
                 a.configure_unity_cli,
                 a.unity_cli_consent,
+                a.reviewed_backups,
             )?)
         }
         "get_project_sdk_profile" => {

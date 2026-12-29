@@ -169,7 +169,7 @@ test('fixed Hub help opens with app roles and practical troubleshooting', async 
   await expect(help).toContainText('Setup is not the MCP');
   await expect(help).toContainText('Connection guide when available');
   await expect(help).toContainText('Claude Code and Claude Desktop are separate clients');
-  await expect(help).toContainText('Windows and macOS, not Linux');
+  await expect(help).toContainText('Windows, macOS and Linux');
   await expect(help).toContainText('Saved settings alone do not prove a live connection');
   await page.locator('#context-help-close').click();
   await expect(help).toBeHidden();

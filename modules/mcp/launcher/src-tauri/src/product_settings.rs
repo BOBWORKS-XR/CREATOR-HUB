@@ -106,16 +106,16 @@ fn inventory(paths: &Paths) -> Result<Snapshot, String> {
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-pub(super) enum Status {
+pub(crate) enum Status {
     None,
     Current,
     LegacyOnly,
     Identical,
     Conflict,
 }
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Report {
+pub(crate) struct Report {
     pub status: Status,
     pub current_path: PathBuf,
     pub legacy_path: PathBuf,
@@ -815,19 +815,29 @@ fn require_writable() -> Result<(), String> {
 pub(crate) fn save_operation(
     config: crate::LauncherConfig,
     operation: Option<Operation>,
-) -> Result<(), String> {
+    reviewed_backups: Option<&[PathBuf]>,
+) -> Result<Option<Report>, String> {
     if !crate::integration_context::protected_writers() {
-        return crate::save_config(config);
+        return crate::save_config(config).map(|_| None);
     }
     require_writable()?;
     let operation = operation.ok_or("The backend mutation has no captured settings snapshot.")?;
-    commit_operation(config, operation)
+    commit_operation(config, operation, reviewed_backups)
 }
 
-fn commit_operation(config: crate::LauncherConfig, operation: Operation) -> Result<(), String> {
+fn commit_operation(
+    config: crate::LauncherConfig,
+    operation: Operation,
+    reviewed_backups: Option<&[PathBuf]>,
+) -> Result<Option<Report>, String> {
     let after = encoded_config(config)?;
     save_snapshot(&operation.paths, &operation.before, &after)?;
-    crate::managed_settings_path::refresh_existing(&operation.paths.current)
+    crate::managed_settings_path::refresh_existing(&operation.paths.current)?;
+    // Saving succeeded even when proof is unavailable. Leave the normal review
+    // in place instead of implying a retry is necessary for the setup save.
+    Ok(reviewed_backups.and_then(|backups| {
+        review_after_save(&operation.paths, &operation.before, &after, backups).ok()
+    }))
 }
 
 /// Existing schema/ownership approval belongs to the caller. This binds publication

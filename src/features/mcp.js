@@ -12,9 +12,17 @@ const cliPolicy = 'unity-cli-experimental-v1';
 const noticeKey = 'creator-works-mcp.ai-usage-notice-hidden.v1';
 
 export function mount(root, api) {
+  const local = window.__CREATOR_HUB_LOCAL_SOURCE__ === true;
+  let localReady = !local;
   root.innerHTML = `
     <div class="feature-heading"><h2>Creator Works MCP</h2><span data-field="status" role="status">Checking availability</span></div>
-    <p class="feature-note">MCP updates come with Hub. If your AI connects to the right Unity project, no setup is needed.</p>
+    ${local ? `<section class="feature-section" aria-label="Local unsigned MCP">
+      <h3>Local unsigned server</h3>
+      <p data-field="local-status" class="feature-note" role="status">Checking local server…</p>
+      <div class="feature-actions"><button type="button" class="text-button" data-native-action data-field="local-choose" disabled>Choose my MCP build</button>
+      <button type="button" class="text-button" data-native-action data-field="local-reset" disabled hidden>Use included server</button></div>
+      <p class="feature-note">Choose a trusted, self-contained .mjs file. To change a connection, review setup or use Apply. Your AI app starts its own copy without further Hub checks.</p>
+    </section>` : '<p class="feature-note">MCP updates come with Hub. If your AI connects to the right Unity project, no setup is needed.</p>'}
     <section data-field="route-update" hidden></section>
     <p data-field="error" class="feature-error" role="alert" hidden></p><button data-field="retry" class="text-button" type="button" hidden>Check connection again</button>
     <section data-field="product-panel" class="feature-section" aria-label="Saved MCP settings review" hidden>
@@ -43,7 +51,7 @@ export function mount(root, api) {
           <p data-field="selection" class="feature-note" role="status"></p>
           <p class="feature-note">First time? Tick your apps and choose <strong>Set up Creator Works MCP</strong>. Use <strong>Apply</strong> to change just one app.</p>
           <div data-field="clients"></div>
-          <details><summary>Optional Unity CLI</summary><p data-field="cli-status" class="feature-note"></p><label class="feature-check"><input data-field="cli" type="checkbox" disabled><span>Also connect Unity CLI to the selected AI clients</span></label><p class="feature-note">Off by default. Experimental in Creator Hub and Unity. Requires Unity 6 and the Unity Pipeline package; this option does not install that package.</p><button data-field="cli-docs" class="text-button" type="button">Unity CLI requirements <span class="icon icon-external" aria-hidden="true"></span></button></details>
+          <details><summary>Optional Unity CLI</summary><p data-field="cli-status" class="feature-note"></p>${local ? '<p data-field="cli-local-detail" class="feature-note" hidden></p><div class="feature-actions"><button data-field="cli-approve-path" class="text-button" type="button" hidden>Approve Unity CLI from PATH</button><button data-field="cli-choose" class="text-button" type="button">Choose Unity CLI</button><button data-field="cli-withdraw" class="text-button" type="button" hidden>Withdraw Unity CLI approval</button></div>' : ''}<label class="feature-check"><input data-field="cli" type="checkbox" disabled><span>Also connect Unity CLI to the selected AI clients</span></label><p class="feature-note">Off by default. Experimental in Creator Hub and Unity. Requires Unity 6 and the Unity Pipeline package; this option does not install that package.</p><button data-field="cli-docs" class="text-button" type="button">Unity CLI requirements <span class="icon icon-external" aria-hidden="true"></span></button></details>
           <button data-field="setup" class="primary-button" type="button" disabled>Set up Creator Works MCP</button>
           <div data-field="setup-result" class="feature-output" role="status"></div>
         </section>
@@ -129,19 +137,40 @@ export function mount(root, api) {
   const selectedClients = () => clients.filter(([id]) => clientUi.get(id).checkbox.checked && !(id === 'claude' && scopedClaude(onboarding?.project)));
   const checkedClient = state => !!state && !state.issue && state.supported === true && typeof state.configured === 'boolean';
   let savedReview = null;
+  let reviewBlockedAfterRun = false;
+  function attachReviewedBackups(fields) {
+    if (!productReviewed) return;
+    try {
+      if (recalledProductReview(productReport, localStorage)) {
+        fields.reviewedBackups = productReport.backups;
+        // The optional review must fit within the existing native argument limit.
+        if (new TextEncoder().encode(JSON.stringify(fields)).length > 60_000) delete fields.reviewedBackups;
+      }
+    } catch {
+      // A missing or unreadable receipt means a fresh review on the next visit.
+      delete fields.reviewedBackups;
+    }
+  }
+  function carriedReviewMatches(before, after) {
+    const proof = productReviewFingerprint(after);
+    return Boolean(productReviewed && before === productReport && proof
+      && recalledProductReview(before, localStorage)
+      && after.status === 'conflict' && after.currentPath === before.currentPath
+      && after.legacyPath === before.legacyPath && after.backups.at(-1) === before.backups.at(-1));
+  }
   async function checkSavedReview() {
     if (!savedReview || disposed) return;
     const { before, after } = savedReview;
     try {
       const current = await page.call('product_settings_status');
       const proof = productReviewFingerprint(after);
-      if (productReviewed && before === productReport && proof
-        && proof === productReviewFingerprint(current) && recalledProductReview(before, localStorage)
-        && after.status === 'conflict' && after.currentPath === before.currentPath
-        && after.legacyPath === before.legacyPath && after.backups.at(-1) === before.backups.at(-1)) {
+      if (carriedReviewMatches(before, after) && proof === productReviewFingerprint(current)) {
         rememberProductReview(current, localStorage);
       }
-      if (renderProductSettings(current)) $('status').textContent = 'Review saved settings';
+      if (renderProductSettings(current)) {
+        reviewBlockedAfterRun = true;
+        $('status').textContent = 'Review saved settings';
+      }
     } catch (reason) {
       productError(reason);
       throw reason;
@@ -150,6 +179,7 @@ export function mount(root, api) {
   const run = async (action, label) => {
     const result = await page.run(async () => {
       savedReview = null;
+      reviewBlockedAfterRun = false;
       await action();
     }, label, checkSavedReview);
     controls(); return result;
@@ -161,18 +191,7 @@ export function mount(root, api) {
   async function saveConfig(next) {
     const before = productReport;
     const fields = { config: next };
-    if (productReviewed) {
-      try {
-        if (recalledProductReview(before, localStorage)) {
-          fields.reviewedBackups = before.backups;
-          // The optional review must fit within the existing native argument limit.
-          if (new TextEncoder().encode(JSON.stringify(fields)).length > 60_000) delete fields.reviewedBackups;
-        }
-      } catch {
-        // A missing or unreadable receipt means a fresh review on the next visit.
-        delete fields.reviewedBackups;
-      }
-    }
+    attachReviewedBackups(fields);
     try {
       const after = await page.call('save_config', fields);
       if (productReviewed && ['legacy-only', 'conflict'].includes(before?.status)) {
@@ -240,9 +259,18 @@ export function mount(root, api) {
     try { return renderProductSettings(await page.call('product_settings_status')); }
     catch (reason) { productError(reason); throw reason; }
   }
+  const desktopOpenRefusal = reason => typeof reason === 'string' &&
+    (reason === 'Claude Desktop is open. Quit it fully, then try again. Nothing was changed.' ||
+     reason === 'Claude Desktop may be open (its lock file could not be confirmed). Quit it fully, then try again. Nothing was changed.');
+  const localRefusal = reason => local && typeof reason === 'string' &&
+    (reason === 'Local MCP connection cancelled. No settings were changed.' ||
+     reason.startsWith('Hub could not recognise the MCP settings for ') ||
+     reason.startsWith('Hub kept an existing Unity CLI entry for ') ||
+     reason.startsWith('Your approved Unity CLI is missing, unsafe or changed.'));
+  const plainRefusal = reason => desktopOpenRefusal(reason) || localRefusal(reason);
   function controls() {
     $('product-later').disabled = page.busy();
-    const ready = onboarding?.runtime?.ready && onboarding?.project?.valid;
+    const ready = localReady && onboarding?.runtime?.ready && onboarding?.project?.valid;
     const selection = config?.tool_groups || 'core';
     const capabilities = capabilityView(selection, onboarding?.project);
     const draft = capabilityView($('groups').value, onboarding?.project);
@@ -275,11 +303,21 @@ export function mount(root, api) {
       ui.apply.textContent = action;
       ui.apply.setAttribute('aria-label', projectOnly ? action : `Apply to ${clients.find(([key]) => key === id)[1]}`);
       ui.apply.disabled = projectOnly ? !onboarding.project.valid
-        : !savedServer?.trim() || !ready || !active() || !checkedClient(state) || active().unity_project_path !== $('project').value || profileDirty || !capabilities.ready;
-      ui.disconnect.disabled = projectOnly || !checkedClient(state) || !state.configured;
+        : (!local && !savedServer?.trim()) || !ready || !active() || !checkedClient(state) || active().unity_project_path !== $('project').value || profileDirty || !capabilities.ready;
+      ui.disconnect.disabled = projectOnly || (local && state?.localConnection !== 'owned') || !checkedClient(state) || !state.configured;
       ui.disconnect.hidden = projectOnly;
     }
     $('cli').disabled = !onboarding?.unityCli?.canEnable && !onboarding?.unityCli?.enabled;
+    if (local) {
+      const cliLocal = onboarding?.unityCli?.local;
+      const checked = Boolean(onboarding);
+      $('cli-approve-path').hidden = !checked || cliLocal?.canApprovePath !== true;
+      $('cli-approve-path').disabled = !checked || cliLocal?.canApprovePath !== true;
+      $('cli-choose').hidden = !checked || cliLocal?.state === 'pinned';
+      $('cli-choose').disabled = !checked || cliLocal?.state === 'pinned';
+      $('cli-withdraw').hidden = !checked || cliLocal?.canWithdraw !== true;
+      $('cli-withdraw').disabled = !checked || cliLocal?.canWithdraw !== true;
+    }
     $('recover').disabled = !recovery.some(item => item.canResume);
     const feedbackReady = feedbackProject !== null && feedbackProject === $('project').value && onboarding?.project?.valid;
     $('feedback-enabled').disabled = !feedbackReady;
@@ -335,7 +373,10 @@ export function mount(root, api) {
         ? (p.claudeProjectRoute === 'shared' ? "Project uses Hub's shared connection"
           : p.claudeProjectRoute === 'direct' ? 'Project starts its own server' : 'Project entry found')
         : projectEntry === 'unreadable' ? 'Project settings could not be checked' : '';
-      const userStatus = !checkedClient(state) ? (state?.issue || 'Connection status not verified') : scopeStatus;
+      const userStatus = !checkedClient(state) ? (state?.issue || 'Connection status not verified')
+        : local && state.localConnection === 'legacy' ? 'Old connection · review replacement and backup with setup or Apply'
+        : local && state.localConnection === 'unknown' ? 'Unrecognised entry · untick this app or edit its settings'
+        : scopeStatus;
       ui.status.textContent = state?.supported === false ? 'Not available on this OS'
         : id === 'claude' && projectPathWarning(p) ? projectPathWarning(p)
         : projectEntry === 'present' && p.claudeProjectRoute === 'oldProjectRouter' ? 'This project uses an older connection.'
@@ -343,7 +384,22 @@ export function mount(root, api) {
       ui.checkbox.checked = checkedClient(state) && (manualClientChoices.get(id) ?? Boolean(state.configured || (state.detected && !projectNote)));
     }
     $('cli-status').textContent = value.unityCli?.message || 'Optional Unity CLI is unavailable.';
-    if (!cliTouched) {
+    if (local) {
+      const cliLocal = value.unityCli?.local;
+      const detail = cliLocal?.state === 'approved' && typeof cliLocal.path === 'string' && /^[a-f0-9]{64}$/.test(cliLocal.sha256)
+        ? `Approved local CLI${cliLocal.version ? ` (${cliLocal.version})` : ''} · ${cliLocal.path} · SHA-256 ${cliLocal.sha256}`
+        : cliLocal?.state === 'pinned' && cliLocal.canWithdraw === true
+        ? 'Using pinned official Unity CLI. A separate local Unity CLI approval is also saved.'
+        : '';
+      $('cli-local-detail').textContent = detail;
+      $('cli-local-detail').hidden = !detail;
+      $('cli-choose').textContent = cliLocal?.canApprovePath || cliLocal?.state === 'approved' ? 'Choose another Unity CLI' : 'Choose Unity CLI';
+    }
+    if (local && !value.unityCli?.canEnable && !value.unityCli?.enabled) {
+      cliTouched = false;
+      $('cli').checked = false;
+      cliConsent = null;
+    } else if (!cliTouched) {
       $('cli').checked = value.unityCli?.enabled === true;
       cliConsent = config?.unity_cli_consent_version === cliPolicy ? cliPolicy : null;
     }
@@ -392,10 +448,39 @@ export function mount(root, api) {
     $('checks').replaceChildren();
     for (const ui of clientUi.values()) ui.status.textContent = 'Not checked';
     $('cli-status').textContent = 'Check the project connection before changing Unity CLI.';
+    if (local) {
+      $('cli-local-detail').textContent = '';
+      $('cli-local-detail').hidden = true;
+    }
     $('guide-steps').replaceChildren(node('li', 'Check the selected project connection again. Previous connection status is no longer current.'));
     clearFeedback('Check the Unity connection before changing local feedback.');
   }
+  async function localServer(command) {
+    localReady = false;
+    const result = await page.call(command);
+    localReady = result?.included === true || (typeof result?.path === 'string' && /^[a-f0-9]{64}$/.test(result.sha256));
+    $('local-status').textContent = result?.included ? 'Using the server built with this Hub.'
+      : localReady ? `Approved for setup · ${result.path} · SHA-256 ${result.sha256}`
+      : result?.issue || 'Choose your server again or use the included server.';
+    $('local-reset').hidden = result?.included === true;
+  }
+  if (local) {
+    $('server').closest('label').hidden = true;
+    $('review').hidden = true;
+    $('review').previousElementSibling.textContent = 'Setup and Apply list recognised old connections before replacing them with backups. Disconnect only removes Hub-owned connections.';
+    page.on($('local-choose'), 'click', () => run(() => localServer('choose_local_mcp'), 'Reviewing server'));
+    page.on($('local-reset'), 'click', () => run(() => localServer('use_included_mcp'), 'Reviewing server'));
+    async function localUnityCli(command) {
+      await page.call(command);
+      cliTouched = false;
+      await check();
+    }
+    page.on($('cli-approve-path'), 'click', () => run(() => localUnityCli('approve_path_unity_cli'), 'Reviewing Unity CLI'));
+    page.on($('cli-choose'), 'click', () => run(() => localUnityCli('choose_local_unity_cli'), 'Reviewing Unity CLI'));
+    page.on($('cli-withdraw'), 'click', () => run(() => localUnityCli('withdraw_unity_cli'), 'Updating Unity CLI'));
+  }
   async function check() {
+    if (local) await localServer('local_mcp_status');
     const project = $('project').value;
     syncProjectPicker();
     invalidateConnection();
@@ -414,6 +499,7 @@ export function mount(root, api) {
     for (const [id, , commandId] of clients) {
       const client = target.clients.find(item => item.id === id);
       if (id === 'claude' && scopedClaude(target.project)) continue;
+      if (local && client?.localConnection !== 'owned') continue;
       if (checkedClient(client) && client.configured) await page.call(`update_${commandId}_mcp_config`, {
         channel, mcpServerPath: config.mcp_server_path, toolGroups: config.tool_groups || 'core',
       });
@@ -582,7 +668,7 @@ export function mount(root, api) {
       }
       if (apply.disabled) throw new Error('This connection changed. Check the project and app before applying.');
       await checkSavedConfig();
-      await changeClient(id, commandId, true);
+      if (await changeClient(id, commandId, true) === false) return;
       $('setup-result').textContent = `${label} settings saved. Fully quit and reopen ${label}, then check the connection.`;
     }, `Configuring ${label}`));
     page.on(disconnect, 'click', () => run(async () => {
@@ -611,7 +697,13 @@ export function mount(root, api) {
       if (connect) await applyClient(commandId);
       else await page.call(`remove_${commandId}_mcp_config`);
       await check();
-    } catch (reason) { requireReload(reason); }
+    } catch (reason) {
+      if (plainRefusal(reason)) {
+        $('setup-result').textContent = reason;
+        return false;
+      }
+      requireReload(reason);
+    }
     const state = onboarding?.clients?.find(client => client.id === id);
     if (!checkedClient(state) || state.configured !== connect) requireReload('Hub could not confirm the change. Check again before trying another change.');
   }
@@ -691,7 +783,7 @@ export function mount(root, api) {
       }
       if (connecting) {
         await checkSavedConfig();
-        await changeClient(id, client[2], true);
+        if (await changeClient(id, client[2], true) === false) return;
       } else {
         try {
           await page.call('install_unity_extension', { unityProjectPath: project });
@@ -829,52 +921,117 @@ export function mount(root, api) {
     }, 'Reviewing Unity CLI');
   });
   page.on($('cli-docs'), 'click', () => run(() => api.invoke('open_resource', { resource: 'unity-cli-docs' }), 'Opening documentation'));
-  page.on($('setup'), 'click', () => run(async () => {
-    if (!onboarding?.project?.valid || !onboarding.runtime.ready || !selectedClients().length) throw new Error('Select a valid Unity project and an AI client, then check the connection.');
-    if ($('cli').checked && cliConsent !== cliPolicy) throw new Error('Accept experimental Unity CLI consent before enabling it.');
-    const capabilities = capabilityView(config.tool_groups || 'core', onboarding.project);
-    if (!capabilities.ready || $('groups').value !== (config.tool_groups || 'core')) throw new Error('Save and check capabilities before applying setup.');
-    const project = $('project').value;
-    const reviewed = selectedClients().map(([id]) => id);
-    const projectEntry = onboarding.project.claudeProjectEntry;
-    const cli = $('cli').checked;
-    $('setup-result').textContent = '';
-    if (!await confirm(page, { title: 'Review connection setup', detail: `Project: ${$('project').value}\nClients: ${selectedClients().map(([, name]) => name).join(', ')}\nCapabilities: ${capabilities.label}\nCustom scripts: ${config.enable_custom_scripts === true ? 'on' : 'off'}\nAll project tests: ${config.allow_all_tests !== false ? 'allowed' : 'restricted'}\nUnity CLI: ${$('cli').checked ? 'experimental' : 'off for selected clients'}`, accept: 'Apply setup' })) return;
-    await check();
-    await checkSavedConfig();
-    const fresh = capabilityView(config.tool_groups || 'core', onboarding?.project);
-    if ($('setup').disabled || $('project').value !== project || !fresh.ready || fresh.groups !== capabilities.groups ||
-        cli !== $('cli').checked || selectedClients().map(([id]) => id).join(',') !== reviewed.join(',') ||
-        (reviewed.includes('claude') && projectEntry !== onboarding.project.claudeProjectEntry)) {
-      $('setup-result').textContent = 'The setup changed during review. Check the project and selected apps again. Nothing was applied.';
-      return;
-    }
-    let result;
-    try { result = await page.call('one_click_setup', {
-      unityProjectPath: $('project').value,
-      configureCodex: clientUi.get('codex').checkbox.checked, configureClaude: clientUi.get('claude').checkbox.checked,
-      configureClaudeDesktop: clientUi.get('claudeDesktop').checkbox.checked, configureAntigravity: clientUi.get('antigravity').checkbox.checked,
-      configureOpencode: clientUi.get('opencode').checkbox.checked, toolGroups: config.tool_groups || 'core', enableCustomScripts: config.enable_custom_scripts === true,
-      configureUnityCli: cliTouched || config.unity_cli_enabled === true ? $('cli').checked : null,
-      unityCliConsent: $('cli').checked ? cliConsent : null,
-    }); } catch (reason) {
-      // Only this exact native rejection precedes route activation and setup dispatch.
-      if (reason === 'Managed MCP routing was declined. Existing connections were not changed.') {
-        $('setup-result').textContent = 'Setup did not start because managed routing was declined. Your existing connections were kept.';
+  page.on($('setup'), 'click', async () => {
+    let setupAttempted = false;
+    let setupRefused = false;
+    let setupSucceeded = false;
+    await run(async () => {
+      if (!onboarding?.project?.valid || !onboarding.runtime.ready || !selectedClients().length) throw new Error('Select a valid Unity project and an AI client, then check the connection.');
+      if ($('cli').checked && cliConsent !== cliPolicy) throw new Error('Accept experimental Unity CLI consent before enabling it.');
+      const capabilities = capabilityView(config.tool_groups || 'core', onboarding.project);
+      if (!capabilities.ready || $('groups').value !== (config.tool_groups || 'core')) throw new Error('Save and check capabilities before applying setup.');
+      const project = $('project').value;
+      const reviewed = selectedClients().map(([id]) => id);
+      const projectEntry = onboarding.project.claudeProjectEntry;
+      const cli = $('cli').checked;
+      $('setup-result').textContent = '';
+      if (local) {
+        const current = await page.call('get_onboarding_status', { unityProjectPath: project });
+        const blocked = selectedClients().filter(([id]) => {
+          const state = current.clients.find(client => client.id === id);
+          return !checkedClient(state) || state.localConnection === 'unknown';
+        });
+        if (blocked.length) {
+          $('setup-result').textContent = `Hub could not recognise the MCP settings for ${blocked.map(([, name]) => name).join(', ')}. Nothing was changed. Untick the affected app or edit its entry in the AI app, then try again.`;
+          return;
+        }
+      }
+      if (!await confirm(page, { title: 'Review connection setup', detail: `Project: ${$('project').value}\nClients: ${selectedClients().map(([, name]) => name).join(', ')}\nCapabilities: ${capabilities.label}\nCustom scripts: ${config.enable_custom_scripts === true ? 'on' : 'off'}\nAll project tests: ${config.allow_all_tests !== false ? 'allowed' : 'restricted'}\nUnity CLI: ${$('cli').checked ? 'experimental' : 'off for selected clients'}`, accept: 'Apply setup' })) return;
+      await check();
+      await checkSavedConfig();
+      const fresh = capabilityView(config.tool_groups || 'core', onboarding?.project);
+      if ($('setup').disabled || $('project').value !== project || !fresh.ready || fresh.groups !== capabilities.groups ||
+          cli !== $('cli').checked || selectedClients().map(([id]) => id).join(',') !== reviewed.join(',') ||
+          (reviewed.includes('claude') && projectEntry !== onboarding.project.claudeProjectEntry)) {
+        $('setup-result').textContent = 'The setup changed during review. Check the project and selected apps again. Nothing was applied.';
         return;
       }
-      requireReload(reason);
+      const beforeSetupReport = productReport;
+      const setupArgs = {
+        unityProjectPath: $('project').value,
+        configureCodex: clientUi.get('codex').checkbox.checked, configureClaude: clientUi.get('claude').checkbox.checked,
+        configureClaudeDesktop: clientUi.get('claudeDesktop').checkbox.checked, configureAntigravity: clientUi.get('antigravity').checkbox.checked,
+        configureOpencode: clientUi.get('opencode').checkbox.checked, toolGroups: config.tool_groups || 'core', enableCustomScripts: config.enable_custom_scripts === true,
+        configureUnityCli: cliTouched ? $('cli').checked
+          : local && onboarding?.unityCli?.local?.state === 'changed' ? null
+          : config.unity_cli_enabled === true ? $('cli').checked : null,
+        unityCliConsent: $('cli').checked ? cliConsent : null,
+      };
+      attachReviewedBackups(setupArgs);
+      setupAttempted = true;
+      let result;
+      try { result = await page.call('one_click_setup', setupArgs); } catch (reason) {
+        if (plainRefusal(reason)) {
+          setupRefused = true;
+          $('setup-result').textContent = reason;
+          return;
+        }
+        // Only this exact native rejection precedes route activation and setup dispatch.
+        if (reason === 'Managed MCP routing was declined. Existing connections were not changed.') {
+          setupRefused = true;
+          $('setup-result').textContent = 'Setup did not start because managed routing was declined. Your existing connections were kept.';
+          return;
+        }
+        requireReload(reason);
+      }
+      if (typeof result?.channel?.unity_project_path !== 'string' || !result.channel.unity_project_path.trim()) requireReload('Setup returned no confirmed project path.');
+      if (setupArgs.reviewedBackups && result.productSettingsReport && carriedReviewMatches(beforeSetupReport, result.productSettingsReport)) {
+        try {
+          rememberProductReview(result.productSettingsReport, localStorage);
+          productReport = result.productSettingsReport;
+        } catch {
+          // Fall back to explicit settings review after setup finishes.
+        }
+      } else if (productReviewed && ['legacy-only', 'conflict'].includes(beforeSetupReport?.status)) {
+        savedReview = { before: beforeSetupReport, after: null };
+      }
+      $('project').value = result.channel.unity_project_path;
+      cliTouched = false; await reload();
+      if (active()?.unity_project_path !== result.channel.unity_project_path || onboarding?.project?.bridgeCurrent !== true ||
+          onboarding.project.bridgeInstalled !== true || !reviewed.every(id => onboarding.clients.some(c => c.id === id && checkedClient(c) && c.configured))) {
+        requireReload('Hub could not verify the project, bridge and selected AI settings after setup. Check connection again before making another change.');
+      }
+      const next = { ...config, connection_guide_version: 1 }; await saveConfig(next);
+      setupSucceeded = true;
+      $('setup-result').textContent = 'Settings saved. Open Unity and resolve Console errors. Fully quit and reopen changed AI clients, then check again. Earlier completed steps may remain if a later check fails.';
+    }, 'Setting up MCP');
+    if (!setupAttempted || setupRefused || disposed || page.needsRestart()) return;
+    const focusProductReview = succeeded => {
+      const action = $('product-review').textContent || 'Back up and continue';
+      if (succeeded) {
+        const note = `Setup finished, and one step is left: choose "${action}" to keep a backup of your updated settings and unlock this page.`;
+        $('product-status').textContent = note;
+        $('setup-result').textContent = `${$('setup-result').textContent} ${note}`.trim();
+      } else {
+        const note = `Setup did not finish, and one step is left: choose "${action}" to review your saved settings before continuing.`;
+        $('product-status').textContent = note;
+        $('setup-result').textContent = note;
+      }
+      $('product-panel').scrollIntoView?.({ block: 'nearest' });
+      $('product-review').focus();
+    };
+    if (setupSucceeded) {
+      if (reviewBlockedAfterRun) focusProductReview(true);
+      return;
     }
-    if (typeof result?.channel?.unity_project_path !== 'string' || !result.channel.unity_project_path.trim()) requireReload('Setup returned no confirmed project path.');
-    $('project').value = result.channel.unity_project_path;
-    cliTouched = false; await reload();
-    if (active()?.unity_project_path !== result.channel.unity_project_path || onboarding?.project?.bridgeCurrent !== true ||
-        onboarding.project.bridgeInstalled !== true || !reviewed.every(id => onboarding.clients.some(c => c.id === id && checkedClient(c) && c.configured))) {
-      requireReload('Hub could not verify the project, bridge and selected AI settings after setup. Check connection again before making another change.');
-    }
-    const next = { ...config, connection_guide_version: 1 }; await saveConfig(next);
-    $('setup-result').textContent = 'Settings saved. Open Unity and resolve Console errors. Fully quit and reopen changed AI clients, then check again. Earlier completed steps may remain if a later check fails.';
-  }, 'Setting up MCP'));
+    try {
+      const current = await page.call('product_settings_status');
+      if (!disposed && renderProductSettings(current)) {
+        $('status').textContent = 'Review saved settings';
+        focusProductReview(false);
+      }
+    } catch { /* Keep the original setup failure visible. */ }
+  });
   page.on($('bridges'), 'click', () => run(async () => {
     const value = await page.call('update_configured_unity_extensions');
     lines($('setup-result'), [`Bridges updated: ${value.updated}. Failed: ${value.failed.length}.`, ...value.failed]);
@@ -1012,9 +1169,11 @@ export function mount(root, api) {
       }
     },
     help: [
+      ...(local ? [['How do I change the server?', 'Select a bundled .mjs build and approve its fingerprint. Use Apply for each app you want to reconnect. Existing connections keep their previous copy until you approve a change.']] : [
       ['Coming from the old MCP app?', 'Use Home to update Creator Hub. Keep the old app installed while Hub reviews your setup. If you see Move to Hub, you can bring over recognised connections or choose Not now. If migration stops and Keep my current setup is offered, it keeps your settings without repeating the move.'],
       ['Will my project use the MCP included with Hub?', 'Enable managed routing switches the shared Hub router, not your project files. If your project starts that router, fully quit and reopen the AI app to use the new runtime. If it starts an old server directly, enabling routing does not change that connection.'],
       ['Which review backs up my settings?', 'Use Review saved MCP settings for backups, or Back up and continue when prompted. Review selected connections is for changing AI app connections, not for backing up your Hub settings.'],
+      ]),
       ['Claude Code works but Hub shows no user-level setup', 'Hub checks settings for your user account. Claude Code can also connect through a project file called .mcp.json. If it already reaches the right project, leave that file alone.'],
       ['Which tool is this?', 'MCP connects compatible AI clients to Unity. It is not an AI model. Project Setup creates and validates projects; Hub brings both tools together.'],
       ['My AI cannot see MCP', 'Choose your project and pick the AI app under Connection status. Hub checks the project and its bridge, and can help you connect without setting everything up again. Fully quit and reopen a changed client. Use the read-only check in the AI app before trying another repair.'],

@@ -40,6 +40,12 @@ pub fn target(app: &AppHandle, server: &str) -> Result<(String, String), String>
             String::new(),
         ));
     }
+    #[cfg(feature = "linux-local-source")]
+    if crate::integration_context::active() {
+        if let Some(target) = crate::local_source::target() {
+            return Ok(target);
+        }
+    }
     require_direct_target()?;
     Ok((
         crate::resolve_node_command(app)?

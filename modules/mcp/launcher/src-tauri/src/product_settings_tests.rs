@@ -441,7 +441,7 @@ fn too_many_unfinished_settings_changes_still_stop_review() {
     // Prepare refuses overlapping saves. Assemble independent journals to
     // simulate retained evidence arriving together, not a series of live edits.
     let staging = fixture.root.path().join("staging");
-    fs::create_dir_all(&fixture.paths.journal).unwrap();
+    storage::private_directory(&fixture.paths.journal).unwrap();
     for index in 0..33 {
         let tx = recovery::Transaction::prepare(
             &staging,
@@ -470,7 +470,7 @@ fn full_settings_history_rejects_a_new_write_before_losing_review_access() {
     let mut before = after();
     fs::write(path, &before).unwrap();
     let staging = fixture.root.path().join("staging");
-    fs::create_dir_all(&fixture.paths.journal).unwrap();
+    storage::private_directory(&fixture.paths.journal).unwrap();
     for index in 0..128 {
         let mut next: serde_json::Value = serde_json::from_slice(&before).unwrap();
         next["futureCurrent"] = index.into();
@@ -2092,7 +2092,7 @@ fn one_click_operation_uses_fresh_server_settings_not_unsaved_form_and_keeps_for
     unsaved_form.mcp_server_path = server.to_string_lossy().into_owned();
     actual.mcp_server_path = server.to_string_lossy().into_owned();
     actual.auto_start = true;
-    commit_operation(actual, operation).unwrap();
+    commit_operation(actual, operation, None).unwrap();
     let saved: serde_json::Value =
         serde_json::from_slice(&fs::read(&fixture.paths.current).unwrap()).unwrap();
     assert_eq!(saved["futureSetting"]["serverEdit"], "keep");
@@ -2126,7 +2126,7 @@ fn one_click_operation_commit_refuses_changes_after_its_own_load_before_any_late
     fs::write(&fixture.paths.legacy, &external).unwrap();
     let mut later_step_ran = false;
     let result = (|| {
-        commit_operation(config, operation)?;
+        commit_operation(config, operation, None)?;
         later_step_ran = true;
         Ok::<_, String>(())
     })();
@@ -2146,7 +2146,7 @@ fn operation_first_save_keeps_legacy_unknown_fields_and_exact_before_image() {
     let server = fixture.root.path().join("server.mjs");
     fs::write(&server, "// fixture only").unwrap();
     config.mcp_server_path = server.to_string_lossy().into_owned();
-    commit_operation(config, operation).unwrap();
+    commit_operation(config, operation, None).unwrap();
     assert_eq!(fs::read(&fixture.paths.legacy).unwrap(), legacy);
     assert_eq!(
         fs::read(backup_path(&fixture.paths.legacy, &legacy)).unwrap(),
@@ -2532,4 +2532,86 @@ fn linked_settings_are_never_read_or_backed_up() {
     assert!(inspect(fixture.root.path()).is_err());
     assert!(!fixture.paths.journal.exists());
     assert_eq!(fs::read(external).unwrap(), legacy);
+}
+
+#[test]
+fn save_operation_carries_valid_review_and_refuses_stale_changed_legacy_or_missing_receipt() {
+    let setup = || {
+        let fixture = Fixture::new();
+        let server = fixture.root.path().join("creator-works-mcp.mjs");
+        fs::write(&server, b"// fixture server").unwrap();
+        let mut initial = crate::default_launcher_config(server.clone());
+        initial.auto_start = false;
+        fs::write(
+            &fixture.paths.current,
+            serde_json::to_vec_pretty(&initial).unwrap(),
+        )
+        .unwrap();
+        let legacy = br#"{"channels":[],"auto_start":true,"tool_groups":"read","legacy":"keep"}"#;
+        fs::write(&fixture.paths.legacy, legacy).unwrap();
+        let reviewed = review_with_refresh(
+            &fixture.paths,
+            |_| panic!("no recovery expected"),
+            |_| true,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(reviewed.approved);
+        assert_eq!(reviewed.report.status, Status::Conflict);
+        assert_eq!(reviewed.report.backups.len(), 2);
+        (fixture, server, reviewed.report.backups)
+    };
+
+    // 1. Valid receipt carries across an operation that changes current config, and across a no-op save.
+    let (fixture, server, approved) = setup();
+    let (mut config, op) = load_operation_at(fixture.paths.clone(), || Ok(server.clone())).unwrap();
+    config.auto_start = true;
+    let carried = commit_operation(config.clone(), op, Some(&approved))
+        .unwrap()
+        .expect("valid receipt must carry across save_operation");
+    assert_eq!(carried.status, Status::Conflict);
+    assert_eq!(carried.backups.len(), 2);
+    assert_ne!(carried.backups[0], approved[0]);
+    assert_eq!(carried.backups[1], approved[1]);
+    assert_eq!(
+        fs::read(&carried.backups[0]).unwrap(),
+        fs::read(&fixture.paths.current).unwrap()
+    );
+    // No-op save keeps the existing review valid too.
+    let (same_config, noop) =
+        load_operation_at(fixture.paths.clone(), || Ok(server.clone())).unwrap();
+    let carried_noop = commit_operation(same_config, noop, Some(&carried.backups))
+        .unwrap()
+        .expect("no-op save_operation must keep existing review valid");
+    assert_eq!(carried_noop.backups, carried.backups);
+
+    // 2. Stale receipt saves the config but returns None so review remains required.
+    let (fixture, server, approved) = setup();
+    let (mut config, op) = load_operation_at(fixture.paths.clone(), || Ok(server.clone())).unwrap();
+    config.auto_start = true;
+    let stale = vec![
+        fixture.root.path().join("stale.bak"),
+        approved[1].clone(),
+    ];
+    let outcome = commit_operation(config, op, Some(&stale)).unwrap();
+    assert!(outcome.is_none());
+
+    // 3. Changed legacy file refuses to carry the review even with the previously approved receipt.
+    let (fixture, server, approved) = setup();
+    let (mut config, op) = load_operation_at(fixture.paths.clone(), || Ok(server.clone())).unwrap();
+    config.auto_start = true;
+    fs::write(
+        &fixture.paths.legacy,
+        br#"{"channels":[],"auto_start":false,"tool_groups":"all","legacy":"changed"}"#,
+    )
+    .unwrap();
+    let outcome = commit_operation(config, op, Some(&approved)).unwrap();
+    assert!(outcome.is_none());
+
+    // 4. No receipt saves the config but never invents an approval.
+    let (fixture, server, _) = setup();
+    let (mut config, op) = load_operation_at(fixture.paths.clone(), || Ok(server)).unwrap();
+    config.auto_start = true;
+    let outcome = commit_operation(config, op, None).unwrap();
+    assert!(outcome.is_none());
 }

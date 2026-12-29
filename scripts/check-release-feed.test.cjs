@@ -45,7 +45,7 @@ test('self-update installation harness refuses non-disposable machines before do
   assert.match(result.stderr, /restricted to a disposable GitHub-hosted Windows runner/);
 });
 
-test('self-update acceptance accepts explicit target hashes and derives the target version from the checked-out release', () => {
+test('self-update acceptance accepts explicit target hashes and binds the target version to the public release', () => {
   const source = require('node:fs').readFileSync(require.resolve('./native-self-update-smoke.cjs'), 'utf8');
   assert.match(source, /CREATOR_SELF_UPDATE_TARGET_VERSION/);
   assert.match(source, /CREATOR_SELF_UPDATE_INSTALLER_SHA256/);
@@ -53,12 +53,17 @@ test('self-update acceptance accepts explicit target hashes and derives the targ
   assert.match(source, /usage-terms-checkbox/);
   assert.doesNotMatch(source, /0\.1\.10-rc\.1|TO_BE_PINNED/);
   const workflow = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', '.github', 'workflows', 'self-update-acceptance.yml'), 'utf8');
-  assert.match(workflow, /gh release download/);
-  assert.match(workflow, /Published installer differs from its checksum/);
-  assert.match(workflow, /inputs\.target_version/);
+  const input = require('./public020-input.cjs');
+  const config = input.configFor();
+  const job = require('playwright-core/lib/utilsBundle').yaml.parse(workflow).jobs.acceptance;
+  assert.equal(job.env.CREATOR_SELF_UPDATE_TARGET_VERSION, config.targetVersion);
+  assert.equal(job.env.CREATOR_SELF_UPDATE_INSTALLER_SHA256, config.pins.installer);
+  assert.equal(job.env.CREATOR_SELF_UPDATE_EXECUTABLE_SHA256, config.pins.executable);
+  const prepare = input.prepare.toString();
+  assert.match(prepare, /await publicBytes\(url\(name === BASELINE_ASSET \? '0\.1\.28' : '0\.2\.0', name\), pin\.size\);\s*assert\.equal\(bytes\.length, pin\.size\); assert\.equal\(hash\(bytes\), pin\.sha256\);\s*fs\.writeFileSync/);
 });
 
-test('self-update workflow builds and admits the exact baseline required by its native harness', () => {
+test('self-update workflow downloads and admits the exact baseline required by its native harness', () => {
   const source = require('node:fs').readFileSync(require.resolve('./native-self-update-smoke.cjs'), 'utf8');
   assert.match(source, /require\('\.\/self-update-baselines\.cjs'\)/);
   assert.match(source, /const from = selectBaseline\(to\.version\)/);
@@ -67,15 +72,14 @@ test('self-update workflow builds and admits the exact baseline required by its 
   const feedGate = acceptance.indexOf('assertPreviousStable(report.feed.previousStable, from)');
   assert.ok(feedGate >= 0 && acceptance.indexOf('const setup = spawn(installer') > feedGate);
   const workflow = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', '.github', 'workflows', 'self-update-acceptance.yml'), 'utf8');
-  assert.match(workflow, /\$selected = node scripts\/self-update-baselines\.cjs/);
-  assert.match(workflow, /if \(\$LASTEXITCODE -ne 0\) \{ throw 'Public self-update baseline selection failed\.'/);
-  assert.match(workflow, /"version=\$\(\$baseline\.version\)" >> \$env:GITHUB_OUTPUT/);
-  assert.equal((workflow.match(/SELECTED_FROM_VERSION: \$\{\{ steps\.baseline\.outputs\.version \}\}/g) || []).length, 2);
-  assert.match(workflow, /Build-HostedUpdateFixture\.ps1 -FromVersion \$env:SELECTED_FROM_VERSION/);
-  assert.match(workflow, /\$fixture\.fromVersion -ne \$env:SELECTED_FROM_VERSION/);
-  assert.ok(workflow.indexOf('id: target') < workflow.indexOf('id: baseline'));
-  assert.ok(workflow.indexOf('id: baseline') < workflow.indexOf('Build-HostedUpdateFixture.ps1'));
-  assert.doesNotMatch(workflow, /FromVersion 0\.1\.11|\$fixture\.fromVersion -ne '0\.1\.11'/);
+  const input = require('./public020-input.cjs');
+  const baseline = input.binding.baseline;
+  assert.deepEqual(input.configFor().baseline, {
+    version: '0.1.28', installer: baseline.installer.sha256, exe: baseline.executable.sha256,
+  });
+  assert.match(input.checkRelease.toString(), /assert\.equal\(summary\.previousStable, '0\.1\.28'\)/);
+  assert.match(input.prepare.toString(), /checkRelease\(feed\)[\s\S]*?\[BASELINE_ASSET\]: \{ size: binding\.baseline\.installer\.bytes, sha256: binding\.baseline\.installer\.sha256 \}/);
+  assert.match(workflow, /node scripts\/public020-input\.cjs prepare\s+if \(\$LASTEXITCODE -ne 0\) \{ throw 'Public input refused' \}[\s\S]*?CREATOR_PUBLIC_UPDATE_CONFIG=[^\n]*public020-input\/config\.json[\s\S]*?run: node scripts\/public020-native\.cjs/);
 });
 test('draft gate accounts for full asset metadata and release notes before publication', () => {
   const current = bytes([{ ...release(), tag_name: 'v0.1.2', body: 'x'.repeat(240000) }]);

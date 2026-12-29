@@ -7,7 +7,13 @@ const { spawnSync } = require('node:child_process');
 const outgoing = require('./windows-outgoing-017.cjs');
 const bytes = value => Buffer.from(JSON.stringify(value));
 const { hash } = outgoing;
-const workflow = fs.readFileSync(path.join(__dirname, '..', outgoing.WORKFLOW), 'utf8');
+assert.equal(outgoing.WORKFLOW, '.github/workflows/windows-outgoing-017.yml');
+const { workflow, options: workflowOptions } = require('./historical-workflow.cjs')(outgoing.WORKFLOW);
+// The disposable runner sources accompanied this lane (4a95cc2). Require
+// both files whenever the workflow or even a partial runner checkout exists.
+const runnerOptions = workflow === undefined &&
+  !fs.lstatSync(path.join(__dirname, '../artifacts/menu-merge-20261027/outgoing'), { throwIfNoEntry: false })
+  ? { skip: 'Historical outgoing workflow and its runner directory are absent' } : {};
 function fixture() {
   // Synthetic buffers only; no installer, signing, trust or live runner execution.
   const files = Object.fromEntries(Object.keys(outgoing.LIMITS).filter(name => name !== outgoing.TEMPLATE)
@@ -100,9 +106,6 @@ test('all five payloads and exact template are checked before only the directory
   assert.deepEqual(admitted.config, { ...f.template.config, directory: runnerDirectory });
   assert.equal(admitted.configSha256, hash(bytes(admitted.config)));
   assert.notEqual(admitted.configSha256, f.review.configCanonicalSha256);
-  const target = require('../artifacts/menu-merge-20261027/outgoing/target.cjs');
-  target.reviewConfig(admitted.config, admitted.configSha256);
-  assert.throws(() => target.reviewConfig(admitted.config, f.review.configCanonicalSha256));
   for (const name of Object.keys(outgoing.LIMITS)) {
     const bad = fixture(); bad.files[name] = Buffer.from(bad.files[name]); bad.files[name][0] ^= 1;
     assert.throws(() => outgoing.admit(bad.review, bad.files, runnerDirectory));
@@ -110,6 +113,12 @@ test('all five payloads and exact template are checked before only the directory
   }
   assert.throws(() => outgoing.admit(f.review, { ...f.files, 'unreviewed.exe': Buffer.from('x') }, runnerDirectory));
   assert.throws(() => outgoing.admit(f.review, f.files, 'relative-directory'));
+});
+test('outgoing target requires the materialized config digest', runnerOptions, () => {
+  const f = fixture(); const admitted = outgoing.admit(f.review, f.files, runnerDirectory);
+  const target = require('../artifacts/menu-merge-20261027/outgoing/target.cjs');
+  target.reviewConfig(admitted.config, admitted.configSha256);
+  assert.throws(() => target.reviewConfig(admitted.config, f.review.configCanonicalSha256));
 });
 test('reviewed template still refuses private paths, wrong receipt, payload substitutions and config drift', () => {
   for (const mutate of [f => f.template.receiptSha256 = 'a'.repeat(64),
@@ -159,7 +168,7 @@ test('each restore case independently needs native signed restart and complete T
     assert.throws(() => outgoing.checkReceipt({ ...f.report, afterPeVersion: [0, 1, 16, 0] }, f.lifecycle, f.config, caseName));
   }
 });
-test('workflow execution is manual branch-only, read-only and creates three independent Windows matrix jobs', () => {
+test('workflow execution is manual branch-only, read-only and creates three independent Windows matrix jobs', workflowOptions, () => {
   assert.match(workflow, /^  workflow_dispatch:/m);
   assert.doesNotMatch(workflow, /\b(?:pull_request|schedule|workflow_run|workflow_call):/);
   assert.match(workflow, /github\.ref == 'refs\/heads\/validation\/windows-menu-merge-20261027'/);
@@ -174,7 +183,7 @@ test('workflow execution is manual branch-only, read-only and creates three inde
   assert.match(workflow, /persist-credentials: false/);
   assert.match(workflow, /windows-outgoing-017-\$\{\{ matrix\.case \}\}-evidence-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}/);
 });
-test('registration push is validation-branch-only and every job skips unless explicitly dispatched on that branch', () => {
+test('registration push is validation-branch-only and every job skips unless explicitly dispatched on that branch', workflowOptions, () => {
   assert.match(workflow, /on:\r?\n  push:\r?\n    branches: \[validation\/windows-menu-merge-20261027\]\r?\n  workflow_dispatch:/);
   const events = workflow.match(/^on:\r?\n([\s\S]*?)^permissions:/m)[1];
   assert.deepEqual([...events.matchAll(/^  ([a-z_]+):/gm)].map(match => match[1]), ['push', 'workflow_dispatch']);
@@ -187,7 +196,7 @@ test('registration push is validation-branch-only and every job skips unless exp
   assert.throws(() => outgoing.assertHost({ ...f.env, GITHUB_EVENT_NAME: 'push' }, 'win32'));
   assert.throws(() => outgoing.assertHost({ ...f.env, GITHUB_REF: 'refs/heads/main' }, 'win32'));
 });
-test('artifact binding and every payload/config pin precede the unchanged contract and native trust lifecycle', () => {
+test('artifact binding and every payload/config pin precede the unchanged contract and native trust lifecycle', workflowOptions, () => {
   const ordered = ['.cjs review', 'gh api --method GET', '.cjs bind', 'actions/download-artifact@v4',
     '.cjs prepare', '- run: npm ci', 'node --test', '.cjs contract', 'native-self-update-lab.ps1 -Outgoing017', '.cjs receipt', 'actions/upload-artifact@v4'];
   let previous = -1;
@@ -195,6 +204,8 @@ test('artifact binding and every payload/config pin precede the unchanged contra
   assert.match(workflow, /CREATOR_OUTGOING_CONFIG_SHA256=\$\(\$admission\.configSha256\)/);
   assert.match(workflow, /artifact-ids: \$\{\{ inputs\.artifact_id \}\}/);
   assert.match(workflow, /run-id: \$\{\{ inputs\.artifact_run \}\}/);
+});
+test('outgoing admission binds the contract without starting native trust', () => {
   const source = fs.readFileSync(path.join(__dirname, 'windows-outgoing-017.cjs'), 'utf8');
   assert.match(source, /target\.loadContract\(admitted\.config, env\)/);
   assert.match(source, /assert\.equal\(env\.CREATOR_OUTGOING_CONFIG_SHA256, admitted\.configSha256\)/);
@@ -207,18 +218,23 @@ test('checkout must include the existing outgoing factory, lifecycle mode and ex
   assert.match(lifecycle, /\[switch\]\$Outgoing017/);
   for (const name of ['target.cjs', 'driver.cjs']) {
     assert.ok(lifecycle.includes(`../artifacts/menu-merge-20261027/outgoing/${name}`));
-    assert.ok(fs.statSync(path.join(__dirname, '../artifacts/menu-merge-20261027/outgoing', name)).isFile());
   }
+});
+test('outgoing runner checkout includes both guarded entry points', runnerOptions, () => {
+  for (const name of ['target.cjs', 'driver.cjs'])
+    assert.ok(fs.statSync(path.join(__dirname, '../artifacts/menu-merge-20261027/outgoing', name)).isFile());
   const driver = require('../artifacts/menu-merge-20261027/outgoing/driver.cjs');
   assert.equal(typeof driver.assertTicket, 'function'); assert.equal(typeof driver.main, 'function');
 });
-test('outgoing caller and receipt/upload paths use the unchanged native-suite policy contract', () => {
+test('outgoing caller and receipt/upload paths use the unchanged native-suite policy contract', runnerOptions, () => {
   const source = fs.readFileSync(path.join(__dirname, '../artifacts/menu-merge-20261027/outgoing/driver.cjs'), 'utf8');
   const policy = fs.readFileSync(path.join(__dirname, 'native-webview-policy.ps1'), 'utf8');
   assert.ok(source.includes("const out = path.join(ROOT, 'artifacts', `native-suite-${Date.now()}`); fs.mkdirSync(out);"));
   assert.ok(policy.includes("-notmatch '^native-suite-[0-9]+$'"));
   assert.match(source, /path\.join\(out, 'webview-policy\.json'\)/);
   assert.match(source, /path\.join\(out, 'outgoing-report\.json'\)/);
+});
+test('outgoing workflow uploads only native-suite receipts', workflowOptions, () => {
   assert.ok(workflow.includes("Get-ChildItem -LiteralPath artifacts -Directory -Filter 'native-suite-*'"));
   assert.match(workflow, /\$reports\.Count -ne 1/);
   assert.match(workflow, /artifacts\/native-suite-\*\/\*\.json/);
@@ -226,7 +242,7 @@ test('outgoing caller and receipt/upload paths use the unchanged native-suite po
   assert.doesNotMatch(workflow, /outgoing\/native-\*/);
 });
 
-test('initial16 explicitly accepts terms and visibly defers the guide; restart17 never dismisses either', async () => {
+test('initial16 explicitly accepts terms and visibly defers the guide; restart17 never dismisses either', runnerOptions, async () => {
   const driver = require('../artifacts/menu-merge-20261027/outgoing/driver.cjs');
   function mockPage(visible = {}, missingGuide = false) {
     const events = [];
@@ -265,7 +281,7 @@ test('initial16 explicitly accepts terms and visibly defers the guide; restart17
   assert.doesNotMatch(driver.completeStartup.toString(), /setItem|\.evaluate\(|force:|\.close\(/);
 });
 
-test('preferences use Home and the actual update-settings summary, with visible UI changes for both restore values', async t => {
+test('preferences use Home and the actual update-settings summary, with visible UI changes for both restore values', runnerOptions, async t => {
   const driver = require('../artifacts/menu-merge-20261027/outgoing/driver.cjs');
   const direct = require('./native-self-update-direct.cjs');
   let events, open;
@@ -293,7 +309,7 @@ test('preferences use Home and the actual update-settings summary, with visible 
   assert.doesNotMatch(driver.setUpdatePreferences.toString(), /suite-trigger|suite-menu|\.evaluate\(|force:/);
 });
 
-test('disk preference fixtures use the actual Rust serialization keys, rejecting missing, renamed or wrong values', () => {
+test('disk preference fixtures use the actual Rust serialization keys, rejecting missing, renamed or wrong values', runnerOptions, () => {
   const driver = require('../artifacts/menu-merge-20261027/outgoing/driver.cjs');
   const rust = fs.readFileSync(path.join(__dirname, '../src-tauri/src/preferences.rs'), 'utf8');
   const flags = rust.match(/serde_json::to_value\(Flags::default\(\)\)\.unwrap\(\),\s*serde_json::json!\((\{[^\r\n]+\})\)/);
@@ -326,7 +342,7 @@ test('disk preference fixtures use the actual Rust serialization keys, rejecting
   assert.match(source, /protectedFiles\.push\(\{ file: prefPath, sha256: hashFile\(prefPath\) \}\)/);
 });
 
-test('the visible MCP guide uses only the no-write guide-start action after restoration proof', async () => {
+test('the visible MCP guide uses only the no-write guide-start action after restoration proof', runnerOptions, async () => {
   const driver = require('../artifacts/menu-merge-20261027/outgoing/driver.cjs');
   const guide = '#feature-mcp [data-field="guide-dialog"]';
   const start = '#feature-mcp [data-field="guide-start"]';
@@ -354,7 +370,7 @@ test('the visible MCP guide uses only the no-write guide-start action after rest
   assert.ok(source.includes("if (feature === 'mcp') await continueMcpGuide(page)"));
 });
 
-test('cold and cached updates both cancel and prove preservation before native approval', async () => {
+test('cold and cached updates both cancel and prove preservation before native approval', runnerOptions, async () => {
   const source = fs.readFileSync(path.join(__dirname, '../artifacts/menu-merge-20261027/outgoing/driver.cjs'), 'utf8');
   const start = source.indexOf('    const status = await page.evaluate');
   const end = source.indexOf('    await retry(() => assert.equal(child.exitCode, 0)', start);
@@ -401,7 +417,7 @@ test('cold and cached updates both cancel and prove preservation before native a
   }
 });
 
-test('all inline PowerShell blocks parse without executing their contents', () => {
+test('all inline PowerShell blocks parse without executing their contents', workflowOptions, () => {
   const blocks = [...workflow.matchAll(/        run: \|\r?\n((?:          [^\r\n]*\r?\n)+)/g)]
     .map(match => match[1].split(/\r?\n/).map(line => line.slice(10)).join('\n'));
   assert.equal(blocks.length, 5);

@@ -26,6 +26,10 @@ mod hub;
 mod integration_context;
 mod jsonc;
 mod lifecycle;
+#[cfg(all(feature = "linux-local-source", not(all(target_os = "linux", target_arch = "x86_64"))))]
+compile_error!("Local MCP trust is only available for Linux x86_64 source builds.");
+#[cfg(feature = "linux-local-source")]
+pub mod local_source;
 mod managed_client;
 mod managed_settings_path;
 mod connection_update;
@@ -101,6 +105,8 @@ struct DiscoveredProject {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ClientStatus {
+    #[cfg(feature = "linux-local-source")]
+    local_connection: &'static str,
     id: String,
     name: String,
     detected: bool,
@@ -177,7 +183,7 @@ struct OnboardingStatus {
     managed_routing: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SetupResult {
     channel: ProjectChannel,
@@ -188,6 +194,8 @@ struct SetupResult {
     antigravity_configured: bool,
     opencode_configured: bool,
     runtime_command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    product_settings_report: Option<hosted_commands::product_settings::Report>,
 }
 
 fn default_allow_all_tests() -> bool {
@@ -430,6 +438,10 @@ fn resolve_mcp_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 }
 
 fn default_mcp_server_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    #[cfg(feature = "linux-local-source")]
+    if let Some((_, server)) = local_source::target() {
+        return Ok(server.into());
+    }
     let root = resolve_mcp_root(app)?;
     find_mcp_server_path(&root).ok_or_else(|| {
         format!(
@@ -1236,6 +1248,7 @@ fn update_claude_desktop_mcp_config(
     if !path.parent().is_some_and(Path::is_dir) {
         return Err("Install and open Claude Desktop once, then retry. Claude Code and the Claude website are different clients.".into());
     }
+    claude_desktop::require_not_running(&path)?;
     let (before, config) = claude_desktop::read(&path)?;
     let config = merge_desktop_entry(
         config,
@@ -1251,6 +1264,7 @@ fn update_claude_desktop_mcp_config(
 #[tauri::command]
 fn remove_claude_desktop_mcp_config() -> Result<(), String> {
     let path = claude_desktop::path()?;
+    claude_desktop::require_not_running(&path)?;
     let (before, mut config) = claude_desktop::read(&path)?;
     if let Some(entry) = config["mcpServers"].get(MCP_CLIENT_ID) {
         if !claude_desktop::owned(entry) {
@@ -2043,6 +2057,8 @@ fn client_statuses() -> Vec<ClientStatus> {
                   parse: fn(&str) -> Result<bool, ()>| {
         let checked = from_file(&path, parse);
         ClientStatus {
+            #[cfg(feature = "linux-local-source")]
+            local_connection: local_source::clients::status(id),
             id: id.into(), name: name.into(), detected, configured: checked == Ok(true),
             config_path: path.to_string_lossy().into_owned(), supported: true,
             issue: checked.err().map(|_| "Hub could not read this app's MCP settings. Check them in the app before making changes.".into()),
@@ -2084,7 +2100,10 @@ fn client_statuses() -> Vec<ClientStatus> {
 }
 
 fn desktop_status() -> ClientStatus {
-    let path = claude_desktop::path();
+    desktop_status_at(claude_desktop::path())
+}
+
+fn desktop_status_at(path: Result<PathBuf, String>) -> ClientStatus {
     let supported = path.is_ok();
     let detected = path
         .as_ref()
@@ -2098,6 +2117,12 @@ fn desktop_status() -> ClientStatus {
         .is_ok_and(|(_, config)| claude_desktop::owned(&config["mcpServers"][MCP_CLIENT_ID]));
     let issue = snapshot.err();
     ClientStatus {
+        #[cfg(feature = "linux-local-source")]
+        local_connection: path
+            .as_ref()
+            .ok()
+            .map(|p| local_source::clients::status_at("Claude Desktop", p.clone(), client_migration::Format::Json))
+            .unwrap_or("unknown"),
         id: "claudeDesktop".into(),
         name: "Claude Desktop".into(),
         detected,
@@ -2436,6 +2461,16 @@ fn get_onboarding_status(
     }
 }
 
+const DESKTOP_OPENED_DURING_SETUP: &str = "Claude Desktop was opened during setup. Its settings were not changed, but earlier steps were completed. Quit it fully, then run setup again.";
+
+fn map_desktop_open_during_setup(error: String) -> String {
+    if error == claude_desktop::RUNNING || error == claude_desktop::UNCERTAIN_RUNNING {
+        DESKTOP_OPENED_DURING_SETUP.into()
+    } else {
+        error
+    }
+}
+
 #[tauri::command]
 // Keep the existing named frontend command arguments unchanged.
 #[allow(clippy::too_many_arguments)]
@@ -2451,6 +2486,7 @@ fn one_click_setup(
     configure_claude_desktop: Option<bool>,
     configure_unity_cli: Option<bool>,
     unity_cli_consent: Option<String>,
+    reviewed_backups: Option<Vec<PathBuf>>,
 ) -> Result<SetupResult, String> {
     let candidate = channel_for_project(Path::new(&unity_project_path))?;
     let selection = normalize_tool_groups(&tool_groups)?;
@@ -2525,6 +2561,7 @@ fn one_click_setup(
         if !path.parent().is_some_and(Path::is_dir) {
             return Err("Install and open Claude Desktop once, then check again.".into());
         }
+        claude_desktop::require_not_running(&path)?;
         let (_, existing) = claude_desktop::read(&path)?;
         let built = merge_desktop_entry(
             existing,
@@ -2579,7 +2616,11 @@ fn one_click_setup(
         }
     }
     let allow_all_tests = config.allow_all_tests;
-    hosted_commands::product_settings::save_operation(config, settings_operation)?;
+    let product_settings_report = hosted_commands::product_settings::save_operation(
+        config,
+        settings_operation,
+        reviewed_backups.as_deref(),
+    )?;
 
     install_unity_extension(app.clone(), channel.unity_project_path.clone())?;
     set_unity_custom_scripts(channel.unity_project_path.clone(), enable_custom_scripts)?;
@@ -2615,7 +2656,8 @@ fn one_click_setup(
             channel.clone(),
             physical_server.clone(),
             tool_groups.clone(),
-        )?;
+        )
+        .map_err(map_desktop_open_during_setup)?;
     }
     if configure_opencode {
         update_opencode_mcp_config(app, channel.clone(), physical_server, tool_groups)?;
@@ -2630,6 +2672,7 @@ fn one_click_setup(
         antigravity_configured: configure_antigravity,
         opencode_configured: configure_opencode,
         runtime_command,
+        product_settings_report,
     })
 }
 
@@ -2651,6 +2694,9 @@ fn review_existing_client_connection(
         );
     }
     let (name, path, format) = client_target(&client)?;
+    if client == "claudeDesktop" {
+        claude_desktop::require_not_running(&path)?;
+    }
     let (node, bundled) = resolve_node_command(&app)?;
     if !bundled {
         return Err("A verified private runtime is required. No client was changed.".into());
@@ -2690,6 +2736,9 @@ fn review_existing_client_connection(
     };
     if !approved {
         return Ok(serde_json::json!({"client":client,"status":"cancelled"}));
+    }
+    if client == "claudeDesktop" {
+        claude_desktop::require_not_running(&path)?;
     }
     if let Some(review) = settings_review { review.publish()?; }
     let backup = plan.apply(|_| true).map_err(|error| format!("{name}: {error}"))?;
@@ -2739,6 +2788,9 @@ fn review_existing_client_connections(
     let mut plans = Vec::new();
     for client in &clients {
         let (name, path, format) = client_target(client)?;
+        if client == "claudeDesktop" {
+            claude_desktop::require_not_running(&path)?;
+        }
         client_recovery_ui::require_no_pending_adjacent(&path)?;
         if let Some(plan) =
             client_migration::Plan::review_router_with_config(name, &path, format, &managed.0.command, &settings_path)?
@@ -2769,6 +2821,9 @@ fn review_existing_client_connections(
     };
     if !approved {
         return Ok(serde_json::json!({"status":"cancelled", "count":0}));
+    }
+    if clients.iter().any(|client| client == "claudeDesktop") {
+        claude_desktop::require_not_running(&claude_desktop::path()?)?;
     }
     settings_review.publish()?;
     let report = client_migration::Plan::apply_reviewed(&plans, &client_recovery_ui::prepare_central_root()?, |_| true)?;
@@ -2807,14 +2862,14 @@ fn apply_convergence_clients(
         "antigravity",
         "opencode",
     ] {
-        if id == "claudeDesktop" && cfg!(target_os = "linux") {
-            continue;
-        }
         let (name, path, format) = client_target(id)?;
         client_recovery_ui::require_no_pending_adjacent(&path)?;
         if let Some(plan) =
             client_migration::Plan::review_router_with_config(name, &path, format, &managed.0.command, &settings_path)?
         {
+            if id == "claudeDesktop" {
+                claude_desktop::require_not_running(&path)?;
+            }
             let verified_router = plan.old_server.is_empty()
                 && creator_hub_mcp_router::Store::verify_retained_router_command(Path::new(&plan.old_node)).is_ok();
             if !verified_router && !hosted_commands::product_settings::verified_previous_connection(
@@ -2844,6 +2899,9 @@ fn apply_convergence_clients(
         return Err("Unverified connection review was cancelled. Client settings and old apps were kept.".into());
     }
     // The original snapshots include missing/no-op clients, not just changed entries.
+    if plans.iter().any(|plan| plan.client == "Claude Desktop") {
+        claude_desktop::require_not_running(&claude_desktop::path()?)?;
+    }
     service::recheck_convergence_owner(app)?;
     consent.recheck_clients()?;
     apply_convergence_client_plans(&plans, &client_recovery_ui::prepare_central_root()?, || {
@@ -4424,5 +4482,70 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn desktop_status_reports_not_detected_without_folder_and_reads_while_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude_dir = dir.path().join("Claude");
+        let config_path = claude_dir.join("claude_desktop_config.json");
+
+        // Without Claude folder: supported, not detected, not configured, no issue.
+        let absent = desktop_status_at(Ok(config_path.clone()));
+        assert!(absent.supported);
+        assert!(!absent.detected);
+        assert!(!absent.configured);
+        assert!(absent.issue.is_none());
+        #[cfg(feature = "linux-local-source")]
+        assert_eq!(absent.local_connection, "new");
+
+        // With Claude folder and owned config (even while SingletonLock indicates running):
+        fs::create_dir_all(&claude_dir).unwrap();
+        let owned = serde_json::json!({
+            "preferences": {"keep": true},
+            "mcpServers": {
+                MCP_CLIENT_ID: {
+                    "command": "/private/node",
+                    "args": ["/private/creator-works-mcp.mjs"],
+                    "env": {client_ownership::OWNER_KEY: client_ownership::OWNER}
+                }
+            }
+        });
+        fs::write(&config_path, owned.to_string()).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let mut buf = [0u8; 256];
+            assert_eq!(
+                unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) },
+                0
+            );
+            let end = buf.iter().position(|&b| b == 0).unwrap();
+            let host = std::str::from_utf8(&buf[..end]).unwrap();
+            std::os::unix::fs::symlink(
+                format!("{host}-{}", std::process::id()),
+                claude_dir.join("SingletonLock"),
+            )
+            .unwrap();
+        }
+        let present = desktop_status_at(Ok(config_path));
+        assert!(present.supported);
+        assert!(present.detected);
+        assert!(present.configured);
+        assert!(present.issue.is_none());
+        #[cfg(feature = "linux-local-source")]
+        assert_eq!(present.local_connection, "owned");
+    }
+
+    #[test]
+    fn desktop_opened_during_setup_maps_only_running_lock_errors_after_writes() {
+        for lock_error in [claude_desktop::RUNNING, claude_desktop::UNCERTAIN_RUNNING] {
+            let mapped = map_desktop_open_during_setup(lock_error.into());
+            assert_eq!(mapped, DESKTOP_OPENED_DURING_SETUP);
+            assert!(!mapped.contains("Nothing was changed"));
+        }
+        assert_eq!(
+            map_desktop_open_during_setup("Client settings contain invalid JSON.".into()),
+            "Client settings contain invalid JSON."
+        );
     }
 }

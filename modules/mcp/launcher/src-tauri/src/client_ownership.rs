@@ -5,6 +5,10 @@ pub(crate) const OWNER_KEY: &str = "CREATOR_WORKS_CONFIG_OWNER";
 pub(crate) const OWNER: &str = "creator-hub-v1";
 
 fn conflict(id: &str) -> String {
+    #[cfg(feature = "linux-local-source")]
+    if crate::integration_context::active() {
+        return format!("The {id} MCP entry belongs to a different or unverified setup. It was kept. Disconnect only removes Hub-owned entries. Use setup or Apply to review a recognised old connection.");
+    }
     format!("The {id} MCP entry belongs to a different or unverified setup. It was kept. Review that entry in your AI client's MCP settings before retrying; do not delete unrelated servers.")
 }
 
@@ -17,7 +21,7 @@ fn same_path(left: &str, right: &str) -> bool {
     }
 }
 
-fn json_command(entry: &Value, opencode: bool) -> Option<(&str, &str)> {
+pub(crate) fn json_command(entry: &Value, opencode: bool) -> Option<(&str, &str)> {
     if opencode {
         let command = entry["command"].as_array()?;
         if command.len() == 1 && router_command(command[0].as_str()?) {
@@ -38,7 +42,7 @@ fn json_command(entry: &Value, opencode: bool) -> Option<(&str, &str)> {
         Some((entry["command"].as_str()?, args[0].as_str()?))
     }
 }
-fn router_command(command: &str) -> bool {
+pub(crate) fn router_command(command: &str) -> bool {
     std::path::Path::new(command)
         .file_name()
         .and_then(|name| name.to_str())
@@ -77,6 +81,19 @@ pub(crate) fn guard_json(
             .is_some_and(|((node, server), (wanted_node, wanted_server))| {
                 same_path(node, wanted_node) && same_path(server, wanted_server)
             });
+        #[cfg(feature = "linux-local-source")]
+        if crate::integration_context::active() {
+            if !owned && expected.is_some() && crate::local_source::clients::approved_json(config, opencode) {
+                continue;
+            }
+            let allowed = if opencode { &["command", "type", "enabled", "environment"][..] }
+                else { &["command", "args", "env"][..] };
+            if !owned || !existing.as_object().is_some_and(|obj| obj.keys().all(|k| allowed.contains(&k.as_str()))) {
+                return Err(conflict(id));
+            }
+            let vars = existing[env].as_object().ok_or_else(|| conflict(id))?;
+            crate::client_migration::safe_environment(vars.keys().map(String::as_str))?;
+        }
         if !owned && !same {
             return Err(conflict(id));
         }
@@ -125,6 +142,17 @@ pub(crate) fn guard_toml(content: &str, expected: Option<(&str, &str)>) -> Resul
                 same_path(node, wanted_node) && same_path(server, wanted_server)
             },
         );
+        #[cfg(feature = "linux-local-source")]
+        if crate::integration_context::active() {
+            if !owned && expected.is_some() && crate::local_source::clients::approved_toml(content) {
+                continue;
+            }
+            if !owned || table.iter().any(|(key, _)| !matches!(key, "command" | "args" | "env" | "startup_timeout_sec" | "tool_timeout_sec")) {
+                return Err(conflict(id));
+            }
+            let vars = table.get("env").and_then(toml_edit::Item::as_table_like).ok_or_else(|| conflict(id))?;
+            crate::client_migration::safe_environment(vars.iter().map(|(k, _)| k))?;
+        }
         if !owned && !same {
             return Err(conflict(id));
         }
