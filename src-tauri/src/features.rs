@@ -186,6 +186,10 @@ fn dispatch_mcp(handle: &tauri::AppHandle, command: &str, args: Value) -> Result
         }
         return crate::builtin::review_shared_mcp_update(handle).map(|status| json!({ "status": status }));
     }
+    #[cfg(feature = "linux-local-source")]
+    if creator_works_mcp_launcher::local_source::handles(command) {
+        return creator_works_mcp_launcher::service::call_local(handle, command, args);
+    }
     if creator_works_mcp_launcher::service::needs_managed_route(command) {
         crate::builtin::managed_route(handle)?
             .ok_or("This Hub has no verified managed MCP route. Existing settings were kept.")?;
@@ -212,8 +216,12 @@ pub(crate) fn initialize_mcp(handle: &tauri::AppHandle) -> Result<(), String> {
     if let Some(root) = root.as_ref() {
         return creator_works_mcp_launcher::service::initialize(handle, root.clone());
     }
+    #[cfg(feature = "linux-local-source")]
+    let directory = creator_works_mcp_launcher::local_source::resources()?;
+    #[cfg(not(feature = "linux-local-source"))]
     let candidate = crate::builtin::hosting_candidate(handle, crate::catalog::AppId::Mcp)?
         .ok_or("This Hub has no verified built-in MCP runtime. Existing settings were kept.")?;
+    #[cfg(not(feature = "linux-local-source"))]
     let directory = candidate
         .path
         .parent()

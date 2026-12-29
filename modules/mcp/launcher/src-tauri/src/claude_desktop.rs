@@ -6,15 +6,112 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) const RUNNING: &str =
+    "Claude Desktop is open. Quit it fully, then try again. Nothing was changed.";
+pub(crate) const UNCERTAIN_RUNNING: &str =
+    "Claude Desktop may be open (its lock file could not be confirmed). Quit it fully, then try again. Nothing was changed.";
+
 pub(crate) fn path() -> Result<PathBuf, String> {
-    if !cfg!(any(windows, target_os = "macos")) {
+    if !cfg!(any(windows, target_os = "macos", target_os = "linux")) {
         return Err(
-            "Claude Desktop local setup is available on Windows and macOS, not Linux.".into(),
+            "Claude Desktop local setup is available on Windows, macOS and Linux.".into(),
         );
     }
     dirs::config_dir()
         .map(|root| root.join("Claude/claude_desktop_config.json"))
         .ok_or("Claude Desktop settings folder is unavailable.".into())
+}
+
+#[cfg(target_os = "linux")]
+fn current_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    if unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) } != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0)?;
+    std::str::from_utf8(&buf[..end])
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pid_alive(pid: i32) -> Result<bool, ()> {
+    if pid <= 0 {
+        return Err(());
+    }
+    let rc = unsafe { libc::kill(pid, 0) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::EPERM) => Ok(true),
+        Some(libc::ESRCH) => Ok(false),
+        _ => Err(()),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn check_singleton_lock(
+    lock_path: &Path,
+    local_host: Option<&str>,
+    pid_alive: impl Fn(i32) -> Result<bool, ()>,
+) -> Result<(), String> {
+    let meta = match fs::symlink_metadata(lock_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(UNCERTAIN_RUNNING.into()),
+    };
+    if !meta.file_type().is_symlink() {
+        return Err(UNCERTAIN_RUNNING.into());
+    }
+    let target = fs::read_link(lock_path).map_err(|_| UNCERTAIN_RUNNING)?;
+    let Some(text) = target.to_str() else {
+        return Err(UNCERTAIN_RUNNING.into());
+    };
+    let Some((host, pid_str)) = text.rsplit_once('-') else {
+        return Err(UNCERTAIN_RUNNING.into());
+    };
+    if host.is_empty()
+        || pid_str.is_empty()
+        || !pid_str.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(UNCERTAIN_RUNNING.into());
+    }
+    let Ok(pid) = pid_str.parse::<i32>() else {
+        return Err(UNCERTAIN_RUNNING.into());
+    };
+    if pid <= 0 {
+        return Err(UNCERTAIN_RUNNING.into());
+    }
+    let Some(local_host) = local_host.filter(|h| !h.is_empty()) else {
+        return Err(UNCERTAIN_RUNNING.into());
+    };
+    if host != local_host {
+        return Err(UNCERTAIN_RUNNING.into());
+    }
+    match pid_alive(pid) {
+        Ok(true) => Err(RUNNING.into()),
+        Ok(false) => Ok(()),
+        Err(()) => Err(UNCERTAIN_RUNNING.into()),
+    }
+}
+
+pub(crate) fn require_not_running(config_path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(parent) = config_path.parent() else {
+            return Err(UNCERTAIN_RUNNING.into());
+        };
+        let lock_path = parent.join("SingletonLock");
+        let host = current_hostname();
+        check_singleton_lock(&lock_path, host.as_deref(), linux_pid_alive)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = config_path;
+        Ok(())
+    }
 }
 
 pub(crate) fn read(path: &Path) -> Result<(Option<Vec<u8>>, Value), String> {
@@ -54,22 +151,35 @@ pub(crate) fn merge(mut config: Value, entry: Value) -> Result<Value, String> {
     {
         return Err("Claude Desktop settings and mcpServers must be JSON objects.".into());
     }
+    #[cfg(feature = "linux-local-source")]
+    let approved_local = crate::integration_context::active()
+        && crate::local_source::clients::approved_json(&config, false);
+    #[cfg(not(feature = "linux-local-source"))]
+    let approved_local = false;
     if config.get("mcpServers").is_none() {
         config["mcpServers"] = json!({});
     }
-    if let Some(existing) = config["mcpServers"].get(crate::MCP_CLIENT_ID) {
-        if !(owned(existing)
-            || existing["command"] == entry["command"] && existing["args"] == entry["args"])
-        {
-            return Err("Claude Desktop already has a different creator-works entry. It was kept; review it in Desktop Settings > Developer > Edit Config.".into());
+    if !approved_local {
+        if let Some(existing) = config["mcpServers"].get(crate::MCP_CLIENT_ID) {
+            let allow_same = !(cfg!(feature = "linux-local-source")
+                && crate::integration_context::active());
+            if !(owned(existing)
+                || (allow_same
+                    && existing["command"] == entry["command"]
+                    && existing["args"] == entry["args"]))
+            {
+                return Err("Claude Desktop already has a different creator-works entry. It was kept; review it in Desktop Settings > Developer > Edit Config.".into());
+            }
         }
-    }
-    // A former entry may still be in use; do not silently add a second server.
-    if config["mcpServers"]
-        .get(crate::LEGACY_MCP_CLIENT_ID)
-        .is_some()
-    {
-        return Err("Claude Desktop has a legacy banter entry. Review it before adding Creator Works to avoid duplicate connections.".into());
+        // A former entry may still be in use; do not silently add a second server.
+        if config["mcpServers"]
+            .get(crate::LEGACY_MCP_CLIENT_ID)
+            .is_some()
+        {
+            return Err("Claude Desktop has a legacy banter entry. Review it before adding Creator Works to avoid duplicate connections.".into());
+        }
+    } else if let Some(servers) = config["mcpServers"].as_object_mut() {
+        servers.remove(crate::LEGACY_MCP_CLIENT_ID);
     }
     config["mcpServers"][crate::MCP_CLIENT_ID] = entry;
     Ok(config)
@@ -84,6 +194,7 @@ pub(crate) fn owned(entry: &Value) -> bool {
 }
 
 pub(crate) fn write(path: &Path, before: Option<&[u8]>, config: &Value) -> Result<(), String> {
+    require_not_running(path)?;
     let protected = crate::client_setup_write::protected();
     write_using(path, before, config, protected, |text| {
         if protected {
@@ -212,5 +323,89 @@ mod tests {
         assert!(read(&path).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"broken JSON");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_path_and_singleton_lock_states_never_delete_lock_or_write_while_running() {
+        use std::os::unix::fs::symlink;
+        let p = path().unwrap();
+        assert!(p.ends_with("Claude/claude_desktop_config.json"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let claude_dir = dir.path().join("Claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let config_path = claude_dir.join("claude_desktop_config.json");
+        let lock_path = claude_dir.join("SingletonLock");
+        let original = b"{\"preferences\":{\"keep\":true}}\n";
+        fs::write(&config_path, original).unwrap();
+
+        // Missing lock is not running.
+        check_singleton_lock(&lock_path, Some("my-host"), |_| panic!("no lock")).unwrap();
+        require_not_running(&config_path).unwrap();
+
+        // Running pid on this host (with hyphenated hostname) refuses with RUNNING.
+        symlink("my-dev-host-4242", &lock_path).unwrap();
+        assert_eq!(
+            check_singleton_lock(&lock_path, Some("my-dev-host"), |pid| {
+                assert_eq!(pid, 4242);
+                Ok(true)
+            }),
+            Err(RUNNING.into())
+        );
+        // Dead pid on this host is not running and leaves lock untouched.
+        check_singleton_lock(&lock_path, Some("my-dev-host"), |_| Ok(false)).unwrap();
+        assert!(fs::symlink_metadata(&lock_path).is_ok());
+
+        // Foreign hostname counts as running (could not be confirmed).
+        let foreign = check_singleton_lock(&lock_path, Some("other-host"), |_| Ok(false)).unwrap_err();
+        assert_eq!(foreign, UNCERTAIN_RUNNING);
+        assert!(foreign.contains("could not be confirmed"));
+
+        // Malformed symlink targets count as running (could not be confirmed).
+        for bad in ["nohyphen", "host-abc", "host-0", "host--5", "-123", "host-+10"] {
+            fs::remove_file(&lock_path).unwrap();
+            symlink(bad, &lock_path).unwrap();
+            assert_eq!(
+                check_singleton_lock(&lock_path, Some("host"), |_| Ok(false)),
+                Err(UNCERTAIN_RUNNING.into()),
+                "bad lock target: {bad}"
+            );
+            assert!(fs::symlink_metadata(&lock_path).is_ok());
+        }
+
+        // Regular file instead of symlink counts as running (could not be confirmed).
+        fs::remove_file(&lock_path).unwrap();
+        fs::write(&lock_path, b"not-a-symlink").unwrap();
+        assert_eq!(
+            check_singleton_lock(&lock_path, Some("host"), |_| Ok(false)),
+            Err(UNCERTAIN_RUNNING.into())
+        );
+
+        // Live OS pid on current host refuses require_not_running AND write(), leaving file untouched.
+        fs::remove_file(&lock_path).unwrap();
+        let host = current_hostname().unwrap();
+        let live_pid = std::process::id();
+        symlink(format!("{host}-{live_pid}"), &lock_path).unwrap();
+        assert_eq!(require_not_running(&config_path), Err(RUNNING.into()));
+        // Read-only status/read still works while running!
+        let (_, parsed) = read(&config_path).unwrap();
+        assert_eq!(parsed["preferences"]["keep"], true);
+        // Write refuses while running and leaves config and lock intact.
+        assert_eq!(
+            write(&config_path, Some(original), &json!({"preferences":{"keep":false}})),
+            Err(RUNNING.into())
+        );
+        assert_eq!(fs::read(&config_path).unwrap(), original);
+        assert!(fs::symlink_metadata(&lock_path).is_ok());
+
+        // Real reaped child pid is treated as dead (not running).
+        let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+        let dead_pid = child.id();
+        assert!(child.wait().unwrap().success());
+        fs::remove_file(&lock_path).unwrap();
+        symlink(format!("{host}-{dead_pid}"), &lock_path).unwrap();
+        require_not_running(&config_path).unwrap();
+        assert!(fs::symlink_metadata(&lock_path).is_ok());
     }
 }

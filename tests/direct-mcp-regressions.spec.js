@@ -93,6 +93,14 @@ async function open(page, options = {}) {
             if (options.setupRejection) throw options.setupRejection;
             const channel = window.savedConfig.channels.find(channel => channel.unity_project_path === fields.unityProjectPath);
             window.savedConfig.active_channel_id = channel.id;
+            if (window.afterSetupReport) {
+              const reviewed = JSON.stringify(fields.reviewedBackups) === JSON.stringify(window.productReport.backups);
+              window.productReport = structuredClone(window.afterSetupReport);
+              if (options.partialSetup) throw new Error('Setup stopped after saving; earlier steps remain');
+              if (reviewed && !window.omitSetupReceipt) {
+                return { channel, productSettingsReport: structuredClone(window.productReport) };
+              }
+            }
             if (options.partialSetup) throw new Error('Setup stopped after saving; earlier steps remain');
             return { channel };
           }
@@ -854,6 +862,73 @@ test('explicit review repairs a malformed remembered receipt after rechecking ba
   await controlsLocked(page, false);
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem('creator-hub.mcp-product-review.v1')).version)).toBe(1);
   expect(await commands(page, 'save_config')).toEqual([]);
+});
+
+test('approved conflict review carries across one_click_setup changing config without locking the page', async ({ page }) => {
+  const before = backedUpConflict();
+  const afterSetup = backedUpConflict();
+  afterSetup.backups[0] = afterSetup.backups[0].replace('a'.repeat(64), 'c'.repeat(64));
+  const afterGuideSave = backedUpConflict();
+  afterGuideSave.backups[0] = afterGuideSave.backups[0].replace('a'.repeat(64), 'd'.repeat(64));
+  await open(page, { productReport: before });
+  await field(page, 'product-review').click(); await idle(page); await controlsLocked(page, false);
+  await page.evaluate(({ afterSetup, afterGuideSave }) => {
+    window.afterSetupReport = afterSetup;
+    window.afterSaveReport = afterGuideSave;
+  }, { afterSetup, afterGuideSave });
+  await field(page, 'setup').click();
+  await page.getByRole('dialog', { name: 'Review connection setup' }).getByRole('button', { name: 'Apply setup' }).click();
+  await idle(page);
+  await controlsLocked(page, false);
+  await expect(field(page, 'product-review')).toHaveText('Review saved setup');
+  await expect(field(page, 'product-status')).toContainText('Your saved setup is ready');
+  await expect(field(page, 'setup-result')).toContainText('Settings saved.');
+  const [setupCall] = await commands(page, 'one_click_setup');
+  expect(setupCall.args.args.reviewedBackups).toEqual(before.backups);
+  const [saveCall] = await commands(page, 'save_config');
+  expect(saveCall.args.args.reviewedBackups).toEqual(afterSetup.backups);
+});
+
+test('setup that succeeds when a settings review is still required keeps success text, explains next step and focuses Back up and continue', async ({ page }) => {
+  const before = backedUpConflict();
+  const afterSetup = backedUpConflict();
+  afterSetup.backups[0] = afterSetup.backups[0].replace('a'.repeat(64), 'c'.repeat(64));
+  await open(page, { productReport: before });
+  await field(page, 'product-review').click(); await idle(page); await controlsLocked(page, false);
+  await page.evaluate(afterSetup => {
+    window.afterSetupReport = afterSetup;
+    window.omitSetupReceipt = true;
+  }, afterSetup);
+  await field(page, 'setup').click();
+  await page.getByRole('dialog', { name: 'Review connection setup' }).getByRole('button', { name: 'Apply setup' }).click();
+  await idle(page);
+  await controlsLocked(page, true);
+  await expect(field(page, 'product-panel')).toBeVisible();
+  await expect(field(page, 'setup-result')).toContainText('Settings saved.');
+  await expect(field(page, 'setup-result')).toContainText('Setup finished, and one step is left');
+  await expect(field(page, 'setup-result')).toContainText('Back up and continue');
+  await expect(field(page, 'product-status')).toContainText('Setup finished');
+  await expect(field(page, 'product-status')).toContainText('Back up and continue');
+  await expect(field(page, 'product-review')).toBeFocused();
+});
+
+test('partial setup failure that requires settings review explains and focuses without claiming success', async ({ page }) => {
+  const before = backedUpConflict();
+  const afterSetup = backedUpConflict();
+  afterSetup.backups[0] = afterSetup.backups[0].replace('a'.repeat(64), 'c'.repeat(64));
+  await open(page, { productReport: before, partialSetup: true });
+  await field(page, 'product-review').click(); await idle(page); await controlsLocked(page, false);
+  await page.evaluate(afterSetup => { window.afterSetupReport = afterSetup; }, afterSetup);
+  await field(page, 'setup').click();
+  await page.getByRole('dialog', { name: 'Review connection setup' }).getByRole('button', { name: 'Apply setup' }).click();
+  await idle(page);
+  await controlsLocked(page, true);
+  await expect(field(page, 'product-panel')).toBeVisible();
+  await expect(field(page, 'product-status')).toContainText('Setup did not finish');
+  await expect(field(page, 'product-status')).toContainText('Back up and continue');
+  await expect(field(page, 'setup-result')).not.toContainText('Settings saved.');
+  await expect(field(page, 'setup-result')).not.toContainText('Setup finished');
+  await expect(field(page, 'product-review')).toBeFocused();
 });
 
 for (const [kind, path, managedRouting] of [

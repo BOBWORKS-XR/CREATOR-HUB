@@ -556,23 +556,14 @@ impl Inventory {
                 "native-user/opencode.json",
                 "native-user/opencode.jsonc",
             );
-            if context.os != Os::Linux {
-                result.file(
-                    Client::ClaudeDesktop,
-                    "native-user",
-                    ConfigFormat::McpJson,
-                    config.join("Claude/claude_desktop_config.json"),
-                );
-            }
+            result.file(
+                Client::ClaudeDesktop,
+                "native-user",
+                ConfigFormat::McpJson,
+                config.join("Claude/claude_desktop_config.json"),
+            );
         } else {
             result.issue(None, "native-config-root", IssueKind::MissingNativeRoot);
-        }
-        if context.os == Os::Linux {
-            result.issue(
-                Some(Client::ClaudeDesktop),
-                "native-user",
-                IssueKind::UnsupportedPlatform,
-            );
         }
         let cli_config = if context.os == Os::Windows {
             context.env_path("APPDATA").map(|path| {
@@ -766,16 +757,7 @@ impl Inventory {
             report.inventory.unresolved.sort();
             report.inventory.unresolved.dedup();
         }
-        // Linux has no native Claude Desktop adapter. Keep that exact diagnostic
-        // as unknown GUI-integration risk, never absence or full-removal approval.
-        let unknown_gui_issue = |issue: &Issue| {
-            unknown_gui_integration(issue.kind)
-                || (self.context.os == Os::Linux
-                    && current.os == Os::Linux
-                    && issue.client == Some(Client::ClaudeDesktop)
-                    && issue.scope == "native-user"
-                    && issue.kind == IssueKind::UnsupportedPlatform)
-        };
+        let unknown_gui_issue = |issue: &Issue| unknown_gui_integration(issue.kind);
         let requires_retention = report
             .inventory
             .unresolved
@@ -1909,40 +1891,35 @@ mod tests {
     }
 
     #[test]
-    fn gui_retirement_linux_unsupported_desktop_stays_unknown_without_blocking_gui_only_review() {
+    fn gui_retirement_linux_inspects_claude_desktop_absent_cleanly_and_blocks_on_invalid_or_old_route() {
         let f = Fixture::new(Os::Linux);
         let gui = f.old.join("standalone");
         f.write(&gui, "native-gui-fixture");
-        let outside_adapter = f.config("Claude/claude_desktop_config.json");
-        let untouched = b"unsupported-client-context-must-not-be-read-or-converted";
-        f.write(&outside_adapter, untouched);
-        let snapshot = gui_snapshot(&f, std::slice::from_ref(&gui));
-        assert!(snapshot.report().inventory.unresolved.iter().any(|issue| {
-            issue.client == Some(Client::ClaudeDesktop)
-                && issue.scope == "native-user"
-                && issue.kind == IssueKind::UnsupportedPlatform
+        // Missing Claude Desktop folder/config is a normal absent scope, not an unsupported-platform issue or retention blocker.
+        let absent = gui_snapshot(&f, std::slice::from_ref(&gui));
+        assert!(absent.report().inventory.scopes.iter().any(|scope| {
+            scope.client == Client::ClaudeDesktop && scope.state == ScopeState::Absent
         }));
-        assert!(!snapshot
+        assert!(!absent
             .report()
             .inventory
-            .scopes
+            .unresolved
             .iter()
-            .any(|scope| scope.client == Client::ClaudeDesktop));
-        assert_eq!(fs::read(&outside_adapter).unwrap(), untouched);
-        assert!(f.check(&f.inventory()).requires_retention);
-        assert!(
-            !snapshot.report().requires_retention,
-            "The unsupported Linux client adapter must remain explicit unknown custom-GUI risk, not a failed host-platform check: {:?}",
-            snapshot.report()
-        );
-        assert!(snapshot.report().requires_unknown_custom_gui_approval);
-        assert!(snapshot.recheck_context(&f.context).is_ok());
-        assert_eq!(fs::read(gui).unwrap(), b"native-gui-fixture");
-        assert_eq!(fs::read(outside_adapter).unwrap(), untouched);
+            .any(|issue| issue.kind == IssueKind::UnsupportedPlatform));
+        assert!(!absent.report().requires_retention);
+        assert!(absent.recheck_context(&f.context).is_ok());
+
+        // An unreadable or legacy-referencing Claude Desktop config blocks retirement on Linux too.
+        let desktop = f.config("Claude/claude_desktop_config.json");
+        let bad = b"not-valid-json";
+        f.write(&desktop, bad);
+        let blocked = gui_snapshot(&f, std::slice::from_ref(&gui));
+        assert!(blocked.report().requires_retention);
+        assert_eq!(fs::read(&desktop).unwrap(), bad);
     }
 
     #[test]
-    fn gui_retirement_linux_unsupported_adapter_handling_cannot_hide_other_platform_errors() {
+    fn gui_retirement_unsupported_platform_errors_always_require_retention() {
         let f = Fixture::new(Os::Linux);
         for (client, scope) in [
             (None, "operating-system"),
@@ -1964,7 +1941,7 @@ mod tests {
         let snapshot = gui_snapshot(&unsupported, &[unsupported.old.join("missing-gui")]);
         assert!(snapshot.report().requires_retention);
         assert!(snapshot.recheck_context(&unsupported.context).is_err());
-        for os in [Os::Windows, Os::Mac, Os::Unsupported] {
+        for os in [Os::Windows, Os::Mac, Os::Linux, Os::Unsupported] {
             let f = Fixture::new(os);
             let mut inventory = f.inventory();
             inventory.issue(

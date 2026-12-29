@@ -49,6 +49,7 @@ experimental-flatpak-host = ["dep:gio"]
 experimental-flatpak-ui = ["dep:gio"]
 experimental-linux-portable-host = ["dep:creator-hub-linux-portable-deployment", "integrated-features", "experimental-flatpak-host"]
 experimental-linux-portable-update = ["experimental-linux-portable-host", "creator-hub-linux-portable-deployment/experimental-restart"]
+linux-local-source = ["integrated-features", "creator-works-mcp-launcher/linux-local-source"]
 integrated-features = ["dep:creator-project-setup", "dep:creator-works-mcp-launcher"]
 
 [target.'cfg(target_os = "linux")'.dependencies]

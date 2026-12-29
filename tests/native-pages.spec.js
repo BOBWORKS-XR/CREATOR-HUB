@@ -7,6 +7,11 @@ async function open(page, options = {}) {
   await page.addInitScript(options => {
     localStorage.setItem('creator-usage-terms.hub', JSON.stringify({ policyVersion: '2026-09-28-v1', acceptedAt: '2026-09-28T00:00:00Z' }));
     window.__CREATOR_HUB_FEATURE_PROTOCOL__ = 1;
+    if (options.local) {
+      window.__CREATOR_HUB_LOCAL_SOURCE__ = true;
+      window.localBuild = { included: true };
+      window.localUnityCli = options.localUnityCli || null;
+    }
     if (options.slowWindowsCheck || options.holdWindowsDownload) Object.defineProperty(navigator, 'userAgentData', { value: { platform: 'Windows' } });
     if (options.manualUpdates) localStorage.setItem('creator-hub.auto-download', 'false');
     if (options.holdPreference) window.__CREATOR_HUB_PREFERENCES_PROTOCOL__ = 1;
@@ -42,8 +47,9 @@ async function open(page, options = {}) {
         file: `${project}/.bantworks-mcp/feedback/MCP_FEEDBACK.md` };
     };
     const clients = ['codex', 'claude', 'claudeDesktop', 'antigravity', 'opencode'].map(id => ({ id,
+      localConnection: options.local ? options.localConnections?.[id] || 'owned' : undefined,
       detected: ['codex', 'claudeDesktop'].includes(id), configured: true,
-      supported: id !== 'claudeDesktop' || !options.linux }));
+      supported: id !== 'claudeDesktop' || !options.unsupportedDesktop }));
     window.emitFeature = (feature, name, payload) => window.events['feature-event']?.({ payload: { feature, name, payload } });
     window.__TAURI__ = {
       event: { listen: async (name, callback) => { window.events[name] = callback; return () => { delete window.events[name]; }; } },
@@ -56,6 +62,7 @@ async function open(page, options = {}) {
         if (command === 'feature_select') return;
         if (command === 'hub_preferences_status') return { preview: false, autoDownload: true, restoreHostedViews: true };
         if (command === 'set_hub_preference' && options.holdPreference) return new Promise(resolve => { window.savedPref = resolve; });
+        if (options.local && command === 'app_inventory') return { supported: false, apps: [] };
         if (command === 'app_inventory') return { supported: true, apps: ['mcp', 'setup'].map(app => ({ app, builtIn: true, installed: true, trusted: true, hostedCompatible: true, hostedPreview: 'writable', installedVersion: app === 'mcp' ? '2.7.7' : '0.3.7' })) };
         if (options.slowWindowsCheck && command === 'hub_update_status' && args.online && !window.finishCheck) {
           return new Promise((resolve, reject) => { window.finishCheck = error => error ? reject(error) : resolve({
@@ -89,9 +96,25 @@ async function open(page, options = {}) {
         if (command !== 'feature_call') throw new Error('Unexpected outer command: ' + command);
         const { feature, command: name, args: fields } = args;
         if (!['setup', 'mcp'].includes(feature) || !fields || Array.isArray(fields)) throw new Error('Invalid feature request');
+        if (window.rejectCommand?.[name]) throw window.rejectCommand[name];
         if (window.failNext === name) { window.failNext = null; throw new Error('Fixture failure: ' + name); }
         if (window.hold === name) await new Promise((resolve, reject) => { window.pending[name] = resolve; window.pendingReject[name] = reject; });
         switch (name) {
+          case 'local_mcp_status': case 'choose_local_mcp': case 'use_included_mcp':
+            if (!options.local || Object.keys(fields).length) throw Error('Only native file selection is allowed');
+            if (name === 'choose_local_mcp' && window.picked) window.localBuild = window.picked;
+            if (name === 'use_included_mcp') window.localBuild = { included: true };
+            return structuredClone(window.localBuild);
+          case 'approve_path_unity_cli': case 'choose_local_unity_cli': case 'withdraw_unity_cli':
+            if (!options.local || Object.keys(fields).length) throw Error('Only native Unity CLI selection is allowed');
+            if (name === 'approve_path_unity_cli' && window.approvedPathCli) window.localUnityCli = window.approvedPathCli;
+            if (name === 'choose_local_unity_cli' && window.chosenLocalCli) window.localUnityCli = window.chosenLocalCli;
+            if (name === 'withdraw_unity_cli') window.localUnityCli = window.withdrawnLocalCli || {
+              available: false, canEnable: false, enabled: false,
+              message: 'A different Unity CLI was found at /home/user/.local/bin/unity. Hub supports pinned Unity CLI 1.0.0-beta.9. You can approve yours or choose another file.',
+              local: { state: 'path_found', pinnedVersion: '1.0.0-beta.9', path: null, sha256: null, version: null, detectedPath: '/home/user/.local/bin/unity', canApprovePath: true, canWithdraw: false, issue: null },
+            };
+            return structuredClone(window.localUnityCli?.local || {});
           case 'probe_environment':
             if (window.incompleteNextProbe) { window.incompleteNextProbe = false; return { ready: true }; }
             return structuredClone(window.setupEnvironment);
@@ -137,7 +160,9 @@ async function open(page, options = {}) {
           case 'get_project_sdk_profile': return options.sdkProfiles?.[fields.unityProjectPath] || profile;
           case 'get_onboarding_status': return { managedRouting: true, runtime: { ready: true, bundled: true },
             project: { valid: Boolean(fields.unityProjectPath?.trim()) && !options.invalidProject, bridgeInstalled: true, bridgeCurrent: true, stateStatus: 'fresh', sdkProfile: profile }, clients,
-            unityCli: { available: true, canEnable: true, enabled: config.unity_cli_enabled === true, message: 'Unity CLI detected; optional and experimental.' } };
+            unityCli: window.localUnityCli
+              ? { ...structuredClone(window.localUnityCli), enabled: config.unity_cli_enabled === true && window.localUnityCli.canEnable === true }
+              : { available: true, canEnable: true, enabled: config.unity_cli_enabled === true, message: 'Unity CLI detected; optional and experimental.' } };
           case 'pick_project_folder': return '/projects/picked';
           case 'add_project': return { ...channel, id: 'new', scene_path: null, unity_project_path: options.canonicalPath || fields.projectPath };
           case 'one_click_setup': {
@@ -1247,13 +1272,56 @@ test('bridge update preserves counts and every failure reason as text, never HTM
   await expect(field(page, 'mcp', 'error')).toBeHidden();
 });
 
-test('Desktop is separate from Code and unsupported Linux Desktop cannot be selected or configured', async ({ page }) => {
-  await open(page, { linux: true }); await show(page, 'mcp');
+test('Desktop is separate from Code and an unsupported client cannot be selected or configured', async ({ page }) => {
+  await open(page, { unsupportedDesktop: true }); await show(page, 'mcp');
   await expect(page.locator('#feature-mcp [data-client="claudeDesktop"]')).toBeDisabled();
   await expect(page.getByRole('button', { name: 'Apply to Claude Desktop', exact: true })).toBeDisabled();
   await page.getByRole('button', { name: 'Apply to Claude Code', exact: true }).click();
   expect((await commands(page, 'update_claude_mcp_config')).length).toBe(1);
   expect((await commands(page, 'update_claude_desktop_mcp_config')).length).toBe(0);
+});
+
+test('Linux offers Claude Desktop and shows a plain refusal without reload when Desktop is open', async ({ page }) => {
+  await open(page, { linux: true, local: true }); await show(page, 'mcp');
+  const mcp = name => field(page, 'mcp', name);
+  const desktop = page.locator('#feature-mcp [data-client="claudeDesktop"]');
+  await expect(desktop).toBeEnabled();
+  await expect(desktop).toBeChecked();
+  const running = 'Claude Desktop is open. Quit it fully, then try again. Nothing was changed.';
+  await page.evaluate(msg => {
+    window.rejectCommand = {
+      one_click_setup: msg,
+      update_claude_desktop_mcp_config: msg,
+      remove_claude_desktop_mcp_config: msg,
+    };
+  }, running);
+  await mcp('setup').click();
+  await page.getByRole('dialog', { name: 'Review connection setup' }).getByRole('button', { name: 'Apply setup' }).click();
+  await expect(mcp('setup-result')).toHaveText(running);
+  await expect(mcp('controls')).toBeEnabled();
+  await expect(mcp('retry')).toBeHidden();
+  await page.getByRole('button', { name: 'Apply to Claude Desktop', exact: true }).click();
+  await expect(mcp('setup-result')).toHaveText(running);
+  await expect(mcp('controls')).toBeEnabled();
+  await expect(mcp('retry')).toBeHidden();
+  await page.getByRole('button', { name: 'Disconnect Claude Desktop', exact: true }).click();
+  await page.getByRole('dialog', { name: 'Disconnect Claude Desktop?' }).getByRole('button', { name: 'Disconnect', exact: true }).click();
+  await expect(mcp('setup-result')).toHaveText(running);
+  await expect(mcp('controls')).toBeEnabled();
+  await expect(mcp('retry')).toBeHidden();
+
+  // If Claude Desktop is opened mid-setup after earlier steps were written, treat as unfinished setup.
+  const openedDuringSetup = 'Claude Desktop was opened during setup. Its settings were not changed, but earlier steps were completed. Quit it fully, then run setup again.';
+  await page.evaluate(msg => { window.rejectCommand = { one_click_setup: msg }; }, openedDuringSetup);
+  await mcp('setup').click();
+  await page.getByRole('dialog', { name: 'Review connection setup' }).getByRole('button', { name: 'Apply setup' }).click();
+  await expect(mcp('error')).toBeVisible();
+  await expect(mcp('error')).toContainText(openedDuringSetup);
+  await expect(mcp('error')).not.toContainText('Nothing was changed');
+  await expect(mcp('setup-result')).not.toContainText('Nothing was changed');
+  await expect(mcp('controls')).toHaveJSProperty('disabled', true);
+  await expect(mcp('setup')).toBeDisabled();
+  await expect(mcp('retry')).toBeVisible();
 });
 
 test('MCP errors do not mutate Setup and an unreleased native workflow stays locked', async ({ page }) => {
@@ -1799,4 +1867,187 @@ for (const width of [1280, 390, 320]) test(`actual Root feature layouts have no 
   await checkDialog(page.getByRole('dialog', { name: 'Review connection setup' }), 'mcp-setup-review');
   await page.keyboard.press('Escape');
   expect(await page.evaluate(() => calls.filter(call => ['start_hosted_app', 'hosted_app_call', 'stop_hosted_app'].includes(call.command)))).toEqual([]);
+});
+
+test('Linux local source pages label unsigned code, pick natively, refuse drift and recover', async ({ page }) => {
+  await open(page, { shell: true, linux: true, local: true });
+  await expect(page.locator('#platform-status')).toHaveText('Linux · Local unsigned build');
+  await expect(page.locator('#convergence-reopen')).toBeHidden();
+  await selectSuiteView(page, 'setup');
+  await expect(field(page, 'setup', 'controls')).toBeEnabled();
+  await selectSuiteView(page, 'mcp');
+  const mcp = name => field(page, 'mcp', name);
+  await expect(mcp('local-status')).toHaveText('Using the server built with this Hub.');
+  await expect(mcp('server')).toBeHidden();
+  await expect(mcp('review')).toBeHidden();
+  await mcp('local-choose').click();
+  await expect(mcp('local-choose')).toBeEnabled();
+  await expect(mcp('local-reset')).toBeHidden();
+  await page.evaluate(() => { window.picked = { path: '/home/user/<tag>.mjs', sha256: 'a'.repeat(64) }; });
+  await mcp('local-choose').click();
+  await expect(mcp('local-status')).toContainText('/home/user/<tag>.mjs');
+  await expect(mcp('local-status')).toContainText('a'.repeat(64));
+  expect((await commands(page, 'choose_local_mcp')).map(c => c.args.args)).toEqual([{}, {}]);
+  await expect(mcp('setup')).toBeEnabled();
+  await page.evaluate(() => { window.localBuild = { issue: 'MCP changed. Choose it again.' }; });
+  await mcp('check').click();
+  await expect(mcp('local-status')).toHaveText('MCP changed. Choose it again.');
+  await expect(mcp('setup')).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Apply to Codex' })).toBeDisabled();
+  await mcp('local-reset').click();
+  await expect(mcp('setup')).toBeEnabled();
+  expect(await commands(page, 'one_click_setup')).toEqual([]);
+  expect(await commands(page, 'update_codex_mcp_config')).toEqual([]);
+  expect(await commands(page, 'save_config')).toEqual([]);
+});
+
+test('Windows integrated MCP retains its normal signed setup without local actions', async ({ page }) => {
+  await open(page, { shell: true, slowWindowsCheck: true });
+  await selectSuiteView(page, 'mcp');
+  const mcp = name => field(page, 'mcp', name);
+  await expect(mcp('controls')).toBeEnabled();
+  await expect(page.locator('#platform-status')).toHaveText('Windows');
+  await expect(mcp('local-choose')).toHaveCount(0);
+  await expect(mcp('cli-approve-path')).toHaveCount(0);
+  await expect(mcp('cli-choose')).toHaveCount(0);
+  await expect(mcp('cli-withdraw')).toHaveCount(0);
+  await expect(mcp('review')).toHaveCount(1);
+  expect(await commands(page, 'local_mcp_status')).toEqual([]);
+  expect(await commands(page, 'approve_path_unity_cli')).toEqual([]);
+
+  // Non-local builds keep HEAD renderStatus behaviour: a touched Unity CLI choice and consent
+  // are not reset by an unavailable refresh.
+  await page.locator('summary', { hasText: 'Optional Unity CLI' }).click();
+  await mcp('cli').click();
+  const consentDialog = page.getByRole('dialog', { name: 'Experimental Unity CLI' });
+  await consentDialog.getByRole('checkbox').check();
+  await consentDialog.getByRole('button', { name: 'Agree and enable' }).click();
+  await expect(mcp('cli')).toBeChecked();
+  await page.evaluate(() => {
+    window.localUnityCli = {
+      available: false, canEnable: false, enabled: false,
+      message: 'No supported, hash-verified Unity CLI found. Creator Works does not need it.',
+    };
+  });
+  await mcp('check').click();
+  await expect(mcp('cli')).toBeDisabled();
+  await expect(mcp('cli')).toBeChecked();
+  await page.evaluate(() => { window.localUnityCli = null; });
+  await mcp('check').click();
+  await expect(mcp('cli')).toBeEnabled();
+  await expect(mcp('cli')).toBeChecked();
+  await mcp('setup').click();
+  await page.getByRole('dialog', { name: 'Review connection setup' }).getByRole('button', { name: 'Apply setup' }).click();
+  expect((await commands(page, 'one_click_setup'))[0].args.args).toMatchObject({
+    configureUnityCli: true,
+    unityCliConsent: 'unity-cli-experimental-v1',
+  });
+});
+
+test('Linux local source Unity CLI states, approval, checkbox enabling, drift and withdrawal', async ({ page }) => {
+  const pathFound = {
+    available: false, canEnable: false, enabled: false,
+    message: 'A different Unity CLI was found at /home/user/.local/bin/unity. Hub supports pinned Unity CLI 1.0.0-beta.9. You can approve yours or choose another file.',
+    local: { state: 'path_found', pinnedVersion: '1.0.0-beta.9', path: null, sha256: null, version: null, detectedPath: '/home/user/.local/bin/unity', canApprovePath: true, canWithdraw: false, issue: null },
+  };
+  await open(page, { local: true, linux: true, localUnityCli: pathFound });
+  await show(page, 'mcp');
+  const mcp = name => field(page, 'mcp', name);
+  await page.locator('summary', { hasText: 'Optional Unity CLI' }).click();
+
+  // Different CLI on PATH: message explains pinned version and approval; checkbox stays disabled.
+  await expect(mcp('cli-status')).toContainText('different Unity CLI');
+  await expect(mcp('cli-status')).toContainText('1.0.0-beta.9');
+  await expect(mcp('cli')).toBeDisabled();
+  await expect(mcp('cli-approve-path')).toBeVisible();
+  await expect(mcp('cli-choose')).toBeVisible();
+  await expect(mcp('cli-withdraw')).toBeHidden();
+
+  // Approving from PATH sends no path argument and enables checkbox when project requirements pass.
+  const sha = 'b'.repeat(64);
+  await page.evaluate(sha => {
+    window.approvedPathCli = {
+      available: true, canEnable: true, enabled: false,
+      message: 'Approved local Unity CLI (1.0.0-beta.13) and com.unity.pipeline detected. Optional; experimental in both Creator Hub and Unity.',
+      local: { state: 'approved', pinnedVersion: '1.0.0-beta.9', path: '/home/user/.local/bin/unity', sha256: sha, version: '1.0.0-beta.13', detectedPath: null, canApprovePath: false, canWithdraw: true, issue: null },
+    };
+  }, sha);
+  await mcp('cli-approve-path').click();
+  expect((await commands(page, 'approve_path_unity_cli')).map(c => c.args.args)).toEqual([{}]);
+  await expect(mcp('cli-status')).toContainText('1.0.0-beta.13');
+  await expect(mcp('cli-local-detail')).toContainText('/home/user/.local/bin/unity');
+  await expect(mcp('cli-local-detail')).toContainText(sha);
+  await expect(mcp('cli')).toBeEnabled();
+  await expect(mcp('cli-approve-path')).toBeHidden();
+  await expect(mcp('cli-withdraw')).toBeVisible();
+
+  // Enabling checkbox still requires experimental consent and passes consent to setup.
+  await mcp('cli').click();
+  const consentDialog = page.getByRole('dialog', { name: 'Experimental Unity CLI' });
+  await expect(consentDialog).toBeVisible();
+  await consentDialog.getByRole('checkbox').check();
+  await consentDialog.getByRole('button', { name: 'Agree and enable' }).click();
+  await expect(mcp('cli')).toBeChecked();
+  await mcp('setup').click();
+  await page.getByRole('dialog', { name: 'Review connection setup' }).getByRole('button', { name: 'Apply setup' }).click();
+  expect((await commands(page, 'one_click_setup'))[0].args.args).toMatchObject({
+    configureUnityCli: true,
+    unityCliConsent: 'unity-cli-experimental-v1',
+  });
+
+  // Missing com.unity.pipeline disables checkbox while keeping approval details visible.
+  await page.evaluate(sha => {
+    window.localUnityCli = {
+      available: true, canEnable: false, enabled: false,
+      message: 'Approved local Unity CLI (1.0.0-beta.13) ready. This project is missing com.unity.pipeline.',
+      local: { state: 'approved', pinnedVersion: '1.0.0-beta.9', path: '/home/user/.local/bin/unity', sha256: sha, version: '1.0.0-beta.13', detectedPath: null, canApprovePath: false, canWithdraw: true, issue: null },
+    };
+  }, sha);
+  await mcp('check').click();
+  await expect(mcp('cli-status')).toContainText('missing com.unity.pipeline');
+  await expect(mcp('cli')).toBeDisabled();
+  await expect(mcp('cli-withdraw')).toBeVisible();
+
+  // Original file changed reports drift, offers PATH re-approval and withdrawal, and disables checkbox.
+  await page.evaluate(sha => {
+    window.localUnityCli = {
+      available: false, canEnable: false, enabled: false,
+      message: 'Your approved Unity CLI is missing, unsafe or changed. Approve it again to review its SHA-256, or withdraw approval. Existing client entries keep their previous copy.',
+      local: { state: 'changed', pinnedVersion: '1.0.0-beta.9', path: '/home/user/.local/bin/unity', sha256: sha, version: null, detectedPath: '/home/user/.local/bin/unity', canApprovePath: true, canWithdraw: true, issue: 'changed' },
+    };
+  }, sha);
+  await mcp('check').click();
+  await expect(mcp('cli-status')).toContainText('missing, unsafe or changed');
+  await expect(mcp('cli')).toBeDisabled();
+  await expect(mcp('cli-approve-path')).toBeVisible();
+  await expect(mcp('cli-withdraw')).toBeVisible();
+
+  // Withdrawing approval sends no arguments and returns to path_found state.
+  await mcp('cli-withdraw').click();
+  expect((await commands(page, 'withdraw_unity_cli')).map(c => c.args.args)).toEqual([{}]);
+  await expect(mcp('cli-withdraw')).toBeHidden();
+  await expect(mcp('cli-approve-path')).toBeVisible();
+  await expect(mcp('cli')).toBeDisabled();
+});
+
+test('local standalone entries can switch with setup or Apply but never Disconnect', async ({ page }) => {
+  await open(page, { local: true, linux: true, localConnections: { claude: 'legacy', antigravity: 'unknown' } });
+  await show(page, 'mcp');
+  const mcp = name => field(page, 'mcp', name);
+  const row = id => mcp('clients').locator('.feature-client').filter({ has: page.locator(`[data-client="${id}"]`) });
+  await expect(row('claude')).toContainText('Old connection');
+  await expect(row('claude').getByRole('button', { name: 'Disconnect Claude Code' })).toBeDisabled();
+  await expect(row('codex').getByRole('button', { name: 'Disconnect Codex' })).toBeEnabled();
+  await mcp('setup').click();
+  await expect(mcp('setup-result')).toContainText('Antigravity. Nothing was changed. Untick');
+  await expect(page.getByRole('dialog', { name: 'Review connection setup' })).toBeHidden();
+  expect(await commands(page, 'one_click_setup')).toEqual([]);
+  await row('antigravity').getByRole('checkbox').uncheck();
+  await mcp('setup').click();
+  await page.getByRole('dialog', { name: 'Review connection setup' }).getByRole('button', { name: 'Apply setup' }).click();
+  await expect(mcp('setup-result')).toContainText('Settings saved');
+  expect((await commands(page, 'one_click_setup'))[0].args.args).toMatchObject({ configureClaude: true, configureAntigravity: false });
+  await row('claude').getByRole('button', { name: 'Apply to Claude Code' }).click();
+  await expect(mcp('setup-result')).toContainText('Claude Code settings saved');
+  expect(await commands(page, 'update_claude_mcp_config')).toHaveLength(1);
 });

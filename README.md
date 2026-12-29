@@ -227,3 +227,43 @@ are separate acceptance work and are release-blocked on this branch.
 
 [MIT licence](LICENSE) | [Third-party notices](THIRD_PARTY_NOTICES.md) |
 [Creator SDK source](https://greenfield-registry.sdq.st/-/web/detail/com.sidequest.creator-sdk)
+
+## Build on Linux x86_64
+
+This is an experimental, unsigned source build. There are no current official
+Linux packages, no auto-update and no claim of Windows parity. Install the
+[build prerequisites](docs/BUILD-FROM-SOURCE.md#linux-x86_64) first.
+
+For **Hub with MCP and Project Setup**, run these commands from the repository
+root. Keep the generated `server/` folder next to the executable.
+
+```sh
+npm run build:linux
+./src-tauri/target/release/creator-hub
+```
+
+For **Hub alone**, use `cargo build --release --locked --manifest-path src-tauri/Cargo.toml`
+instead. Run the same executable. The two optional pages will show how to
+build them. Both commands write to the same output location.
+
+Open **Menu > MCP**, choose a Unity project and review setup for your AI app
+(for example, Codex, Claude Code or Claude Desktop). Quit Claude Desktop fully
+before changing its settings, and restart any AI app after approving a change.
+Hub lists recognised standalone connections in the Connect dialog and backs
+them up before replacing them. For a custom entry, untick that app or edit
+the entry in the app first. The standalone app can stay installed.
+
+**Using your own MCP build?** In the full build, click **Choose my MCP build**.
+Pick a single, self-contained `.mjs` server you trust. It can run code as you.
+Check the path and SHA-256 in the native warning before approving. Use setup or
+**Apply** to change each connection. If the file changes or disappears, choose
+it again or select **Use included server**. Your AI app starts its retained copy
+directly, outside Hub's checks. See [how local trust works](docs/BUILD-FROM-SOURCE.md#local-mcp-trust).
+
+**Using your own Unity CLI?** In the Linux source build, open **Optional Unity CLI**
+on the MCP page. Hub prefers the pinned official Unity CLI when installed. If a
+different `unity` executable is found on `PATH`, Hub never runs it before approval.
+Use **Approve Unity CLI from PATH** or **Choose Unity CLI**, verify the path and
+SHA-256 in the native warning, and enable the experimental option for Unity 6
+projects with `com.unity.pipeline`. Client entries point to a private retained
+copy named by hash; use **Withdraw Unity CLI approval** to revoke it.

@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "tauri dev",
     "build": "tauri build",
+    "build:linux": "node scripts/build-linux.cjs",
     "build:unified": "node scripts/build-unified.cjs",
     "test:ui": "playwright test",
     "test:integration:ui": "playwright test tests/native-pages.spec.js tests/direct-setup-regressions.spec.js tests/direct-mcp-regressions.spec.js tests/convergence.spec.js tests/projects-home.spec.js tests/projects.spec.js --workers=2",

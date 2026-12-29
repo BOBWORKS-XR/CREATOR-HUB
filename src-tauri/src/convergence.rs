@@ -1586,7 +1586,6 @@ fn supported_clients(status: &Value) -> Result<Vec<String>, String> {
         let item = matches[0];
         match item["supported"].as_bool() {
             Some(true) if item["issue"].is_null() => selected.push(id.into()),
-            Some(false) if id == "claudeDesktop" && cfg!(target_os = "linux") => {}
             _ => {
                 return Err(format!(
                     "{id} needs configuration review before old apps can be removed."

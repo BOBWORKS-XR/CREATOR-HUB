@@ -219,6 +219,12 @@ pub fn bind_managed_route(app: &AppHandle) -> Result<(), String> {
 }
 
 fn validate(command: &str, args: &Value) -> Result<(), String> {
+    #[cfg(feature = "linux-local-source")]
+    if crate::local_source::preference(command) {
+        return serde_json::from_value::<NoArgs>(args.clone())
+            .map(|_| ())
+            .map_err(|_| "Local MCP selection takes no arguments.".into());
+    }
     if !(hosted_commands::COMMANDS.contains(&command)
         || matches!(command, "get_hosted_snapshot" | "pick_project_folder"))
     {
@@ -269,6 +275,12 @@ fn emit(app: &AppHandle, frame: &[u8]) -> Result<(), String> {
 }
 
 fn dispatch(app: &AppHandle, command: &str, args: Value) -> Result<Value, String> {
+    #[cfg(feature = "linux-local-source")]
+    if command == "save_config"
+        && args["config"]["mcp_server_path"] != crate::load_config(app.clone())?.mcp_server_path
+    {
+        return Err("Use the native MCP picker and reviewed setup to change servers.".into());
+    }
     if command == "review_product_settings" {
         serde_json::from_value::<NoArgs>(args)
             .map_err(|_| "Invalid hosted command arguments.".to_owned())?;
@@ -283,6 +295,42 @@ fn dispatch(app: &AppHandle, command: &str, args: Value) -> Result<Value, String
     } else {
         hosted_commands::dispatch(app, command, args)
     }
+}
+
+#[cfg(feature = "linux-local-source")]
+pub(crate) fn recheck_local_owner(app: &AppHandle) -> Result<(), String> {
+    let context = app.try_state::<Context>().ok_or("MCP is not initialized.")?;
+    ensure_owner(&context.owner)
+}
+
+/// Separate admission for local setup only. This never creates a ManagedClient
+/// or admits a migration, and still uses the service journal and workflow lease.
+#[cfg(feature = "linux-local-source")]
+pub fn call_local(app: &AppHandle, command: &str, args: Value) -> Result<Value, String> {
+    available()?;
+    if !crate::local_source::handles(command)
+        || app.try_state::<crate::managed_client::ManagedClient>().is_some()
+    {
+        return Err("This operation cannot use local MCP trust.".into());
+    }
+    let context = app.try_state::<Context>().ok_or("MCP is not initialized.")?;
+    let mut state = context.state.try_lock().map_err(|_| "MCP is busy.")?;
+    if !state.lifecycle.has_workflow() {
+        return Err("Start a local MCP workflow first.".into());
+    }
+    // Reject a blocked selection before the service writes its operation journal.
+    validate(command, &args)?;
+    ensure_owner(&context.owner)?;
+    let batch = crate::local_source::preflight(command, &args)?;
+    state.execute(
+        command, args,
+        || ensure_owner(&context.owner),
+        |frame| emit(app, frame),
+        |command, args| {
+            let _scope = crate::integration_context::Scope::enter()?;
+            crate::local_source::dispatch(app, command, args, batch)
+        },
+    )
 }
 
 /// Synchronous: Root calls from a blocking worker and retains its native operation lease.
@@ -403,9 +451,6 @@ impl ConvergenceReview {
             "antigravity",
             "opencode",
         ] {
-            if id == "claudeDesktop" && cfg!(target_os = "linux") {
-                continue;
-            }
             let (_, path, _) = crate::client_target(id)?;
             crate::client_recovery_ui::require_no_pending_adjacent(&path)?;
             clients.push((path.clone(), crate::settings_backup::read_bytes(&path)?));
@@ -604,6 +649,8 @@ impl<'a> Session<'a> {
             return Err("MCP requires outcome review; no command will be replayed.".into());
         }
         let changes = hosted_commands::needs_workflow(command);
+        #[cfg(feature = "linux-local-source")]
+        let changes = changes || crate::local_source::cli::action(command) || matches!(command, "choose_local_mcp" | "use_included_mcp");
         if changes && !self.lifecycle.has_workflow() {
             return Err(
                 "Start an owned UI workflow before changing MCP settings or projects.".into(),
@@ -1308,6 +1355,20 @@ mod tests {
         assert!(source.contains("\"feature-event\""));
         assert!(source.contains("\"feature\":\"mcp\""));
         assert!(source.contains("hosted_commands::dispatch(app, command, args)"));
+    }
+
+    #[test]
+    fn local_trust_is_explicit_and_never_grants_signed_route_authority() {
+        for command in ["choose_local_mcp", "use_included_mcp", "local_mcp_status", "approve_path_unity_cli", "choose_local_unity_cli", "withdraw_unity_cli"] {
+            assert_eq!(validate(command, &json!({})).is_ok(), cfg!(feature = "linux-local-source"));
+            assert!(validate(command, &json!({"path":"/tmp/untrusted.mjs"})).is_err());
+        }
+        for command in ["one_click_setup", "update_codex_mcp_config", "review_convergence_server",
+                        "review_existing_client_connection", "review_existing_client_connections"] {
+            assert!(require_managed_route(command, false).is_err());
+            #[cfg(feature = "linux-local-source")]
+            assert_eq!(crate::local_source::handles(command), !command.starts_with("review_"));
+        }
     }
 
     #[test]

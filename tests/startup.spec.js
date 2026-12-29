@@ -146,3 +146,18 @@ test('invalid discovery response retains last-known versions but disables stale 
   await expect(page.locator('#release-button')).toBeDisabled();
   expect(await page.evaluate(() => window.calls.some(c => /^(install_|download_)/.test(c.command)))).toBe(false);
 });
+
+test('plain Linux explains both optional tools and gives the full source command', async ({ page }) => {
+  await boot(page, { unsupportedInventory: true, platform: 'Linux x86_64' });
+  await expect(page.locator('#catalog-status')).toContainText('npm run build:linux');
+  for (const feature of ['mcp', 'setup']) {
+    await expect(page.locator(`#status-${feature}`)).toHaveText('Not built');
+    await expect(page.locator(`#menu-status-${feature}`)).toHaveText('Not built');
+    await page.locator('#suite-trigger').click();
+    await page.locator(`#suite-menu [data-view="${feature}"]`).click();
+    await expect(page.locator('#tool-state')).toContainText('built without MCP and Project Setup');
+    await expect(page.locator('#tool-state')).toContainText('npm run build:linux');
+    await expect(page.locator('#release-button')).toBeHidden();
+  }
+  expect(await page.evaluate(() => calls.some(c => ['feature_call', 'download_app', 'install_app'].includes(c.command)))).toBe(false);
+});

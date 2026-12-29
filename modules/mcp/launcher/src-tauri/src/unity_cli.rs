@@ -2,28 +2,31 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+#[cfg(any(test, not(feature = "linux-local-source")))]
+use std::fs;
 use std::{
-    fs,
     io::Read,
     path::{Path, PathBuf},
 };
 
 pub(crate) const CONSENT: &str = "unity-cli-experimental-v1";
-const ID: &str = "creator-unity-cli";
-const OWNER: &str = "creator-hub-unity-cli-v1";
-const RELEASE: &str =
+pub(crate) const ID: &str = "creator-unity-cli";
+pub(crate) const OWNER: &str = "creator-hub-unity-cli-v1";
+pub(crate) const RELEASE: &str =
     include_str!("../../../../project-setup/src-tauri/src/unity-cli-release.json");
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Status {
-    available: bool,
-    enabled: bool,
-    can_enable: bool,
-    message: String,
+    pub(crate) available: bool,
+    pub(crate) enabled: bool,
+    pub(crate) can_enable: bool,
+    pub(crate) message: String,
+    #[cfg(feature = "linux-local-source")]
+    pub(crate) local: Value,
 }
 
-fn platform() -> String {
+pub(crate) fn platform() -> String {
     let os = if cfg!(windows) {
         "win32"
     } else if cfg!(target_os = "macos") {
@@ -43,7 +46,11 @@ fn verified(path: &Path, binary: &Value) -> bool {
     if crate::settings_backup::reject_links(path).is_err() {
         return false;
     }
-    let Ok(mut file) = fs::File::open(path) else {
+    #[cfg(feature = "linux-local-source")]
+    let opened = crate::settings_backup::protected_options().open(path);
+    #[cfg(not(feature = "linux-local-source"))]
+    let opened = fs::File::open(path);
+    let Ok(mut file) = opened else {
         return false;
     };
     if !file
@@ -64,6 +71,21 @@ fn verified(path: &Path, binary: &Value) -> bool {
         hash.update(&buffer[..size]);
     }
     binary["sha256"].as_str() == Some(format!("{:x}", hash.finalize()).as_str())
+}
+
+#[cfg(feature = "linux-local-source")]
+pub(crate) fn pinned_version() -> Option<String> {
+    let release: Value = serde_json::from_str(RELEASE).ok()?;
+    release["version"].as_str().map(str::to_owned)
+}
+
+#[cfg(feature = "linux-local-source")]
+pub(crate) fn verified_pinned(path: &Path) -> bool {
+    let Ok(release) = serde_json::from_str::<Value>(RELEASE) else {
+        return false;
+    };
+    let binary = &release["binaries"][platform()];
+    verified(path, binary)
 }
 
 pub(crate) fn detected() -> Option<PathBuf> {
@@ -91,17 +113,21 @@ pub(crate) fn detected() -> Option<PathBuf> {
 }
 
 fn pipeline(project: &Path) -> bool {
+    unity_six(project) && has_pipeline(project)
+}
+
+pub(crate) fn unity_six(project: &Path) -> bool {
     let version =
         crate::settings_backup::read_text(&project.join("ProjectSettings/ProjectVersion.txt"))
             .ok()
             .flatten()
             .unwrap_or_default();
-    if !version
+    version
         .lines()
         .any(|line| line.trim().starts_with("m_EditorVersion: 6000."))
-    {
-        return false;
-    }
+}
+
+pub(crate) fn has_pipeline(project: &Path) -> bool {
     crate::settings_backup::read_text(&project.join("Packages/manifest.json"))
         .ok()
         .flatten()
@@ -109,12 +135,20 @@ fn pipeline(project: &Path) -> bool {
         .is_some_and(|value| value["dependencies"]["com.unity.pipeline"].is_string())
 }
 
-pub(crate) fn mode() -> Result<Option<bool>, String> {
+pub(crate) fn saved_mode() -> Result<Option<bool>, String> {
     let Some(text) = crate::settings_backup::read_text(&crate::get_config_path())? else {
         return Ok(None);
     };
     let config: Value = serde_json::from_str(&text).map_err(|_| "Cannot read CLI preference.")?;
     preference(&config)
+}
+
+pub(crate) fn mode() -> Result<Option<bool>, String> {
+    #[cfg(feature = "linux-local-source")]
+    if let Some(mode) = crate::local_source::cli::planned_mode() {
+        return Ok(mode);
+    }
+    saved_mode()
 }
 
 fn preference(config: &Value) -> Result<Option<bool>, String> {
@@ -134,6 +168,9 @@ pub(crate) fn require_consent(enabled: Option<bool>, receipt: Option<&str>) -> R
     Ok(())
 }
 
+#[cfg(feature = "linux-local-source")]
+pub(crate) use crate::local_source::cli::status;
+#[cfg(not(feature = "linux-local-source"))]
 pub(crate) fn status(project: Option<&str>) -> Status {
     let available = detected().is_some();
     let package = project.is_some_and(|p| pipeline(Path::new(p)));
@@ -149,12 +186,16 @@ pub(crate) fn entry(project: &str) -> Result<Value, String> {
     if !pipeline(Path::new(project)) {
         return Err("Optional Unity CLI needs Unity 6 and com.unity.pipeline in the selected project. Use the normal Creator Works connection instead.".into());
     }
+    #[cfg(feature = "linux-local-source")]
+    if let Some(result) = crate::local_source::cli::planned_entry(project) { return result; }
     let path = detected()
         .ok_or("No supported verified Unity CLI found. Nothing was executed or installed.")?;
-    Ok(
+    Ok(command_entry(&path,project))
+}
+
+pub(crate) fn command_entry(path: &Path, project: &str) -> Value {
         json!({"command":path, "args":["mcp","--project-path", project],
-        "env":{"CREATOR_WORKS_CONFIG_OWNER": OWNER, "UNITY_NO_UPDATE_CHECK":"1"}}),
-    )
+        "env":{"CREATOR_WORKS_CONFIG_OWNER": OWNER, "UNITY_NO_UPDATE_CHECK":"1"}})
 }
 
 pub(crate) fn optional_entry(project: &str) -> Option<Value> {
@@ -195,6 +236,34 @@ fn json_unity_mcp(server: &Value, opencode: bool) -> bool {
                 .map(str::to_owned),
         )
     }
+}
+
+#[cfg(feature = "linux-local-source")]
+pub(crate) fn is_owned_json(entry: &Value, opencode: bool) -> bool {
+    owned(entry, opencode)
+}
+
+#[cfg(feature = "linux-local-source")]
+pub(crate) fn has_duplicate_json(servers: &serde_json::Map<String, Value>, opencode: bool) -> bool {
+    servers
+        .iter()
+        .any(|(id, server)| id != ID && json_unity_mcp(server, opencode))
+}
+
+#[cfg(feature = "linux-local-source")]
+pub(crate) fn has_duplicate_toml(servers: &dyn toml_edit::TableLike) -> bool {
+    servers.iter().any(|(id, v)| {
+        id != ID
+            && unity_mcp(
+                v.get("command").and_then(|v| v.as_str()),
+                v.get("args")
+                    .and_then(|v| v.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str())
+                    .map(str::to_owned),
+            )
+    })
 }
 
 fn owned(entry: &Value, opencode: bool) -> bool {
@@ -496,5 +565,13 @@ mod tests {
         let expected = format!("{:x}", Sha256::digest(b"fake"));
         assert!(verified(&path, &json!({"size":4,"sha256":expected})));
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn status_payload_exposes_local_cli_fields_only_for_linux_local_source() {
+        let value = serde_json::to_value(status(None)).unwrap();
+        assert_eq!(
+            value.get("local").is_some(),
+            cfg!(feature = "linux-local-source")
+        );
     }
 }

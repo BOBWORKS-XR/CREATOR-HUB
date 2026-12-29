@@ -1219,8 +1219,15 @@ fn collect_bridges(
 #[cfg(feature = "integrated-features")]
 fn read_project_bridges(handle: &tauri::AppHandle, projects: &mut [Project]) -> Result<(), String> {
     collect_bridges(projects, |paths| {
+        #[cfg(feature = "linux-local-source")]
+        let server_root = {
+            let _ = handle;
+            creator_works_mcp_launcher::local_source::resources()?
+        };
+        #[cfg(not(feature = "linux-local-source"))]
         let candidate = crate::builtin::hosting_candidate(handle, crate::catalog::AppId::Mcp)?
             .ok_or("This Hub has no verified built-in MCP resources for bridge status.")?;
+        #[cfg(not(feature = "linux-local-source"))]
         let server_root = candidate
             .path
             .parent()

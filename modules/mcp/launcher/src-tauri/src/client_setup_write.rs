@@ -26,6 +26,8 @@ pub(crate) fn commit(
 ) -> Result<(), String> {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if protected() {
+        #[cfg(feature = "linux-local-source")]
+        crate::local_source::recheck(path, before, after)?;
         crate::client_recovery_ui::require_no_pending_adjacent(path)?;
         return commit_reviewed_with(
             client,
