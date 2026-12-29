@@ -1891,7 +1891,8 @@ mod tests {
     }
 
     #[test]
-    fn gui_retirement_linux_inspects_claude_desktop_absent_cleanly_and_blocks_on_invalid_or_old_route() {
+    fn gui_retirement_linux_inspects_claude_desktop_absent_cleanly_and_blocks_on_invalid_or_old_route(
+    ) {
         let f = Fixture::new(Os::Linux);
         let gui = f.old.join("standalone");
         f.write(&gui, "native-gui-fixture");

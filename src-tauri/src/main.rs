@@ -610,9 +610,17 @@ mod tests {
     #[test]
     fn local_source_is_opt_in_and_has_no_release_manifest() {
         let local = cfg!(feature = "linux-local-source");
-        assert_eq!(shell_initialization("test-key", false).contains("__CREATOR_HUB_LOCAL_SOURCE__"), local);
+        let supported = cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            feature = "integrated-features"
+        ));
+        assert_eq!(
+            shell_initialization("test-key", false).contains("__CREATOR_HUB_LOCAL_SOURCE__"),
+            local
+        );
         if local {
-            assert!(cfg!(all(target_os = "linux", target_arch = "x86_64", feature = "integrated-features")));
+            assert!(supported);
             assert!(!builtin::enabled());
             assert!(builtin::reject_legacy_management().is_err());
         }
