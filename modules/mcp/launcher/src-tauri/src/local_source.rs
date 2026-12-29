@@ -23,6 +23,9 @@ const NODE: &str = "runtime/node";
 const CHANGED: &str = "Your MCP file is missing, unsafe or changed. Choose it again to review its SHA-256, or use the included server.";
 pub(super) const UNSAFE: &str = "Choose an owned, regular file without links or group/other write access.";
 
+// The page shows this text directly; keep its start in step with features/common.js.
+const MISSING_SERVER: &str = "Hub's server folder is missing or incomplete. Keep the whole server folder from the build beside the Hub program, then reopen Hub. Your settings were not changed.";
+
 pub(super) fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -98,9 +101,12 @@ pub fn resources() -> Result<PathBuf, String> {
 fn check_resources(root: &Path) -> Result<(), String> {
     for (name, _) in hosted_payload::FILES {
         let path = root.join(name);
+        // Moving only the executable is a missing folder, not an unsafe file.
+        if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return Err(MISSING_SERVER.into());
+        }
         check_path(&path)?;
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|_| "Missing local MCP resources. Run npm run build:linux again.")?;
+        let meta = fs::symlink_metadata(&path).map_err(|_| UNSAFE)?;
         if !owned_file(&meta, unsafe { libc::geteuid() })
             || (*name == NODE && meta.mode() & 0o100 == 0)
         {
@@ -821,6 +827,30 @@ mod tests {
         assert!(guard(&config).is_err());
         let toml = "[mcp_servers.creator-works]\ncommand='node'\nargs=['server']\n";
         assert!(crate::client_ownership::guard_toml(toml, Some(("node", "server"))).is_err());
+    }
+
+    #[test]
+    fn a_moved_program_reports_missing_server_files_but_still_refuses_unsafe_ones() {
+        let dir = fixture();
+        let root = dir.path().join("server");
+        assert_eq!(check_resources(&root).unwrap_err(), MISSING_SERVER);
+        for (name, _) in hosted_payload::FILES {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            for parent in path.ancestors().skip(1).take_while(|p| p.starts_with(&root)) {
+                fs::set_permissions(parent, Permissions::from_mode(0o755)).unwrap();
+            }
+            assert_eq!(check_resources(&root).unwrap_err(), MISSING_SERVER);
+            fs::write(&path, b"x").unwrap();
+            fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
+        }
+        check_resources(&root).unwrap();
+        let node = root.join(NODE);
+        fs::set_permissions(&node, Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(check_resources(&root).unwrap_err(), UNSAFE);
+        fs::remove_file(&node).unwrap();
+        symlink("/missing", &node).unwrap();
+        assert!(check_resources(&root).is_err_and(|e| e != MISSING_SERVER));
     }
 
     #[test]

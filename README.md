@@ -242,6 +242,14 @@ npm run build:linux
 ./src-tauri/target/release/creator-hub
 ```
 
+To keep Hub somewhere else, copy the program **and** its `server` folder together.
+MCP and Project Setup cannot work without that folder. You can rename the program.
+Replace `/path/to/folder` with an existing folder of your choice:
+
+```sh
+cp -r src-tauri/target/release/creator-hub src-tauri/target/release/server /path/to/folder/
+```
+
 For **Hub alone**, use `cargo build --release --locked --manifest-path src-tauri/Cargo.toml`
 instead. Run the same executable. The two optional pages will show how to
 build them. Both commands write to the same output location.

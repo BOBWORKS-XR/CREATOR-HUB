@@ -234,7 +234,7 @@ for (const width of [1100, 390, 320]) test(`MCP saved projects show selected sta
     '/projects/Missing bridge': { installed: false, current: false },
   } });
   await show(page, 'mcp');
-  await expect(field(page, 'mcp', 'controls')).toBeEnabled();
+  await expect(field(page, 'mcp', 'controls')).toHaveJSProperty('disabled', false);
   const rows = field(page, 'mcp', 'projects').locator('.feature-project');
   await expect(rows).toHaveCount(3);
   await expect(rows.nth(0).getByRole('button', { name: 'Select Current for MCP', exact: true })).toHaveAttribute('aria-pressed', 'true');
@@ -265,7 +265,7 @@ for (const width of [1100, 390, 320]) test(`MCP saved projects show selected sta
 test('a failed bridge check is not shown as a missing or current bridge and is not retried automatically', async ({ page }) => {
   await open(page, { fail: 'get_unity_extension_status' });
   await show(page, 'mcp');
-  await expect(field(page, 'mcp', 'controls')).toBeEnabled();
+  await expect(field(page, 'mcp', 'controls')).toHaveJSProperty('disabled', false);
   const row = field(page, 'mcp', 'projects').locator('.feature-project');
   await expect(row).toContainText('Bridge not checked');
   await expect(row).toContainText('Creator SDK 4.0.14');
@@ -285,7 +285,7 @@ test('Home refreshes selection after an MCP change, not after read-only checks o
   await page.locator('#project-search').fill('project');
   expect(await inventoryCount()).toBe(1);
   await selectSuiteView(page, 'mcp');
-  await expect(field(page, 'mcp', 'controls')).toBeEnabled();
+  await expect(field(page, 'mcp', 'controls')).toHaveJSProperty('disabled', false);
   await field(page, 'mcp', 'check').click();
   await expect(field(page, 'mcp', 'status')).toHaveText('Ready');
   await selectSuiteView(page, 'hub');
@@ -309,7 +309,7 @@ test('Home waits for an in-flight MCP selection to finish before refreshing its 
   ] });
   await expect(page.locator('.project-row[data-mcp-selected="true"]')).toContainText('First project');
   await selectSuiteView(page, 'mcp');
-  await expect(field(page, 'mcp', 'controls')).toBeEnabled();
+  await expect(field(page, 'mcp', 'controls')).toHaveJSProperty('disabled', false);
   await page.evaluate(() => { window.hold = 'save_config'; });
   await page.getByRole('button', { name: 'Select Second project for MCP', exact: true }).click();
   await page.waitForFunction(() => pending.save_config);
@@ -1281,6 +1281,15 @@ test('Desktop is separate from Code and an unsupported client cannot be selected
   expect((await commands(page, 'update_claude_desktop_mcp_config')).length).toBe(0);
 });
 
+test('a Hub moved without its server folder says what is missing outside the technical details', async ({ page }) => {
+  await open(page, { linux: true, local: true });
+  await page.evaluate(() => { window.rejectCommand = { begin_ui_operation:
+    "Hub's server folder is missing or incomplete. Keep the whole server folder from the build beside the Hub program, then reopen Hub. Your settings were not changed." }; });
+  await show(page, 'mcp');
+  await expect(field(page, 'mcp', 'error').locator(':scope > p')).toContainText('server folder is missing');
+  await expect(field(page, 'mcp', 'controls')).toHaveJSProperty('disabled', true);
+});
+
 test('Linux offers Claude Desktop and shows a plain refusal without reload when Desktop is open', async ({ page }) => {
   await open(page, { linux: true, local: true }); await show(page, 'mcp');
   const mcp = name => field(page, 'mcp', name);
@@ -1298,16 +1307,16 @@ test('Linux offers Claude Desktop and shows a plain refusal without reload when 
   await mcp('setup').click();
   await page.getByRole('dialog', { name: 'Review connection setup' }).getByRole('button', { name: 'Apply setup' }).click();
   await expect(mcp('setup-result')).toHaveText(running);
-  await expect(mcp('controls')).toBeEnabled();
+  await expect(mcp('controls')).toHaveJSProperty('disabled', false);
   await expect(mcp('retry')).toBeHidden();
   await page.getByRole('button', { name: 'Apply to Claude Desktop', exact: true }).click();
   await expect(mcp('setup-result')).toHaveText(running);
-  await expect(mcp('controls')).toBeEnabled();
+  await expect(mcp('controls')).toHaveJSProperty('disabled', false);
   await expect(mcp('retry')).toBeHidden();
   await page.getByRole('button', { name: 'Disconnect Claude Desktop', exact: true }).click();
   await page.getByRole('dialog', { name: 'Disconnect Claude Desktop?' }).getByRole('button', { name: 'Disconnect', exact: true }).click();
   await expect(mcp('setup-result')).toHaveText(running);
-  await expect(mcp('controls')).toBeEnabled();
+  await expect(mcp('controls')).toHaveJSProperty('disabled', false);
   await expect(mcp('retry')).toBeHidden();
 
   // If Claude Desktop is opened mid-setup after earlier steps were written, treat as unfinished setup.
@@ -1874,7 +1883,7 @@ test('Linux local source pages label unsigned code, pick natively, refuse drift 
   await expect(page.locator('#platform-status')).toHaveText('Linux · Local unsigned build');
   await expect(page.locator('#convergence-reopen')).toBeHidden();
   await selectSuiteView(page, 'setup');
-  await expect(field(page, 'setup', 'controls')).toBeEnabled();
+  await expect(field(page, 'setup', 'controls')).toHaveJSProperty('disabled', false);
   await selectSuiteView(page, 'mcp');
   const mcp = name => field(page, 'mcp', name);
   await expect(mcp('local-status')).toHaveText('Using the server built with this Hub.');
@@ -1905,7 +1914,7 @@ test('Windows integrated MCP retains its normal signed setup without local actio
   await open(page, { shell: true, slowWindowsCheck: true });
   await selectSuiteView(page, 'mcp');
   const mcp = name => field(page, 'mcp', name);
-  await expect(mcp('controls')).toBeEnabled();
+  await expect(mcp('controls')).toHaveJSProperty('disabled', false);
   await expect(page.locator('#platform-status')).toHaveText('Windows');
   await expect(mcp('local-choose')).toHaveCount(0);
   await expect(mcp('cli-approve-path')).toHaveCount(0);

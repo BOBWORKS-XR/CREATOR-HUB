@@ -67,7 +67,7 @@ export function controller(root, api, feature) {
       } catch (reason) {
         const recovery = feature === 'setup' && /repair|validat/i.test(label)
           ? 'Project setup did not finish. Keep any backup and choose Inspect project before trying again. Earlier completed changes may remain.'
-          : undefined;
+          : text(reason).startsWith("Hub's server folder is missing") ? text(reason) : undefined;
         showError(reason, recovery); status.textContent = 'Needs attention';
       } finally {
         if (lease !== undefined) {

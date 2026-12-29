@@ -46,6 +46,10 @@ unless you set a custom Cargo target directory. Keep the full build's
 ./src-tauri/target/release/creator-hub
 ```
 
+To move the full build, copy `creator-hub` and the whole `server/` folder into
+the same place. A shortcut or symlink to the program also works, because Hub
+looks beside the real file.
+
 Look for **Linux · Local unsigned build**. Open **Menu > Project Setup** to
 create or inspect a project. In **Menu > MCP**, choose your Unity project and
 review setup for Codex, Claude Code, Claude Desktop, OpenCode or Antigravity.
